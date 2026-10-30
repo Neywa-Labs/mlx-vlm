@@ -2011,6 +2011,8 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         cache,
         inputs_embeds,
         position_ids,
+        capture_layer_ids=None,
+        hidden_sink=None,
     ):
         hidden = model.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         hidden = mx.tile(hidden, (1, 1, model.args.hc_count))
@@ -2018,7 +2020,8 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
             cache = [None] * len(model.layers)
         fa_mask = _create_qwen3_5_attention_mask(hidden, cache[model.fa_idx])
         ssm_mask = _create_qwen3_5_ssm_mask(hidden, cache[model.ssm_idx])
-        for layer, layer_cache in zip(model.layers, cache):
+        capture = set(capture_layer_ids or [])
+        for index, (layer, layer_cache) in enumerate(zip(model.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
             hidden = self._layer(
                 layer,
@@ -2029,6 +2032,12 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                 position_ids,
             )
             mx.async_eval(hidden)
+            if hidden_sink is not None and index in capture:
+                # Same public contract as Qwen4ExpModel: layer captures are the
+                # mixed hidden state, not the hyper-connection streams.
+                hidden_sink.append(
+                    self._hyper_connection(model.hyper_connection_mixer, hidden)
+                )
         return hidden
 
     def __call__(
@@ -2039,29 +2048,39 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         cache=None,
         inputs_embeds=None,
         position_ids=None,
+        capture_layer_ids=None,
+        return_hidden=False,
+        return_shared_kv=False,
         skip_logits=False,
     ):
+        hidden_sink = []
         hidden = self._model(
             language_model.model,
             inputs,
             cache,
             inputs_embeds,
             position_ids,
+            capture_layer_ids,
+            hidden_sink,
         )
-        logits_hidden = self._hyper_connection(
-            language_model.model.hyper_connection_mixer, hidden
-        )
-        if skip_logits:
-            logits = None
-        elif language_model.args.tie_word_embeddings:
-            logits = self._embedding_as_linear(
-                language_model.model.embed_tokens, logits_hidden
+        # MTP needs the final pre-mixer state. DFlash requests it after
+        # its mixed layer captures so acceptance uses the target output.
+        if not capture_layer_ids or return_hidden:
+            hidden_sink.append(hidden)
+        logits = None
+        if not skip_logits:
+            logits_hidden = self._hyper_connection(
+                language_model.model.hyper_connection_mixer, hidden
             )
-        else:
-            logits = self._linear(language_model.lm_head, logits_hidden)
+            if language_model.args.tie_word_embeddings:
+                logits = self._embedding_as_linear(
+                    language_model.model.embed_tokens, logits_hidden
+                )
+            else:
+                logits = self._linear(language_model.lm_head, logits_hidden)
         return LanguageModelOutput(
             logits=logits,
-            hidden_states=[hidden],
+            hidden_states=hidden_sink,
             shared_kv_states={},
         )
 
@@ -2073,6 +2092,7 @@ _QWEN4_EXACT_SPECULATIVE_VERIFIER = _QWEN4_BATCH_INVARIANT_FORWARD
 
 class LanguageModel(Qwen3_5LanguageModel):
     model_class = Qwen4ExpModel
+    _speculative_verifier = _QWEN4_BATCH_INVARIANT_FORWARD
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)
@@ -2098,6 +2118,19 @@ class LanguageModel(Qwen3_5LanguageModel):
         if mtp_hidden and output.hidden_states:
             output.hidden_states = output.hidden_states[:1]
         return output
+
+    def speculative_verify_dflash_hidden(
+        self, inputs: mx.array, cache, capture_layer_ids: list[int]
+    ):
+        output = self(
+            inputs,
+            cache=cache,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=True,
+            return_hidden=True,
+            skip_logits=True,
+        )
+        return output.hidden_states[:-1], output.hidden_states[-1], output.gdn_states
 
     def _batch_invariant_decode(
         self,
