@@ -5633,6 +5633,9 @@ class TestLoadVideo:
             end_time=4,
         )
         assert metadata.frames_indices == [2, 3, 4]
+        assert metadata.duration == pytest.approx(6.0)
+        assert metadata.sampled_duration == pytest.approx(3.0)
+        assert metadata.sampled_fps == pytest.approx(1.0)
         names = ("red", "green", "blue", "yellow", "magenta", "cyan")
 
         def nearest(pixel):
@@ -5657,6 +5660,8 @@ class TestLoadVideo:
 
         _, whole = load_video(str(path), nframes=6, frame_factor=1)
         assert whole.frames_indices == [0, 1, 2, 3, 4, 5]
+        assert whole.sampled_duration is None
+        assert whole.sampled_fps == pytest.approx(1.0)
 
         with pytest.raises(ValueError, match="Empty video interval"):
             load_video(str(path), nframes=1, frame_factor=1, start_time=5, end_time=1)

@@ -1788,6 +1788,9 @@ class VideoMetadata:
     width: Optional[int] = None
     height: Optional[int] = None
     duration: Optional[float] = None
+    # Duration represented by the frames returned by the loader. This differs
+    # from ``duration`` when a source interval is selected.
+    sampled_duration: Optional[float] = None
 
     @property
     def timestamps(self) -> List[float]:
@@ -1798,7 +1801,10 @@ class VideoMetadata:
     def sampled_fps(self) -> float:
         """Frame rate actually achieved, which clamping can push well below
         the requested ``fps``."""
-        return len(self.frames_indices) / max(self.total_num_frames, 1e-6) * self.fps
+        duration = self.sampled_duration
+        if duration is None:
+            duration = self.total_num_frames / self.fps
+        return len(self.frames_indices) / max(duration, 1e-6)
 
 
 def _source_index_span(total_frames, video_fps, start_time, end_time):
@@ -1932,6 +1938,7 @@ def load_video(
         height=int(video_np.shape[2]),
         width=int(video_np.shape[3]),
         duration=total_frames / video_fps,
+        sampled_duration=(span_count / video_fps if interval_requested else None),
     )
     return video_np, metadata
 
