@@ -5689,6 +5689,16 @@ class TestLoadVideo:
         assert seen == {"total_num_frames": 3, "duration": pytest.approx(3.0)}
         assert metadata.frames_indices == [2, 4]
 
+        for invalid_index in (-1, 3):
+            def out_of_interval_sampler(metadata, invalid_index=invalid_index, **kwargs):
+                return np.array([invalid_index])
+
+            with pytest.raises(ValueError, match="requested 3-frame interval"):
+                load_video(
+                    str(path), frame_sampler=out_of_interval_sampler,
+                    start_time=2, end_time=4
+                )
+
 
 class TestResolveVideoSampling:
     def test_processor_beats_defaults(self):

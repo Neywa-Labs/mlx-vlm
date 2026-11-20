@@ -1898,6 +1898,12 @@ def load_video(
             frame_sampler(source_metadata, fps=fps, max_frames=max_frames), dtype=int
         ).reshape(-1)
         if interval_requested:
+            if np.any(indices < 0) or np.any(indices >= sampler_total):
+                cap.release()
+                raise ValueError(
+                    "Frame sampler indices must be within the requested "
+                    f"{sampler_total}-frame interval."
+                )
             indices = indices + span_start
         n = len(indices)
     else:
