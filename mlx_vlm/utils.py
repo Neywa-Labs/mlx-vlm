@@ -1862,6 +1862,7 @@ def load_video(
         total_frames, video_fps, resolved.start_time, resolved.end_time
     )
     span_count = span_end - span_start + 1
+    interval_requested = resolved.start_time is not None or resolved.end_time is not None
 
     def _round(n):
         return round(n / frame_factor) * frame_factor
@@ -1878,19 +1879,20 @@ def load_video(
         indices = np.linspace(span_start, span_end, n).round().astype(int)
     elif frame_sampler is not None:
         used_frame_sampler = True
+        sampler_total = span_count if interval_requested else total_frames
         source_metadata = VideoMetadata(
-            total_num_frames=total_frames,
+            total_num_frames=sampler_total,
             fps=video_fps,
-            frames_indices=list(range(total_frames)),
+            frames_indices=list(range(sampler_total)),
             width=width,
             height=height,
-            duration=duration,
+            duration=sampler_total / video_fps,
         )
         indices = np.asarray(
             frame_sampler(source_metadata, fps=fps, max_frames=max_frames), dtype=int
         ).reshape(-1)
-        if resolved.start_time is not None or resolved.end_time is not None:
-            indices = indices[(indices >= span_start) & (indices <= span_end)]
+        if interval_requested:
+            indices = indices + span_start
         n = len(indices)
     else:
         lo = _ceil(min_frames)

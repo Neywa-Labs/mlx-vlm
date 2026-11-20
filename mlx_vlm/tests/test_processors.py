@@ -5661,6 +5661,29 @@ class TestLoadVideo:
         with pytest.raises(ValueError, match="Empty video interval"):
             load_video(str(path), nframes=1, frame_factor=1, start_time=5, end_time=1)
 
+    def test_frame_sampler_receives_interval_relative_metadata(self, tmp_path):
+        cv2 = pytest.importorskip("cv2")
+        path = tmp_path / "six.mp4"
+        writer = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*"mp4v"), 1.0, (8, 8)
+        )
+        for i in range(6):
+            writer.write(np.full((8, 8, 3), i, np.uint8))
+        writer.release()
+
+        seen = {}
+
+        def sampler(metadata, **kwargs):
+            seen["total_num_frames"] = metadata.total_num_frames
+            seen["duration"] = metadata.duration
+            return np.array([0, metadata.total_num_frames - 1])
+
+        _, metadata = load_video(
+            str(path), frame_sampler=sampler, start_time=2, end_time=4
+        )
+        assert seen == {"total_num_frames": 3, "duration": pytest.approx(3.0)}
+        assert metadata.frames_indices == [2, 4]
+
 
 class TestResolveVideoSampling:
     def test_processor_beats_defaults(self):
