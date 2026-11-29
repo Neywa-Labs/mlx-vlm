@@ -1304,10 +1304,11 @@ class LanguageModel(nn.Module):
     def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
         n_layers = self.args.num_hidden_layers
 
-        weights = {normalize_checkpoint_key(k): v for k, v in weights.items()}
-
         new_weights = {}
-        for k, v in weights.items():
+        shared_sources = {}
+        w_remap = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
+        for source, v in weights.items():
+            k = normalize_checkpoint_key(source)
             if k.startswith("mtp."):
                 continue
             parts = k.split(".")
@@ -1317,6 +1318,18 @@ class LanguageModel(nn.Module):
                         continue
                 except ValueError:
                     pass
+            k = k.replace(".ffn.shared_expert.", ".ffn.shared_experts.")
+            if ".ffn.shared_experts." in k:
+                for old, new in w_remap.items():
+                    k = k.replace(f".shared_experts.{old}.", f".shared_experts.{new}.")
+                # These namespaces share a destination in the wrapped model.
+                dest = k.removeprefix("language_model.").removeprefix("model.")
+                if dest in shared_sources:
+                    raise ValueError(
+                        f"Multiple shared expert weights map to {dest}: "
+                        f"{shared_sources[dest]} and {source}"
+                    )
+                shared_sources[dest] = source
             new_weights[k] = v
         weights = new_weights
 
@@ -1374,25 +1387,13 @@ class LanguageModel(nn.Module):
                 weights[new] = weights.pop(old)
 
         remapped = {}
-        shared_sources = {}
-        w_remap = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
         for k, v in weights.items():
             nk = "model." + k if k.startswith("layers.") else k
-            nk = nk.replace(".ffn.shared_expert.", ".ffn.shared_experts.")
             if nk.endswith(".ffn.gate.bias"):
                 nk = nk[: -len(".ffn.gate.bias")] + ".ffn.gate.e_score_correction_bias"
             for sub in ("attn", "ffn"):
                 for param in ("fn", "base", "scale"):
                     nk = nk.replace(f".hc_{sub}_{param}", f".{sub}_hc.{param}")
-            for old, new in w_remap.items():
-                nk = nk.replace(f".shared_experts.{old}.", f".shared_experts.{new}.")
-            if ".ffn.shared_experts." in nk:
-                if nk in remapped:
-                    raise ValueError(
-                        f"Multiple shared expert weights map to {nk}: "
-                        f"{shared_sources[nk]} and {k}"
-                    )
-                shared_sources[nk] = k
             remapped[nk] = v
         weights = remapped
 

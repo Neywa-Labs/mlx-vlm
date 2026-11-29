@@ -3621,20 +3621,31 @@ def test_deepseek_v4_shared_expert_checkpoint_names(source_name):
     model.load_weights(list(sanitized.items()), strict=True)
 
 
-def test_deepseek_v4_rejects_duplicate_shared_expert_aliases():
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [
+        (
+            "language_model.model.layers.0.ffn.shared_expert.w1.weight",
+            "language_model.model.layers.0.ffn.shared_experts.w1.weight",
+        ),
+        (
+            "layers.0.ffn.shared_expert.w1.weight",
+            "language_model.model.layers.0.ffn.shared_experts.gate_proj.weight",
+        ),
+        (
+            "layers.0.ffn.shared_expert.w1.weight",
+            "model.layers.0.ffn.shared_expert.w1.weight",
+        ),
+    ],
+)
+def test_deepseek_v4_rejects_duplicate_shared_expert_aliases(first, second):
     from mlx_vlm.models import deepseek_v4
 
     config = build_config(deepseek_v4, model_case("deepseek_v4")["config"])
     model = deepseek_v4.Model(config)
-    key = "language_model.model.layers.0.ffn.shared_experts.gate_proj.weight"
-    weight = dict(tree_flatten(model.parameters()))[key]
-    with pytest.raises(ValueError, match="shared expert weights"):
-        model.sanitize(
-            {
-                key.replace("shared_experts.gate_proj", "shared_expert.w1"): weight,
-                key.replace("gate_proj", "w1"): weight + 1,
-            }
-        )
+    for a, b in ((first, second), (second, first)):
+        with pytest.raises(ValueError, match="shared expert weights"):
+            model.sanitize({a: mx.array([1]), b: mx.array([2])})
 
 
 @pytest.mark.parametrize("world_size", [1, 2, 4, 8])
