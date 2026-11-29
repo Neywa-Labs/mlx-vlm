@@ -1374,9 +1374,11 @@ class LanguageModel(nn.Module):
                 weights[new] = weights.pop(old)
 
         remapped = {}
+        shared_sources = {}
         w_remap = {"w1": "gate_proj", "w2": "down_proj", "w3": "up_proj"}
         for k, v in weights.items():
             nk = "model." + k if k.startswith("layers.") else k
+            nk = nk.replace(".ffn.shared_expert.", ".ffn.shared_experts.")
             if nk.endswith(".ffn.gate.bias"):
                 nk = nk[: -len(".ffn.gate.bias")] + ".ffn.gate.e_score_correction_bias"
             for sub in ("attn", "ffn"):
@@ -1384,6 +1386,13 @@ class LanguageModel(nn.Module):
                     nk = nk.replace(f".hc_{sub}_{param}", f".{sub}_hc.{param}")
             for old, new in w_remap.items():
                 nk = nk.replace(f".shared_experts.{old}.", f".shared_experts.{new}.")
+            if ".ffn.shared_experts." in nk:
+                if nk in remapped:
+                    raise ValueError(
+                        f"Multiple shared expert weights map to {nk}: "
+                        f"{shared_sources[nk]} and {k}"
+                    )
+                shared_sources[nk] = k
             remapped[nk] = v
         weights = remapped
 
