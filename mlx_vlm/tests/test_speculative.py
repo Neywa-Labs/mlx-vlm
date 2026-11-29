@@ -3253,6 +3253,128 @@ def test_load_bundled_qwen_mtp(
             equal(activated.fc(fc_inputs), standalone_activated.fc(fc_inputs))
 
 
+@parametrize("family", ["qwen3_5", "qwen3_5_moe", "qwen3_next"])
+@parametrize(
+    "prefix",
+    ["language_model.mtp.", "model.language_model.mtp.", "model.mtp."],
+)
+@parametrize("layout", ["hf", "mlx", "affine"])
+def test_load_bundled_qwen_mtp_vlm_prefixes(tmp_path, family, prefix, layout):
+    arch = module("speculative.drafters.qwen3_5_mtp")
+    text = tiny_config(
+        "qwen", hidden_size=128, intermediate_size=128, head_dim=16
+    ).to_dict()
+    text.update(model_type=family + "_text", mtp_num_hidden_layers=1)
+    if family != "qwen3_5":
+        text.update(
+            num_experts=2,
+            num_experts_per_tok=1,
+            shared_expert_intermediate_size=128,
+            moe_intermediate_size=128,
+        )
+    reference = arch.Model(arch.ModelConfig.from_dict({"text_config": text}))
+    reference.set_dtype(mx.bfloat16)
+    config = dict(model_type=family, text_config=text)
+    if family == "qwen3_next":
+        config = dict(text, model_type=family)
+        rope = config.pop("rope_parameters")
+        config.update(
+            rope_theta=rope["rope_theta"],
+            partial_rotary_factor=rope["partial_rotary_factor"],
+            decoder_sparse_step=1,
+            mlp_only_layers=[],
+            full_attention_interval=1,
+        )
+        next_arch = module("models.qwen3_next.language")
+        reference.layers = [
+            next_arch.Qwen3NextDecoderLayer(next_arch.ModelConfig.from_dict(config), 0)
+        ]
+        reference.set_dtype(mx.bfloat16)
+
+    mlx_layout = layout in ("mlx", "affine")
+    if layout == "affine":
+        quant = dict(group_size=32, bits=4, mode="affine")
+        k_quant = dict(group_size=32, bits=8, mode="affine")
+        nn.quantize(
+            reference,
+            **quant,
+            class_predicate=lambda path, layer: (
+                k_quant
+                if path == "layers.0.self_attn.k_proj"
+                else hasattr(layer, "to_quantized")
+            ),
+        )
+        config["quantization"] = {
+            **quant,
+            f"{prefix}layers.0.self_attn.k_proj": k_quant,
+        }
+
+    weights = {
+        prefix + key: value if mlx_layout or value.ndim != 1 else value - 1
+        for key, value in tree_flatten(reference.parameters())
+    }
+    if family == "qwen3_next" and not mlx_layout:
+        for key in list(weights):
+            if ".switch_mlp." in key:
+                for expert, value in enumerate(weights.pop(key)):
+                    weights[key.replace(".switch_mlp.", f".experts.{expert}.")] = value
+    elif family.endswith("moe") and not mlx_layout:
+        moe_pfx = f"{prefix}layers.0.mlp."
+        weights[moe_pfx + "experts.gate_up_proj"] = mx.concatenate(
+            [
+                weights.pop(moe_pfx + f"switch_mlp.{p}.weight")
+                for p in ("gate_proj", "up_proj")
+            ],
+            axis=-2,
+        )
+        weights[moe_pfx + "experts.down_proj"] = weights.pop(
+            moe_pfx + "switch_mlp.down_proj.weight"
+        )
+    weights["model.unused.weight"] = mx.ones((2, 2))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        weights,
+        metadata={"format": "mlx" if mlx_layout else "pt"},
+    )
+
+    draft, kind = load_drafter(str(tmp_path))
+    assert kind == "mtp" and draft.config.model_type == "qwen3_5_mtp"
+    if layout == "affine":
+        assert draft.layers[0].self_attn.k_proj.bits == 8
+        assert draft.layers[0].self_attn.q_proj.bits == 4
+    inputs = mx.random.normal((1, 2, 128)).astype(mx.bfloat16)
+    positions = mx.array([[0, 1]])
+    actual = draft._forward_hidden(inputs, inputs, draft.make_cache(), positions)
+    if family == "qwen3_next":
+        hidden = reference.fc(
+            mx.concatenate(
+                [
+                    reference.pre_fc_norm_embedding(inputs),
+                    reference.pre_fc_norm_hidden(inputs),
+                ],
+                axis=-1,
+            )
+        )
+        expected = reference.norm(
+            reference.layers[0](hidden, mask="causal", cache=KVCache())
+        )
+        equal(actual, expected, atol=1e-3, rtol=1e-3)
+    else:
+        expected = reference._forward_hidden(
+            inputs, inputs, reference.make_cache(), positions
+        )
+        equal(actual, expected)
+    assert mx.isfinite(actual).all().item()
+
+    output = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    standalone, standalone_kind = load_drafter(str(output))
+    assert standalone_kind == kind
+    equal(
+        dict(tree_flatten(draft.parameters())),
+        dict(tree_flatten(standalone.parameters())),
+    )
+
 @parametrize("missing", ["all", "most", "norm"])
 def test_load_bundled_qwen_mtp_rejects_missing_weights(tmp_path, missing):
     config = dict(model_type="qwen3_5", text_config=tiny_config("qwen").to_dict())
