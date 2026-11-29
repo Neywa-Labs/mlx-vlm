@@ -212,16 +212,7 @@ jobs:
         run: |
           read -r -a tests <<< "$TEST_FILES"
           python -m pytest -q -n 3 --dist=worksteal --durations=30 \
-            -k 'not test_distributed_model' \
-            --junitxml=../test-results/${{ matrix.group }}.xml "${tests[@]}"
-
-      - name: Upload test timings
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-timings-${{ matrix.group }}
-          path: test-results/${{ matrix.group }}*.xml
-          retention-days: 14
+            -k 'not test_distributed_model' "${tests[@]}"
 
   distributed:
     name: Distributed models (${{ matrix.dtype }}, ${{ matrix.family }})
@@ -277,12 +268,4 @@ jobs:
           TEST_SELECTION: test_distributed_model and ${{ matrix.dtype }} and (${{ matrix.family }})
         run: |
           python -m pytest -v -s tests/test_models.py -k "$TEST_SELECTION" \
-            --maxfail=1 --durations=16 --junitxml=../test-results/distributed.xml
-
-      - name: Upload test timings
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-timings-distributed-${{ matrix.dtype }}-${{ matrix.family }}
-          path: test-results/distributed.xml
-          retention-days: 14
+            --maxfail=1 --durations=16
