@@ -37,7 +37,6 @@ from .quantization.checkpoint import (
 )
 from .quantization.nvfp4 import replace_scaled_quantized_linears
 from .quantization.one_bit import _quantization_for_path, replace_one_bit_modules
-from .response_parsing import configure_response_parsing
 from .tokenizer_utils import load_tokenizer
 from .trainer.peft.utils import apply_lora_layers
 
@@ -1123,7 +1122,6 @@ def load_processor(
     model_path, add_detokenizer=True, eos_token_ids=None, **kwargs
 ) -> ProcessorMixin:
     processor = AutoProcessor.from_pretrained(model_path, **kwargs)
-    configure_response_parsing(getattr(processor, "tokenizer", processor))
     if add_detokenizer:
         detokenizer_class = load_tokenizer(model_path, return_tokenizer=False)
 

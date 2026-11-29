@@ -28,6 +28,77 @@ from transformers.processing_utils import ProcessorMixin
 from ..base import install_auto_processor_patch, load_chat_template
 
 
+def _normalize_response_template(template):
+    """Copy legacy text-field joins out of the Transformers schema."""
+    if not isinstance(template, dict):
+        return template, {}
+    fields = {}
+    joiners = {}
+    changed = False
+    for name, field in template.get("fields", {}).items():
+        if (
+            isinstance(field, dict)
+            and field.get("content", "text") == "text"
+            and isinstance(field.get("join"), str)
+        ):
+            changed = True
+            if field.get("repeats"):
+                joiners[name] = field["join"]
+            field = {key: value for key, value in field.items() if key != "join"}
+        fields[name] = field
+    return ({**template, "fields": fields} if changed else template), joiners
+
+
+def _join_response_fields(parsed, joiners):
+    if isinstance(parsed, list):
+        return [_join_response_fields(message, joiners) for message in parsed]
+    if not isinstance(parsed, dict):
+        return parsed
+    parsed = dict(parsed)
+    for name, separator in joiners.items():
+        value = parsed.get(name)
+        if isinstance(value, list) and all(isinstance(part, str) for part in value):
+            parsed[name] = separator.join(value)
+    return parsed
+
+
+class _Inkling2ResponseParser:
+    """Preserve legacy joins in both incremental events and the final message."""
+
+    def __init__(self, parser, joiners):
+        self._parser = parser
+        self._joiners = joiners
+        self._opened_fields = {
+            event.get("field")
+            for event in parser.initial_events
+            if event.get("type") == "region_open"
+        }
+
+    def __getattr__(self, name):
+        return getattr(self._parser, name)
+
+    def _join_events(self, events):
+        result = []
+        for event in events:
+            result.append(event)
+            if event.get("type") == "region_open":
+                field = event.get("field")
+                separator = self._joiners.get(field, "")
+                if field in self._opened_fields and separator:
+                    result.append(
+                        {"type": "region_chunk", "field": field, "text": separator}
+                    )
+                self._opened_fields.add(field)
+        return result
+
+    def feed(self, text):
+        return self._join_events(self._parser.feed(text))
+
+    def finalize(self):
+        message, events = self._parser.finalize()
+        return _join_response_fields(message, self._joiners), self._join_events(events)
+
+
 class Inkling2ImageProcessor(BaseImageProcessor):
     model_input_names = ["pixel_values", "image_grid_thw"]
 
@@ -194,6 +265,34 @@ class Inkling2Processor(ProcessorMixin):
             tokenizer.chat_template,
             processor_config.get("image_token", "<|unused_200054|>"),
         )
+
+    @property
+    def response_template(self):
+        """Expose a supported schema while retaining the checkpoint metadata."""
+        template, _ = _normalize_response_template(self.tokenizer.response_template)
+        return template
+
+    def parse_response(self, response, schema=None, *, prefix=None, tools=None):
+        """Parse Inkling's repeated text regions without leaking control tokens."""
+        template, joiners = _normalize_response_template(
+            self.tokenizer.response_template if schema is None else schema
+        )
+        parsed = self.tokenizer.parse_response(
+            response, template, prefix=prefix, tools=tools
+        )
+        return _join_response_fields(parsed, joiners)
+
+    def get_response_parser(self, response_template=None, *, prefix=None, tools=None):
+        """Use the same text joins for streamed events and the completed message."""
+        template, joiners = _normalize_response_template(
+            self.tokenizer.response_template
+            if response_template is None
+            else response_template
+        )
+        parser = self.tokenizer.get_response_parser(
+            template, prefix=prefix, tools=tools
+        )
+        return _Inkling2ResponseParser(parser, joiners) if joiners else parser
 
     def decode(self, *args, **kwargs):
         return self.tokenizer.decode(*args, **kwargs)

@@ -9,9 +9,9 @@ from threading import Lock
 from typing import Any, Dict, List, Optional, Tuple
 
 from fastapi import HTTPException
+from transformers.utils.chat_parsing.response_templates import load_response_template
 
 from ..prompt_utils import _normalize_tool_message
-from ..response_parsing import configure_response_parsing, response_template_prefix
 from ..tools import process_tool_calls
 
 logger = logging.getLogger("mlx_vlm.server")
@@ -230,13 +230,18 @@ def _response_template_tokenizer(processor):
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
     if getattr(tokenizer, "response_template", None) is None:
         return None
-    return configure_response_parsing(tokenizer)
+    return tokenizer
 
 
-def _response_template_prefix(tokenizer, prompt: str) -> str:
-    return response_template_prefix(
-        _reasoning_content_template(tokenizer.response_template), prompt
-    )
+def _response_template_prefix(processor, prompt: str) -> str:
+    if not prompt:
+        return ""
+    template = getattr(processor, "response_template", None)
+    if template is None:
+        template = _response_template_tokenizer(processor).response_template
+    template = load_response_template(_reasoning_content_template(template))
+    # Without an assistant anchor, the parser includes the entire prompt as output.
+    return prompt if template.start_anchor_re.search(prompt) else ""
 
 
 _SPLIT_FIELDS = ("content", "reasoning", "reasoning_content")
@@ -266,12 +271,15 @@ def make_response_stream_state(
     prompt: str = "",
 ):
     tokenizer = _response_template_tokenizer(processor)
-    if tokenizer is not None and hasattr(tokenizer, "get_response_parser"):
+    get_parser = getattr(processor, "get_response_parser", None) or getattr(
+        tokenizer, "get_response_parser", None
+    )
+    if tokenizer is not None and get_parser is not None:
         try:
             return ResponseTemplateStreamState(
-                tokenizer.get_response_parser(
+                get_parser(
                     _reasoning_content_template(tokenizer.response_template),
-                    prefix=_response_template_prefix(tokenizer, prompt),
+                    prefix=_response_template_prefix(processor, prompt),
                 )
             )
         except (AttributeError, TypeError, ValueError):
@@ -507,12 +515,15 @@ def _parse_response_template(
         return None
 
     tokenizer = _response_template_tokenizer(processor)
-    if tokenizer is not None and hasattr(tokenizer, "parse_response"):
+    parse_response = getattr(processor, "parse_response", None) or getattr(
+        tokenizer, "parse_response", None
+    )
+    if tokenizer is not None and parse_response is not None:
         try:
-            parsed = tokenizer.parse_response(
+            parsed = parse_response(
                 text,
                 _reasoning_content_template(tokenizer.response_template),
-                prefix=_response_template_prefix(tokenizer, prompt),
+                prefix=_response_template_prefix(processor, prompt),
             )
             # A turn of tool calls alone is a decoded turn with no content.
             if isinstance(parsed, dict) and (

@@ -7,8 +7,6 @@ from typing import List, Optional
 
 from transformers import AutoTokenizer
 
-from .response_parsing import configure_response_parsing
-
 REPLACEMENT_CHAR = "\ufffd"
 
 
@@ -408,7 +406,7 @@ class TokenizerWrapper:
     """
 
     def __init__(self, tokenizer, detokenizer_class=NaiveStreamingDetokenizer):
-        self._tokenizer = configure_response_parsing(tokenizer)
+        self._tokenizer = tokenizer
         self._detokenizer = detokenizer_class(tokenizer)
 
     def __getattr__(self, attr):
