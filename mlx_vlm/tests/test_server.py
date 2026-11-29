@@ -266,10 +266,13 @@ _INKLING_RESPONSE_TEMPLATE = {
 
 
 def _inkling_processor(template=_INKLING_RESPONSE_TEMPLATE, **attributes):
-    from mlx_vlm.models.inkling2 import Inkling2Processor
+    from mlx_vlm.models.inkling2.processing_inkling2 import (
+        Inkling2Processor,
+        _Inkling2Tokenizer,
+    )
 
     processor = Inkling2Processor.__new__(Inkling2Processor)
-    processor.tokenizer = _ResponseTemplateTokenizer(template)
+    processor.tokenizer = _Inkling2Tokenizer(_ResponseTemplateTokenizer(template))
     for name, value in attributes.items():
         setattr(processor, name, value)
     return processor
@@ -8007,7 +8010,7 @@ def test_inkling_processor_legacy_join(separator, chunk_size, prefilled):
     chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
     assert _thoughts(_feed_thinking(state, chunks, last=True)) == expected
     assert server._split_thinking(text, processor=processor, prompt=prompt) == expected
-    assert processor.tokenizer.response_template == template
+    assert processor.tokenizer._tokenizer.response_template == template
 
 
 def test_response_template_thinking_stream():

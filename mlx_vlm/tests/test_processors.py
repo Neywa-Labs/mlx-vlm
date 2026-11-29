@@ -5562,7 +5562,8 @@ def inkling_processor():
     from mlx_vlm.models.inkling2 import Inkling2ImageProcessor, Inkling2Processor
 
     tokenizer = PreTrainedTokenizerFast(
-        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]"))
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+        response_template=_inkling_response_template(""),
     )
     return Inkling2Processor(Inkling2ImageProcessor(), tokenizer)
 
@@ -5611,7 +5612,7 @@ def test_inkling2_response_parsing(inkling_processor, separator, chunk_size, pre
             )
             == expected_text
         )
-    assert tokenizer.response_template is template
+    assert tokenizer._tokenizer.response_template is template
     assert template == original
     assert "parse_response" not in tokenizer.__dict__
     assert "get_response_parser" not in tokenizer.__dict__
@@ -5654,6 +5655,37 @@ def test_inkling2_explicit_response_schema(inkling_processor, legacy):
     parser.feed(text)
     assert parser.finalize()[0] == parsed
     assert template == original
+
+
+def test_inkling2_tokenizer_round_trip(inkling_processor, tmp_path):
+    from mlx_vlm.models.inkling2 import Inkling2Processor
+
+    processor = inkling_processor
+    tokenizer = processor.tokenizer
+    original = _inkling_response_template(" / ")
+    tokenizer.response_template = deepcopy(original)
+    tokenizer.padding_side = "left"
+    assert tokenizer._tokenizer.padding_side == "left"
+    assert tokenizer("word")["input_ids"] == tokenizer.encode("word")
+    assert len(tokenizer) == len(tokenizer._tokenizer)
+
+    text = "<answer>A</part><answer>B</part>"
+    tokenizer.add_tokens([text])
+    assert (
+        processor.parse_response(tokenizer.encode(text), prefix=[])["content"]
+        == "A / B"
+    )
+    processor.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert saved["response_template"] == original
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "inkling2", "eos_token_id": 0})
+    )
+    restored = Inkling2Processor.from_pretrained(tmp_path)
+    assert restored.parse_response(text, prefix="")["content"] == "A / B"
+    assert restored.tokenizer._tokenizer.response_template == original
+    reused = Inkling2Processor(restored.image_processor, restored.tokenizer)
+    assert reused.parse_response(text, prefix="")["content"] == "A / B"
 
 
 def test_inkling2_image_padding_transparency_and_placeholder_counts():

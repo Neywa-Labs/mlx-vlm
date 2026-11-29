@@ -233,13 +233,10 @@ def _response_template_tokenizer(processor):
     return tokenizer
 
 
-def _response_template_prefix(processor, prompt: str) -> str:
+def _response_template_prefix(tokenizer, prompt: str) -> str:
     if not prompt:
         return ""
-    template = getattr(processor, "response_template", None)
-    if template is None:
-        template = _response_template_tokenizer(processor).response_template
-    template = load_response_template(_reasoning_content_template(template))
+    template = load_response_template(tokenizer.response_template)
     # Without an assistant anchor, the parser includes the entire prompt as output.
     return prompt if template.start_anchor_re.search(prompt) else ""
 
@@ -271,15 +268,12 @@ def make_response_stream_state(
     prompt: str = "",
 ):
     tokenizer = _response_template_tokenizer(processor)
-    get_parser = getattr(processor, "get_response_parser", None) or getattr(
-        tokenizer, "get_response_parser", None
-    )
-    if tokenizer is not None and get_parser is not None:
+    if tokenizer is not None and hasattr(tokenizer, "get_response_parser"):
         try:
             return ResponseTemplateStreamState(
-                get_parser(
+                tokenizer.get_response_parser(
                     _reasoning_content_template(tokenizer.response_template),
-                    prefix=_response_template_prefix(processor, prompt),
+                    prefix=_response_template_prefix(tokenizer, prompt),
                 )
             )
         except (AttributeError, TypeError, ValueError):
@@ -515,15 +509,12 @@ def _parse_response_template(
         return None
 
     tokenizer = _response_template_tokenizer(processor)
-    parse_response = getattr(processor, "parse_response", None) or getattr(
-        tokenizer, "parse_response", None
-    )
-    if tokenizer is not None and parse_response is not None:
+    if tokenizer is not None and hasattr(tokenizer, "parse_response"):
         try:
-            parsed = parse_response(
+            parsed = tokenizer.parse_response(
                 text,
                 _reasoning_content_template(tokenizer.response_template),
-                prefix=_response_template_prefix(processor, prompt),
+                prefix=_response_template_prefix(tokenizer, prompt),
             )
             # A turn of tool calls alone is a decoded turn with no content.
             if isinstance(parsed, dict) and (
