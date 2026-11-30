@@ -31,6 +31,7 @@
     "pixtral_ip": ["pixtral.image_processing_pixtral", null],
     "omni": ["qwen3_omni_moe", "Qwen3OmniMoeProcessor"],
     "qwen3": ["qwen3_vl", "Qwen3VLProcessor"],
+    "wemm": ["wemm_video", "WeMMVideoProcessor"],
     "smolvlm": ["smolvlm", "SmolVLMProcessor"],
     "step3p7": ["step3p7", "Step3VLProcessor"],
     "ocr": ["unlimited_ocr.processing_unlimitedocr", "UnlimitedOCRProcessor"],
@@ -41,6 +42,21 @@
       "nemotron_h_nano_omni.processing_nemotron_h_nano_omni",
       "NemotronHNanoOmniProcessor"
     ]
+  },
+  "native_qwen_checkpoints": {
+    "qwen3_vl": {"processor": "qwen3_vl", "config": {"model_type": "qwen3_vl"}},
+    "wemm_dense": {
+      "processor": "wemm_video",
+      "config": {"model_type": "wemm_video", "text_config": {"model_type": "qwen3_5_text"}, "audio_config": {"num_mel_bins": 4}}
+    },
+    "wemm_moe": {
+      "processor": "wemm_video",
+      "config": {
+        "model_type": "wemm_video",
+        "audio_config": {"num_mel_bins": 4},
+        "text_config": {"model_type": "qwen3_5_moe_text", "num_experts": 2}
+      }
+    }
   },
   "smoke": {
     "llava": {"class": "LlavaProcessor", "family": "llava"},
@@ -83,6 +99,7 @@
     "qwen2_vl": {"class": "Qwen2VLProcessor", "family": "qwen_vl"},
     "qwen2_5_vl": {"class": "Qwen2_5_VLProcessor", "family": "qwen_vl"},
     "qwen3_vl": {"class": "Qwen3VLProcessor", "modes": ["image"], "family": "qwen_vl"},
+    "wemm_video": {"class": "WeMMVideoProcessor", "image_placeholder": "<|vision_start|><|image_pad|><|vision_end|>", "kwargs": {"audio_config": {"num_mel_bins": 4}}},
     "qwen3_omni_moe": {
       "class": "Qwen3OmniMoeProcessor",
       "tokenizer": {
@@ -113,6 +130,7 @@
     "ernie4_5_moe_vl": {"class": "Ernie4_5_VLProcessor"}
   },
   "routes": [
+    ["wemm_video", "wemm_video", "WeMMVideoProcessor"],
     ["inkling2", "inkling2", "Inkling2Processor"],
     ["inkling2_loop", "inkling2", "Inkling2Processor"],
     ["mistral_large4", "mistral_large4", "Mistral3Processor"],

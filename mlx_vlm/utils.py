@@ -2129,8 +2129,8 @@ def prepare_inputs(
 
     video_fps = None
     supplied_video_metadata = kwargs.pop("video_metadata", None)
-    video_metadata = None
-    if has_videos:
+    video_metadata = supplied_video_metadata
+    if has_videos and not getattr(processor, "handles_video_loading", False):
         if not isinstance(videos, list):
             videos = [videos]
         sampling_overrides = {
