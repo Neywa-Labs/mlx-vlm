@@ -2756,6 +2756,42 @@ def test_qwen3_vl_sanitize_drops_lm_head_only_when_tied(tied):
     assert model.sanitize(dict(once)).keys() == once.keys()
 
 
+def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch):
+    module = importlib.import_module("mlx_vlm.models.qwen3_vl")
+    fields = model_case("TestGetInputEmbeddings.qwen3_vl_input_embeddings")["config"]
+    config = build_config(module, fields).vision_config
+    mx.random.seed(31)
+    embed = module.VisionModel(config).patch_embed
+    embed.proj.bias = mx.random.normal(embed.proj.bias.shape)
+    shape = (config.in_channels, config.temporal_patch_size) + (config.patch_size,) * 2
+    pixels = mx.random.normal((16, math.prod(shape)))
+    conv = embed.proj(pixels.reshape(-1, *shape).moveaxis(1, 4))
+
+    def fail(*args, **kwargs):
+        raise AssertionError("patch embed should not call conv3d")
+
+    monkeypatch.setattr(mx, "conv3d", fail)
+    np.testing.assert_allclose(
+        embed(pixels), conv.reshape(16, -1), rtol=1e-4, atol=1e-4
+    )
+
+
+@pytest.mark.skipif("MLX_DISABLE_COMPILE" in os.environ, reason="compile disabled")
+def test_qwen3_vl_rotary_is_compiled(monkeypatch):
+    vision = importlib.import_module("mlx_vlm.models.qwen3_vl.vision")
+    calls = []
+    rotate_half = vision.rotate_half
+    monkeypatch.setattr(
+        vision, "rotate_half", lambda x: calls.append(1) or rotate_half(x)
+    )
+    x = mx.random.normal((1, 7, 2, 8))
+    freqs = mx.random.normal((7, 4))
+    for _ in range(2):
+        mx.eval(vision.apply_rotary_pos_emb_vision(x, freqs))
+    # A compiled function traces once per shape; an eager one runs every call.
+    assert len(calls) <= 1
+
+
 def test_lfm2_encoder_sanitize_and_dispatch():
     case = next(case for case in DATA["cases"] if case["module"] == "lfm2_encoder")
     module = importlib.import_module("mlx_vlm.models.lfm2_encoder")
@@ -3218,6 +3254,155 @@ def test_dense_model(name):
     config = DATA["dense"][name]
     model = module.Model(module.ModelConfig.from_dict(copy.deepcopy(config)))
     ModelChecks().forward_cache(model, config["vocab_size"])
+
+
+@pytest.fixture
+def omoikane_model():
+    from mlx_vlm.models import omoikane
+
+    mx.random.seed(42)
+    model = omoikane.Model(omoikane.ModelConfig.from_dict(DATA["dense"]["omoikane"]))
+    model.eval()
+    return model
+
+
+def test_omoikane_padding_and_cached_decode(omoikane_model):
+    model = omoikane_model
+    ids = mx.array([[3, 7, 12]])
+    mask = mx.array([[0, 0, 1, 1, 1], [1, 1, 1, 0, 0]])
+    padded = mx.array([[2, 2, 3, 7, 12], [3, 7, 12, 2, 2]])
+    expected = model(ids).logits[0]
+    cache = model.make_cache()
+    for prompt_cache in (None, cache):
+        logits = model(padded, mask=mask, cache=prompt_cache).logits
+        for actual in (logits[0, 2:], logits[1, :3]):
+            assert mx.allclose(actual, expected, atol=1e-4).item()
+    # Subsequent decode has no caller-supplied mask.
+    next_logits = model(mx.array([[8], [8]]), cache=cache).logits[:, -1]
+    expected = model(mx.array([[3, 7, 12, 8]])).logits[:, -1]
+    assert mx.allclose(next_logits, expected, atol=1e-4).item()
+
+
+@pytest.mark.parametrize("scheme", ["uniform", "turboquant"])
+def test_omoikane_quantized_generation_preserves_latent_cache(omoikane_model, scheme):
+    from mlx_vlm.generate.ar import generate_step
+    from mlx_vlm.models.cache import BatchKVCache
+
+    model = omoikane_model
+    batch_cache = _make_cache(
+        model.language_model, [2, 0], kv_bits=4, kv_quant_scheme=scheme
+    )
+    assert isinstance(batch_cache[1], BatchKVCache)
+    padded = mx.array([[2, 2, 3, 7], [5, 6, 3, 7]])
+    batched = model(padded, cache=batch_cache).logits[0, -1]
+    unpadded = mx.array([[3, 7]])
+    assert mx.allclose(batched, model(unpadded).logits[0, -1], atol=1e-4).item()
+
+    def tokens(ids, mask, **kwargs):
+        return [
+            token
+            for token, _ in generate_step(
+                ids,
+                model,
+                None,
+                mask,
+                temperature=0,
+                max_tokens=3,
+                prefill_step_size=1,
+                **kwargs,
+            )
+        ]
+
+    baseline = tokens(unpadded, None)
+    cache = model.make_cache()
+    assert (
+        tokens(
+            padded[:1],
+            mx.array([[0, 0, 1, 1]]),
+            prompt_cache=cache,
+            kv_bits=4,
+            kv_quant_scheme=scheme,
+            quantized_kv_start=0,
+        )
+        == baseline
+    )
+    assert isinstance(cache[1], KVCache)
+
+
+def test_omoikane_moe_defaults_and_top1():
+    from mlx_vlm.models.omoikane import ModelConfig
+    from mlx_vlm.models.omoikane.language import OmoikaneMoEGate
+
+    config = ModelConfig()
+    assert config.moe_config["n_routed_experts"] == 16
+    assert config.moe_config["moe_intermediate_size"] == 96
+    assert config.moe_config["group_limited_routing"] == {"n_group": 4, "topk_group": 2}
+    assert ModelConfig(moe_config={}).moe_config == {}
+
+    for normalize, expected in ((True, 3.0), (False, 1.5)):
+        config = ModelConfig(
+            hidden_size=8,
+            moe_config={
+                "n_routed_experts": 4,
+                "num_experts_per_tok": 1,
+                "norm_topk_prob": normalize,
+                "group_limited_routing": {"n_group": 4, "topk_group": 1},
+                "routed_scaling_factor": 3.0,
+            },
+        )
+        gate = OmoikaneMoEGate(config)
+        _, weights = gate(mx.ones((1, 1, 8)))
+        assert weights.item() == expected
+
+
+def test_omoikane_training_checkpoint_layout():
+    from mlx_vlm.models import omoikane
+
+    config = omoikane.ModelConfig.from_dict(copy.deepcopy(DATA["dense"]["omoikane"]))
+    mx.random.seed(3)
+    model = omoikane.Model(config)
+    model.eval()
+    params = {
+        k.removeprefix("language_model."): mx.random.normal(v.shape) * 0.1
+        for k, v in tree_flatten(model.parameters())
+    }
+    model.load_weights([(f"language_model.{k}", v) for k, v in params.items()])
+    mla = config.mla_config
+
+    # The training checkpoint stacks gate|up per expert, keeps kv_b_proj whole,
+    # stores convolutions as [channels, 1, kernel], and the MTP module as the
+    # layer after the last.
+    hub = {}
+    for k, v in params.items():
+        if "conv1d.weight" in k:
+            hub[k] = v.moveaxis(1, 2)
+        elif ".switch_mlp.gate_proj." in k:
+            prefix = k.split(".switch_mlp.")[0]
+            up = params[k.replace(".gate_proj.", ".up_proj.")]
+            hub[f"{prefix}.experts.gate_up_proj"] = mx.concatenate([v, up], axis=1)
+        elif ".switch_mlp.down_proj." in k:
+            hub[f"{k.split('.switch_mlp.')[0]}.experts.down_proj"] = v
+        elif k.endswith(".self_attn.embed_q.weight"):
+            prefix = k.removesuffix("embed_q.weight")
+            kv_b = mx.concatenate(
+                [v.swapaxes(-1, -2), params[f"{prefix}unembed_out.weight"]], axis=1
+            )
+            hub[f"{prefix}kv_b_proj.weight"] = kv_b.reshape(-1, mla["kv_lora_rank"])
+        elif ".switch_mlp.up_proj." not in k and "unembed_out" not in k:
+            hub[k] = v
+    mtp = f"model.layers.{config.num_hidden_layers}"
+    hub[f"{mtp}.eh_proj.weight"] = mx.zeros((64, 128))
+    hub["lm_head.weight"] = mx.zeros((128, 64))
+
+    once = model.sanitize(dict(hub))
+    assert set(once) == {f"language_model.{k}" for k in params}
+    twice = model.sanitize(dict(once))
+    assert all(mx.array_equal(once[k], twice[k]).item() for k in once)
+
+    ids = mx.array([[1, 5, 9, 13, 2]])
+    loaded = omoikane.Model(config)
+    loaded.load_weights(list(once.items()), strict=True)
+    assert mx.allclose(loaded(ids).logits, model(ids).logits).item()
 
 
 def tiny_config(family, profile=None, **overrides):
@@ -3696,14 +3881,17 @@ def _make_distributed_test_model(family, dtype, quant_mode="none"):
     return model
 
 
-def _distributed_model_outputs(model, stage, barrier=None):
+def _distributed_model_outputs(model, stage, barrier=None, *, warmup=False):
+    assert not warmup or barrier is None, "Sharded checks require the full workload"
     outputs = {}
     config = getattr(model, "args", None) or model.config
+    chunks = ([1, 7, 9, 3, 11, 15, 2, 6, 8, 10, 12, 14], [13], [17], [19], [2, 4, 6])
+    if warmup:
+        # Prefill, one-token decode, and chunked decode cover the input shapes.
+        chunks = chunks[:2] + chunks[-1:]
     for batch in (1, 4):
         cache = make_prompt_cache(model)
-        for step, tokens in enumerate(
-            ([1, 7, 9, 3, 11, 15, 2, 6, 8, 10, 12, 14], [13], [17], [19], [2, 4, 6])
-        ):
+        for step, tokens in enumerate(chunks):
             stage(f"batch={batch} step={step}")
             ids = mx.array(
                 [
@@ -3722,7 +3910,7 @@ def _distributed_model_outputs(model, stage, barrier=None):
     if getattr(config, "model_type", None) == "ernie5_5_moe":
         from mlx_vlm.tests.test_speculative import distributed_echo_outputs
 
-        outputs.update(distributed_echo_outputs(model, stage, barrier))
+        outputs.update(distributed_echo_outputs(model, stage, barrier, warmup=warmup))
     # Copy only after every rank has finished all GPU work. Interleaving CPU
     # transfers with another rank's next GPU collective can deadlock Metal.
     # FP32 preserves the BF16 values that NumPy cannot represent directly.
@@ -3776,11 +3964,11 @@ def _distributed_model_worker(family, dtype_name, quant_mode="none"):
                     sharded.shard(group)
             stage("evaluating sharded weights")
             mx.eval(sharded.parameters())
-            # Metal kernels are initialized per process. Warm each rank with
-            # the reference while its peers are idle, before any rank can
-            # enqueue a collective that waits on a still-compiling peer.
-            stage("reference outputs")
-            expected = _distributed_model_outputs(reference, stage)
+            # Only rank 0 supplies the reference. Other ranks still warm their
+            # process-local Metal kernels while peers are idle, but need not
+            # repeat the full reference and generation checks.
+            stage("reference outputs" if rank == 0 else "warming kernels")
+            expected = _distributed_model_outputs(reference, stage, warmup=rank != 0)
             if rank == 0:
                 np.savez(barrier_dir / "reference.npz", **expected)
             del expected
@@ -3942,21 +4130,37 @@ def test_distributed_output_validation_preserves_tolerances():
         _check_distributed_model_outputs(expected, ranks, 0)
 
 
-def test_distributed_outputs_finish_gpu_steps_before_cpu_transfers():
+@pytest.mark.parametrize("warmup", [False, True])
+def test_distributed_outputs_finish_gpu_steps_before_cpu_transfers(warmup):
     barriers = []
+    stages = []
     model = MagicMock(args=NS(vocab_size=32))
     model.make_cache.return_value = []
     model.side_effect = lambda ids, cache: NS(logits=ids.astype(mx.bfloat16))
     to_numpy = np.array
 
     def copy_output(value):
-        assert len(barriers) == 10, "CPU transfer overlaps a peer's next GPU step"
+        assert len(stages) == (6 if warmup else 10), "CPU transfer overlaps GPU work"
+        if not warmup:
+            assert len(barriers) == 10, "CPU transfer overlaps a peer's next GPU step"
         return to_numpy(value)
 
     with patch.object(np, "array", side_effect=copy_output):
-        outputs = _distributed_model_outputs(model, lambda _: None, barriers.append)
-    assert list(outputs) == barriers
-    assert outputs["batch=4-step=4"].shape == (4, 3)
+        outputs = _distributed_model_outputs(
+            model, stages.append, None if warmup else barriers.append, warmup=warmup
+        )
+    if not warmup:
+        assert list(outputs) == barriers
+    assert [value.shape for value in outputs.values()] == [
+        (batch, length)
+        for batch in (1, 4)
+        for length in ((12, 1, 3) if warmup else (12, 1, 1, 1, 3))
+    ]
+
+
+def test_distributed_warmup_rejects_sharded_checks():
+    with pytest.raises(AssertionError, match="full workload"):
+        _distributed_model_outputs(None, None, barrier=lambda _: None, warmup=True)
 
 
 def test_distributed_worker_missing_output_preserves_diagnostics():
@@ -5020,6 +5224,42 @@ def test_qwen3_omni_rope_delta_ignores_batch_padding():
     _, rope_deltas = model.get_rope_index(input_ids, attention_mask=attention_mask)
 
     assert rope_deltas.tolist() == [[0], [0]]
+
+
+def test_qwen3_omni_explicit_mask_is_trimmed_to_cached_keys():
+    # Regression for #2731: the mask was cut to ``offset + L + 1`` columns,
+    # one more than the cached keys, so a wider explicit mask failed to
+    # broadcast, and a forward without cache or position ids crashed.
+    case = next(c for c in DATA["rotating_cache"] if c["module"] == "qwen3_omni_moe")
+    mx.random.seed(31)
+    model, config = rotating_language_model(case)
+    model.eval()
+    text = model.model
+    ids = (mx.arange(12)[None] * 7 + 3) % config.vocab_size
+
+    def prefill():
+        cache = [KVCache() for _ in text.layers]
+        mx.eval(text(ids[:, :8], cache=cache))
+        return cache
+
+    cache = prefill()
+    expected = mx.concatenate(
+        [text(ids[:, t : t + 1], cache=cache) for t in range(8, 12)], axis=1
+    )
+    # Verify the last 4 tokens in one forward with explicit causal masks, one
+    # as wide as the cached keys and one built over a longer key range.
+    for width in (12, 16):
+        mask = mx.arange(8, 12)[:, None] >= mx.arange(width)[None]
+        out = text(ids[:, 8:], cache=prefill(), mask=mask)
+        np.testing.assert_allclose(
+            np.array(out), np.array(expected), atol=1e-4, rtol=1e-4
+        )
+
+    uncached = text(ids[:, :8])
+    cached = text(ids[:, :8], cache=[KVCache() for _ in text.layers])
+    np.testing.assert_allclose(
+        np.array(uncached), np.array(cached), atol=1e-4, rtol=1e-4
+    )
 
 
 # Patch embedding layouts
@@ -7836,6 +8076,29 @@ def _inkling2_native_weights(model):
     return weights
 
 
+def test_inkling2_legacy_mlx_loop_weights():
+    model = make_inkling2_model("mini")
+    expected = dict(tree_flatten(model.parameters()))
+    legacy = expected.copy()
+    legacy["language_model.model.message_input.query"] = legacy.pop(
+        "language_model.model.message_queries"
+    )
+    layer = "language_model.model.layers.1"
+    for gate, controller in (("q", "attn"), ("k", "k"), ("v", "v"), ("mlp", "mlp")):
+        for projection, weight in (
+            ("down_proj", "down_weight"),
+            ("forget_gate_proj", "forget_weight"),
+            ("message_gate_proj", "gain_weight"),
+        ):
+            legacy[f"{layer}.{gate}_message_gate.{projection}.weight"] = legacy.pop(
+                f"{layer}.controllers.{controller}.{weight}"
+            )
+
+    sanitized = model.sanitize(legacy)
+    assert sanitized.keys() == expected.keys()
+    assert all(sanitized[key] is value for key, value in expected.items())
+
+
 @pytest.mark.parametrize("inkling2_model", ["small", "mini"], indirect=True)
 def test_inkling2_native_checkpoint_and_mixed_quantization(inkling2_model, tmp_path):
     from mlx_vlm.convert import convert
@@ -8338,6 +8601,122 @@ class TestGraniteDocling:
         )
         assert route.shape == (2,) and route.dtype == mx.bool_
 
+    @pytest.mark.parametrize("fine", [False, True])
+    def test_auto_fine_route_encodes_once_and_fits_the_prompt(self, fine):
+        model = self._model(use_fine_route=True, router=True)
+        pixel_values = mx.random.normal((1, 2, 3, 16, 16))
+        options = {"pixel_attention_mask": mx.array([[True, True]])}
+        ids = self._prompt(4, 2)
+        mask = mx.ones(ids.shape, dtype=mx.int32)
+        encode = type(model.vision_model).encode
+        logit = mx.array([8.0 if fine else -8.0])
+        with (
+            patch.object(type(model.density_router), "__call__", return_value=logit),
+            patch.object(
+                type(model.vision_model), "encode", autospec=True, side_effect=encode
+            ) as encoder,
+        ):
+            kwargs = {**options, "auto_fine_route": mx.array([True])}
+            routed_ids, routed_mask = model.resolve_generation_inputs(
+                ids, pixel_values, mask, kwargs
+            )
+            routed = model.get_input_embeddings(
+                routed_ids, pixel_values=pixel_values, **kwargs
+            )
+            # The router decision and the image tokens come from one encoder pass.
+            assert encoder.call_count == 1
+
+        # The inputs are those of the path the router chose.
+        tokens_per_tile = 16 if fine else 4
+        expected_ids = self._prompt(tokens_per_tile, 2)
+        assert routed_ids.tolist() == expected_ids.tolist()
+        assert routed_mask.shape == expected_ids.shape
+        assert "auto_fine_route" not in kwargs
+        assert ("tile_fine_mask" in kwargs) == fine
+        fixed = {**options, "tile_fine_mask": mx.array([True])} if fine else options
+        expected = model.get_input_embeddings(
+            expected_ids, pixel_values=pixel_values, **fixed
+        )
+        for key in ("inputs_embeds", "deepstack_visual_embeds"):
+            assert mx.allclose(getattr(routed, key), getattr(expected, key), atol=1e-6)
+
+    @pytest.mark.parametrize("routes", [[True, False], [False, True]])
+    def test_auto_routes_pages_independently(self, routes):
+        model = self._model(use_fine_route=True, router=True)
+        pixels = mx.random.normal((1, 3, 3, 16, 16))
+        ids = self._prompt(4, 3)
+        page_sizes = [1, 2]
+        options = {
+            "auto_fine_route": mx.array([True]),
+            "image_tiles_per_page": mx.array(page_sizes),
+        }
+        logits = mx.array([8.0 if fine else -8.0 for fine in routes])
+        encode = type(model.vision_model).encode
+        with (
+            patch.object(
+                type(model.density_router), "__call__", return_value=logits
+            ) as router,
+            patch.object(
+                type(model.vision_model), "encode", autospec=True, side_effect=encode
+            ) as encoder,
+        ):
+            for cached in (False, True):
+                kwargs = dict(options)
+                if cached:
+                    kwargs["cached_image_features"] = features
+                routed_ids, _ = model.resolve_generation_inputs(
+                    ids, pixels, None, kwargs
+                )
+                features = kwargs["cached_image_features"]
+                routed = model.get_input_embeddings(
+                    routed_ids, pixel_values=pixels, **kwargs
+                )
+            assert encoder.call_count == router.call_count == 1
+            assert router.call_args.args[-1] == page_sizes
+
+        expected_pages = [
+            model.encode_images(
+                page, **({"tile_fine_mask": mx.array([True])} if fine else {})
+            )
+            for page, fine in zip((pixels[:, :1], pixels[:, 1:]), routes)
+        ]
+        positions = np.flatnonzero(np.asarray(routed_ids[0]) == self.IMAGE_TOKEN)
+        counts = [
+            len(span)
+            for span in np.split(positions, np.flatnonzero(np.diff(positions) > 1) + 1)
+        ]
+        assert counts == [
+            16 if fine else 4 for fine in (routes[0], routes[1], routes[1])
+        ]
+        for index, key in enumerate(("inputs_embeds", "deepstack_visual_embeds")):
+            expected = mx.concatenate([page[index] for page in expected_pages])
+            assert mx.allclose(
+                getattr(routed, key)[0, mx.array(positions)], expected, atol=1e-6
+            )
+
+    def test_auto_fine_route_is_resolved_before_the_embeddings(self):
+        model = self._model(use_fine_route=True, router=True)
+        pixel_values = mx.random.normal((1, 1, 3, 16, 16))
+        with pytest.raises(ValueError, match="generate and stream_generate"):
+            model.get_input_embeddings(
+                self._prompt(4, 1),
+                pixel_values=pixel_values,
+                auto_fine_route=mx.array([True]),
+            )
+        with pytest.raises(ValueError, match="no density router"):
+            self._model(use_fine_route=True).resolve_generation_inputs(
+                self._prompt(4, 1),
+                pixel_values,
+                None,
+                {"auto_fine_route": mx.array([True])},
+            )
+        # Without the setting, the prompt and the options stay as they are.
+        ids, kwargs = self._prompt(4, 1), {}
+        same_ids, mask = model.resolve_generation_inputs(
+            ids, pixel_values, None, kwargs
+        )
+        assert same_ids is ids and mask is None and kwargs == {}
+
     def test_router_needs_the_fine_route(self):
         with pytest.raises(ValueError, match="use_fine_route"):
             self._config(router=True)
@@ -8376,3 +8755,200 @@ class TestGraniteDocling:
             assert once[name].shape == value.shape, name
             assert np.array_equal(np.array(twice[name]), np.array(once[name])), name
         model.load_weights(list(once.items()), strict=True)
+
+
+@pytest.fixture
+def mistral_contrastive_model():
+    from mlx_vlm.models.mistral_contrastive import Model, ModelConfig
+
+    mx.random.seed(42)
+    return Model(
+        ModelConfig(
+            text_vocab_size=64,
+            text_dim=64,
+            text_head_dim=16,
+            text_num_attention_heads=4,
+            text_num_hidden_layers=2,
+            text_intermediate_size=128,
+            vision_dim=64,
+            vision_head_dim=16,
+            vision_num_attention_heads=4,
+            vision_num_hidden_layers=2,
+            vision_intermediate_size=128,
+            temporal_num_attention_heads=4,
+            temporal_num_hidden_layers=2,
+            projection_dim=32,
+        )
+    )
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("geometry", [(1, 2, 3), (3, 4, 2)])
+@pytest.mark.parametrize("fallback", [False, True])
+def test_mistral_contrastive_rotary(monkeypatch, dtype, geometry, fallback):
+    from mlx_vlm.models import rope_utils
+    from mlx_vlm.models.mistral_contrastive.mistral_contrastive import (
+        _rotary_cos_sin,
+        _spatial_angles,
+    )
+
+    if fallback:
+        monkeypatch.setattr(rope_utils, "_HAS_METAL", False)
+    batch, height, width = geometry
+    dim, heads = 16, 3
+    rng = np.random.default_rng(42)
+    q, k = (
+        mx.array(
+            rng.standard_normal((batch, height * width, heads, dim)), dtype
+        ).transpose(0, 2, 1, 3)
+        for _ in range(2)
+    )
+    angles = _spatial_angles(dim, height, width, 10000.0)
+    cos, sin = _rotary_cos_sin(angles, batch)
+    outputs = rope_utils.apply_rotary_pos_emb_even_odd(q, k, cos, sin)
+    freqs = 10000.0 ** (-np.arange(0, dim, 2, dtype=np.float32) / dim)
+    rows = np.repeat(np.arange(height), width)[:, None] * freqs[None, ::2]
+    cols = np.tile(np.arange(width), height)[:, None] * freqs[None, 1::2]
+    rotations = np.exp(1j * np.concatenate([rows, cols], axis=-1))
+    for source, actual in zip((q, k), outputs):
+        pairs = np.array(source.astype(mx.float32)).reshape(
+            batch, heads, height * width, dim // 2, 2
+        )
+        rotated = (pairs[..., 0] + 1j * pairs[..., 1]) * rotations
+        expected = np.stack([rotated.real, rotated.imag], axis=-1).reshape(source.shape)
+        expected = mx.array(expected, dtype).astype(mx.float32)
+        assert actual.dtype == dtype
+        np.testing.assert_allclose(
+            actual.astype(mx.float32),
+            expected,
+            atol=2e-6,
+            rtol=8e-3 if dtype == mx.bfloat16 else 2e-6,
+        )
+
+
+def test_mistral_contrastive_eos_pooling_and_padding(mistral_contrastive_model):
+    model = mistral_contrastive_model
+    solo = model(mx.array([[1, 7, 2]])).text_embeds
+    # Padding and tokens after the first EOS must not affect causal EOS pooling.
+    ids = mx.array([[1, 7, 2, 0, 0], [1, 7, 2, 9, 2]])
+    batch = model(
+        ids, attention_mask=mx.array([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]])
+    ).text_embeds
+    np.testing.assert_allclose(batch, mx.repeat(solo, 2, axis=0), atol=1e-5)
+    raw = model.get_text_features(ids, normalize=False)
+    np.testing.assert_allclose(
+        batch, raw / mx.linalg.norm(raw, axis=-1, keepdims=True), atol=1e-5
+    )
+    with pytest.raises(ValueError, match="eos_token_id"):
+        model(mx.array([[1, 3, 4]]))
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+def test_mistral_contrastive_rms_norm(dtype):
+    from mlx_vlm.models.mistral_contrastive.mistral_contrastive import RMSNorm
+
+    norm = RMSNorm(64, 1e-5)
+    norm.weight = mx.linspace(0.1, 2.0, 64).astype(dtype)
+    x = mx.random.normal((3, 8, 64)).astype(dtype)
+    for scale in (1e-4, 1, 100):
+        value = x * scale
+        expected = (
+            mx.fast.rms_norm(value.astype(mx.float32), None, norm.eps).astype(dtype)
+            * norm.weight
+        )
+        actual = norm(value)
+        assert actual.dtype == dtype
+        np.testing.assert_array_equal(
+            actual.astype(mx.float32), expected.astype(mx.float32)
+        )
+
+
+def test_mistral_contrastive_images_video_and_logits(mistral_contrastive_model):
+    model = mistral_contrastive_model
+    images = [
+        mx.random.normal((3, 56, 84)),
+        mx.random.normal((3, 84, 56)),
+        mx.random.normal((3, 56, 84)),
+    ]
+    batch = model.get_image_features(images)
+    single = mx.concatenate([model.get_image_features(image[None]) for image in images])
+    np.testing.assert_allclose(batch, single, atol=1e-5)
+    clips = [mx.stack([images[0], images[2]]), images[1][None]]
+    video = model.get_video_features(clips)
+    assert video.shape == (2, 32) and video.dtype == mx.float32
+    np.testing.assert_allclose(mx.linalg.norm(video, axis=-1), [1, 1], atol=1e-5)
+    for key, values in [("pixel_values", images), ("video_pixel_values", clips)]:
+        output = model(mx.array([[1, 2]]), **{key: values})
+        visual = output.image_embeds if key == "pixel_values" else output.video_embeds
+        np.testing.assert_allclose(
+            output.logits_per_text,
+            mx.exp(model.logit_scale) * output.text_embeds @ visual.T,
+            atol=1e-5,
+        )
+    with pytest.raises(ValueError, match="multiples"):
+        model.get_image_features(mx.zeros((1, 3, 28, 30)))
+    with pytest.raises(ValueError, match="T > 0"):
+        model.get_video_features([mx.zeros((0, 3, 28, 28))])
+
+
+def test_mistral_contrastive_patch_unfold_order(mistral_contrastive_model):
+    merger = mistral_contrastive_model.vision_model.patch_merger
+    image = np.arange(4 * 6 * 64, dtype=np.float32).reshape(4, 6, 64)
+    # Independently enumerate channel-first 2x2 windows as torch.unfold does.
+    windows = np.stack(
+        [
+            image[y : y + 2, x : x + 2].transpose(2, 0, 1).reshape(-1)
+            for y in range(0, 4, 2)
+            for x in range(0, 6, 2)
+        ]
+    )
+    expected = windows @ np.array(merger.merging_layer.weight).T
+    actual = merger(mx.array(image.reshape(1, -1, 64)), 4, 6)
+    np.testing.assert_allclose(actual[0], expected, atol=1e-3, rtol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group_size",
+    [
+        (None, None, None),
+        ("affine", 4, 64),
+        ("affine", 5, 64),
+        ("affine", 6, 64),
+        ("affine", 8, 64),
+        ("mxfp4", 4, 32),
+        ("nvfp4", 4, 16),
+        ("mxfp8", 8, 32),
+    ],
+)
+def test_mistral_contrastive_checkpoint_roundtrip(
+    tmp_path, mistral_contrastive_model, mode, bits, group_size
+):
+    from mlx_vlm.quant_utils import quantize_model
+
+    model = mistral_contrastive_model
+    config = asdict(model.config)
+    weights = dict(tree_flatten(model.parameters()))
+    key = "vision_model.patch_conv.weight"
+    source = {**weights, key: weights[key].transpose(0, 3, 1, 2)}
+    once = model.sanitize(source)
+    np.testing.assert_array_equal(once[key], weights[key])
+    np.testing.assert_array_equal(model.sanitize(once)[key], weights[key])
+    if mode:
+        model, config = quantize_model(model, config, group_size, bits, mode=mode)
+        assert isinstance(
+            model.text_model.layers[0].self_attn.q_proj, nn.QuantizedLinear
+        )
+        assert isinstance(model.vision_model.layers[0].self_attn.q_proj, nn.Linear)
+        assert isinstance(model.temporal_encoder.blocks[0].q_proj, nn.Linear)
+        assert isinstance(model.text_model.text_projection, nn.Linear)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    restored = embedding_loader.load_embedding_model(tmp_path)
+    ids = mx.array([[1, 7, 2]])
+    np.testing.assert_array_equal(restored(ids).text_embeds, model(ids).text_embeds)
+    pixels = mx.zeros((1, 3, 28, 28))
+    np.testing.assert_array_equal(
+        restored.get_image_features(pixels), model.get_image_features(pixels)
+    )

@@ -22,7 +22,7 @@ from mlx_vlm.generate.ar import BatchGenerator, _make_cache, generate_step
 from mlx_vlm.models import fast_ops
 from mlx_vlm.models import quantized_verifier as quantized
 from mlx_vlm.models.base import InputEmbeddingsFeatures, LanguageModelOutput
-from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
+from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache, RotatingKVCache
 from mlx_vlm.models.linear import native_batch_linear
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from mlx_vlm.quantization.nvfp4 import ScaledQuantizedLinear
@@ -5055,6 +5055,70 @@ def test_official_dspark_config(layout, anchor):
         validate_dflash_target(cfg, target, "DSpark")
 
 
+@parametrize("depth", [None, 40])
+def test_dflash2_target_depth(depth):
+    arch = module("speculative.drafters.dflash2")
+    raw = dflash_config("dflash2")
+    del raw["num_target_layers"]
+    raw["dflash_config"]["target_layer_ids"] = [0, 37]
+    if depth is not None:
+        raw["dflash_config"]["num_target_layers"] = depth
+    cfg = arch.ModelConfig.from_dict(raw)
+    assert cfg.num_target_layers == depth
+    target = NS(
+        config=NS(hidden_size=16, vocab_size=32),
+        model=NS(layers=[None] * 40),
+        rollback_speculative_cache=Mock(),
+    )
+    validate_dflash_target(cfg, target, "DFlash2")
+    target.model.layers = [None] * 37
+    with pytest.raises(ValueError, match="layer"):
+        validate_dflash_target(cfg, target, "DFlash2")
+
+
+def test_dflash2_null_nested_depth_preserves_target_check():
+    raw = dflash_config("dflash2")
+    raw["num_target_layers"] = 3
+    raw["dflash_config"]["num_target_layers"] = None
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    with pytest.raises(ValueError, match="layer-count mismatch: draft=3, target=2"):
+        drafter.bind(dflash_target("dflash2"))
+
+
+@parametrize(
+    "use_swa,top_level,expected_windows",
+    [
+        (True, {}, [2048, 2048]),
+        (False, {}, [None, None]),
+        (
+            True,
+            {
+                "layer_types": ["sliding_attention", "full_attention"],
+                "sliding_window": 8,
+            },
+            [8, None],
+        ),
+    ],
+)
+def test_dflash2_converted_attention_caches(use_swa, top_level, expected_windows):
+    raw = dflash_config("dflash2")
+    del raw["layer_types"]
+    raw.update(num_hidden_layers=2, **top_level)
+    raw["dflash_config"].update(use_swa=use_swa, swa_window_size=2048)
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    for layer, cache, window in zip(
+        drafter.layers, drafter.make_cache(), expected_windows, strict=True
+    ):
+        assert layer.self_attn.sliding_window == window
+        if window is None:
+            assert isinstance(cache, KVCache)
+        else:
+            assert isinstance(cache, RotatingKVCache)
+            assert cache.max_size == window - 1
+
+
 def test_dspark_keeps_checkpoint_output_head():
     arch = module("speculative.drafters.dspark")
     cfg = arch.ModelConfig.from_dict(official_dspark_config())
@@ -5245,8 +5309,9 @@ def test_ernie_echo_projects_only_the_next_proposal(length, batch, dtype):
     assert all(cache.offset == length for cache in draft._cache)
 
 
-def distributed_echo_outputs(target, stage, barrier=None):
+def distributed_echo_outputs(target, stage, barrier=None, *, warmup=False):
     """Real ECHO draft/verify/rollback collectives for the shared TP harness."""
+    assert not warmup or target.sharding_group is None
     from mlx_vlm.generate.ar import _make_cache, generate_step
     from mlx_vlm.models.ernie5_5_moe import Model as TargetModel
     from mlx_vlm.speculative.drafters.ernie5_5_mtp import Model, ModelConfig
@@ -5279,7 +5344,9 @@ def distributed_echo_outputs(target, stage, barrier=None):
     sampler = lambda logits: mx.argmax(logits, axis=-1)
     for batch in (1, 2):
         prompt = mx.broadcast_to(mx.arange(8)[None], (batch, 8))
-        for accepted in (0, 1, 2):
+        # Warm one partial acceptance; the reference and every sharded rank
+        # still check all acceptance lengths and repeated generation below.
+        for accepted in ((1,) if warmup else (0, 1, 2)):
             prefix = f"echo-batch={batch}-accepted={accepted}"
             caches = _make_cache(target, [2, 0]) if batch == 2 else target.make_cache()
             prefill = target(prompt, cache=caches, return_hidden=True)
@@ -5322,7 +5389,8 @@ def distributed_echo_outputs(target, stage, barrier=None):
     wrapper.language_model = target
     wrapper.eval()
     previous = {}
-    for repeat, temperature in enumerate((0.0, 0.7, 0.0, 0.7)):
+    temperatures = (0.0, 0.7) if warmup else (0.0, 0.7, 0.0, 0.7)
+    for repeat, temperature in enumerate(temperatures):
         mx.random.seed(17)
         tokens = []
         for step, (token, _) in enumerate(
@@ -5331,7 +5399,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
                 wrapper,
                 None,
                 None,
-                max_tokens=9,
+                max_tokens=3 if warmup else 9,
                 temperature=temperature,
                 draft_model=draft,
                 draft_kind="mtp",
@@ -5359,7 +5427,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
             {},
             prompt_tokens=prompt,
             first_bonus=sampler(prefill.logits[:, -1]),
-            max_tokens=8,
+            max_tokens=3 if warmup else 8,
             sampler=sampler,
             draft_block_size=3,
             greedy_sampling=True,

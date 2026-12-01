@@ -26,7 +26,7 @@ import mlx.core as mx
 import numpy as np
 import pytest
 from PIL import Image
-from tokenizers import AddedToken, Tokenizer
+from tokenizers import AddedToken, Tokenizer, decoders
 from tokenizers.decoders import ByteLevel as ByteLevelDecoder
 from tokenizers.models import WordLevel
 from tokenizers.normalizers import NFKC
@@ -186,6 +186,42 @@ def test_spm_byte_tokens(vocab, trim, expected):
     else:
         assert "test" in detokenizer.text
         assert REPLACEMENT_CHAR in detokenizer.text
+
+
+@pytest.mark.parametrize("trim_space", [True, False], ids=["trim-space", "keep-space"])
+def test_spm_leading_space_matches_native_decoder(trim_space):
+    vocab = {piece: i for i, piece in enumerate(["▁", "▁world", "world", "<0x20>"])}
+    backend = Tokenizer(WordLevel(vocab))
+    steps = [decoders.Replace("▁", " "), decoders.ByteFallback(), decoders.Fuse()]
+    if trim_space:
+        steps.append(decoders.Strip(" ", 1, 0))
+    backend.decoder = decoders.Sequence(steps)
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=backend, clean_up_tokenization_spaces=False
+    )
+    detokenizer = SPMStreamingDetokenizer(tokenizer, trim_space=trim_space)
+
+    for pieces in (
+        ["▁", "▁world"],
+        ["▁", "▁", "▁world"],
+        ["▁", "▁"],
+        ["▁"],
+        ["▁", "<0x20>", "world"],
+        ["<0x20>", "▁world"],
+        ["world", "▁world"],
+    ):
+        tokens = tokenizer.convert_tokens_to_ids(pieces)
+        expected = tokenizer.decode(tokens)
+        detokenizer.reset()
+        streamer = _ServerTokenStreamer(tokenizer, detokenizer)
+        buffered, streamed = [], []
+        for token in tokens:
+            detokenizer.add_token(token)
+            buffered.append(detokenizer.last_segment)
+            streamed.append(streamer.advance(token, None))
+        detokenizer.finalize()
+        assert "".join(buffered) + detokenizer.last_segment == expected, pieces
+        assert "".join(streamed) + streamer.finalize() == expected, pieces
 
 
 def test_last_segment_basic():
@@ -3345,6 +3381,44 @@ def test_invalid_calls(name, text, error):
             _weather_tools(zip="string", days="integer"),
         ),
         (
+            "glm47",
+            dict,
+            "write_file<arg_key>path</arg_key><arg_value>a.py</arg_value>"
+            "<arg_key>content</arg_key><arg_value>    return x\n</arg_value>",
+            _call("write_file", path="a.py", content="    return x\n"),
+            [
+                dict(
+                    type="function",
+                    function=dict(
+                        name="write_file",
+                        parameters=dict(
+                            type="object",
+                            properties=dict(
+                                path=dict(type="string"),
+                                content=dict(type="string"),
+                            ),
+                        ),
+                    ),
+                )
+            ],
+        ),
+        (
+            "glm47",
+            dict,
+            "get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
+            "<arg_key>days</arg_key><arg_value>\n3\n</arg_value>",
+            _call("get_weather", city="Paris", days=3),
+            WEATHER_TOOLS,
+        ),
+        (
+            "glm47",
+            dict,
+            "write_file<arg_key>content</arg_key><arg_value>    return x\n</arg_value>"
+            "<arg_key>mode</arg_key><arg_value> 420 </arg_value>",
+            _call("write_file", content="    return x\n", mode=420),
+            None,
+        ),
+        (
             "qwen3_coder",
             dict,
             '<function=configure>\n<parameter=options>\n{"depth": 2}\n</parameter>\n'
@@ -3473,6 +3547,9 @@ def test_invalid_calls(name, text, error):
         "cohere-object",
         "cohere-array-escape",
         "glm-newline",
+        "glm-string-whitespace",
+        "glm-typed-whitespace",
+        "glm-untyped-whitespace",
         "qwen-untyped",
         "qwen-line-start-parameter-tag",
         "qwen-unclosed-last",
@@ -3895,6 +3972,109 @@ def test_granite_docling_processor_load_and_route(tmp_path, granite_docling_proc
         assert outputs["pixel_values"].shape == (1, 3, 3, 32, 32)
         assert outputs["pixel_attention_mask"].tolist() == [[True, True, True]]
         assert ("tile_fine_mask" in outputs) == (tokens == 48)
+
+
+def test_granite_docling_auto_fine_route(granite_docling_processor):
+    processor = granite_docling_processor
+    image = Image.new("RGB", (64, 32))
+    outputs = prepare_inputs(
+        processor, images=[image], prompts="<image>", fine_route="auto"
+    )
+    # The prompt has the image tokens of the coarse path; generation adds
+    # those of the fine path when the router chooses it.
+    assert int((outputs["input_ids"] == processor.image_token_id).sum()) == 12
+    assert outputs["auto_fine_route"].tolist() == [True]
+    assert "tile_fine_mask" not in outputs
+    counts = [
+        processor._get_num_multimodal_tokens([(32, 64)], fine_route=route)
+        for route in ("auto", False)
+    ]
+    assert counts[0].num_image_tokens == counts[1].num_image_tokens
+    with pytest.raises(ValueError, match="fine_route must be"):
+        processor(images=[image], text="<image>", fine_route="always")
+
+
+def test_granite_docling_auto_page_boundaries(granite_docling_processor):
+    result = prepare_inputs(
+        granite_docling_processor,
+        images=[Image.new("RGB", (64, 32)), Image.new("RGB", (32, 32))],
+        prompts="<image><image>",
+        fine_route="auto",
+    )
+    assert result["image_tiles_per_page"].tolist() == [3, 1]
+
+
+@pytest.mark.parametrize("side", ["left", "right"])
+@pytest.mark.parametrize("words", [2, 50])
+def test_granite_docling_auto_token_budget(granite_docling_processor, side, words):
+    from tokenizers.processors import TemplateProcessing
+
+    from mlx_vlm.models.granite_docling.granite_docling import _expand_routed_prompt
+
+    processor = granite_docling_processor
+    tokenizer = processor.tokenizer
+    tokenizer.truncation_side = tokenizer.padding_side = side
+    tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="[UNK] $A [UNK]", special_tokens=[("[UNK]", tokenizer.unk_token_id)]
+    )
+    image = Image.new("RGB", (32, 32))
+    text = "hello " * words
+    prompt = text + "<image>" if side == "left" else "<image>" + text
+    options = dict(
+        images=[image],
+        text=prompt,
+        return_tensors="np",
+        truncation=True,
+        padding="max_length",
+        max_length=32,
+    )
+    auto = prepare_inputs(
+        processor,
+        images=[image],
+        prompts=prompt,
+        fine_route="auto",
+        truncation=True,
+        padding="max_length",
+        max_length=32,
+    )
+    fixed = processor(**options, fine_route=True)
+    assert "special_tokens_mask" not in auto
+    args = (
+        mx.array(auto["input_ids"]),
+        mx.array(auto["attention_mask"]),
+        processor.image_token_id,
+        processor.image_seq_len,
+        np.array([True]),
+    )
+    ids, mask = _expand_routed_prompt(
+        *args, auto["route_max_length"], auto["route_trim_order"]
+    )
+    np.testing.assert_array_equal(ids, fixed["input_ids"])
+    np.testing.assert_array_equal(mask, fixed["attention_mask"])
+
+
+def test_granite_docling_auto_truncation_cannot_cut_image(granite_docling_processor):
+    from mlx_vlm.models.granite_docling.granite_docling import _expand_routed_prompt
+
+    p = granite_docling_processor
+    auto = prepare_inputs(
+        p,
+        images=[Image.new("RGB", (32, 32))],
+        prompts="<image>",
+        fine_route="auto",
+        truncation=True,
+        max_length=12,
+    )
+    with pytest.raises(ValueError, match="Increase max_length"):
+        _expand_routed_prompt(
+            auto["input_ids"],
+            auto["attention_mask"],
+            p.image_token_id,
+            p.image_seq_len,
+            np.array([True]),
+            auto["route_max_length"],
+            auto["route_trim_order"],
+        )
 
 
 def test_granite_docling_tile_limits_and_transparency(granite_docling_processor):
@@ -5537,6 +5717,157 @@ def test_load_processor_keeps_processor_stop_ids():
     assert criteria.eos_token_ids == [5, 9]
 
 
+def _inkling_response_template(separator):
+    return {
+        "start_anchor": "<assistant>",
+        "fields": {
+            name: {
+                "open": opening,
+                "close": "</part>",
+                "content": "text",
+                "content_args": {"strip": False},
+                "repeats": True,
+                "join": separator,
+            }
+            for name, opening in (
+                ("reasoning_content", "<thought>"),
+                ("content", "<answer>"),
+            )
+        },
+    }
+
+
+@pytest.fixture
+def inkling_processor():
+    from mlx_vlm.models.inkling2 import Inkling2ImageProcessor, Inkling2Processor
+
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"[UNK]": 0}, unk_token="[UNK]")),
+        response_template=_inkling_response_template(""),
+    )
+    return Inkling2Processor(Inkling2ImageProcessor(), tokenizer)
+
+
+@pytest.mark.parametrize("separator", ["", "\n", " / "])
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+@pytest.mark.parametrize("prefilled", [False, True])
+def test_inkling2_response_parsing(inkling_processor, separator, chunk_size, prefilled):
+    processor = inkling_processor
+    tokenizer = processor.tokenizer
+    template = _inkling_response_template(separator)
+    original = deepcopy(template)
+    tokenizer.response_template = template
+
+    text = (
+        "<thought>First.</part><thought>Second.</part>"
+        "<answer>Hello.</part><answer></part><answer>Again.</part>"
+    )
+    prefix = "<assistant><thought>" if prefilled else ""
+    if prefilled:
+        text = text.removeprefix("<thought>")
+    expected = {
+        "reasoning_content": separator.join(["First.", "Second."]),
+        "content": separator.join(["Hello.", "", "Again."]),
+    }
+    parsed = processor.parse_response(text, prefix=prefix)
+    assert all(parsed[key] == value for key, value in expected.items())
+    assert processor.parse_response([text, text], prefix=[prefix, prefix]) == [
+        parsed,
+        parsed,
+    ]
+
+    parser = processor.get_response_parser(prefix=prefix)
+    events = []
+    for offset in range(0, len(text), chunk_size):
+        events.extend(parser.feed(text[offset : offset + chunk_size]))
+    finalized, final_events = parser.finalize()
+    events.extend(final_events)
+    assert finalized == parsed
+    for field, expected_text in expected.items():
+        assert (
+            "".join(
+                event["text"]
+                for event in events
+                if event["type"] == "region_chunk" and event["field"] == field
+            )
+            == expected_text
+        )
+    assert tokenizer._tokenizer.response_template is template
+    assert template == original
+    assert "parse_response" not in tokenizer.__dict__
+    assert "get_response_parser" not in tokenizer.__dict__
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_inkling2_explicit_response_schema(inkling_processor, legacy):
+    processor = inkling_processor
+    tokenizer = processor.tokenizer
+    template = _inkling_response_template(" / ")
+    if not legacy:
+        for field in template["fields"].values():
+            field.pop("join")
+    template["fields"]["tool_calls"] = {
+        "open": "<tool>",
+        "close": "</tool>",
+        "content": "json",
+        "repeats": True,
+    }
+    original = deepcopy(template)
+    tokenizer.response_template = _inkling_response_template("WRONG")
+    tool = {"type": "function", "function": {"name": "count", "arguments": {"n": "7"}}}
+    text = "<answer>A</part><answer>B</part><tool>" + json.dumps(tool) + "</tool>"
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "count",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"n": {"type": "integer"}},
+                },
+            },
+        }
+    ]
+    parsed = processor.parse_response(text, template, prefix="", tools=tools)
+    assert parsed["content"] == ("A / B" if legacy else ["A", "B"])
+    assert parsed["tool_calls"][0]["function"]["arguments"] == {"n": 7}
+    parser = processor.get_response_parser(template, prefix="", tools=tools)
+    parser.feed(text)
+    assert parser.finalize()[0] == parsed
+    assert template == original
+
+
+def test_inkling2_tokenizer_round_trip(inkling_processor, tmp_path):
+    from mlx_vlm.models.inkling2 import Inkling2Processor
+
+    processor = inkling_processor
+    tokenizer = processor.tokenizer
+    original = _inkling_response_template(" / ")
+    tokenizer.response_template = deepcopy(original)
+    tokenizer.padding_side = "left"
+    assert tokenizer._tokenizer.padding_side == "left"
+    assert tokenizer("word")["input_ids"] == tokenizer.encode("word")
+    assert len(tokenizer) == len(tokenizer._tokenizer)
+
+    text = "<answer>A</part><answer>B</part>"
+    tokenizer.add_tokens([text])
+    assert (
+        processor.parse_response(tokenizer.encode(text), prefix=[])["content"]
+        == "A / B"
+    )
+    processor.save_pretrained(tmp_path)
+    saved = json.loads((tmp_path / "tokenizer_config.json").read_text())
+    assert saved["response_template"] == original
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "inkling2", "eos_token_id": 0})
+    )
+    restored = Inkling2Processor.from_pretrained(tmp_path)
+    assert restored.parse_response(text, prefix="")["content"] == "A / B"
+    assert restored.tokenizer._tokenizer.response_template == original
+    reused = Inkling2Processor(restored.image_processor, restored.tokenizer)
+    assert reused.parse_response(text, prefix="")["content"] == "A / B"
+
+
 def test_inkling2_image_padding_transparency_and_placeholder_counts():
     from transformers.processing_utils import ProcessorMixin
 
@@ -5590,3 +5921,58 @@ class TestResizeImageGuards:
     def test_small_image_upscale_behavior_is_unchanged(self):
         img = Image.new("RGB", (100, 150))
         assert resize_image(img, (320, 320)).size == (213, 320)
+
+
+@pytest.mark.parametrize("transform", ["keep_ratio", "squash", "center_crop"])
+def test_mistral_contrastive_processor_numpy_resize(transform):
+    from mlx_vlm.models.mistral_contrastive.processing_mistral_contrastive import (
+        MistralContrastiveImageProcessor,
+    )
+
+    processor = MistralContrastiveImageProcessor(size=56, transform=transform)
+    image = Image.new("RGB", (90, 20), (255, 0, 128))
+    values = processor(image, return_tensors="np")["pixel_values"][0]
+    assert values.shape == (3, 28 if transform == "keep_ratio" else 56, 56)
+    expected = (
+        np.array([1, 0, 128 / 255], np.float32) - [0.48145466, 0.4578275, 0.40821073]
+    ) / [0.26862954, 0.26130258, 0.27577711]
+    np.testing.assert_allclose(values[:, 0, 0], expected, atol=1e-6)
+    array = np.array(image).transpose(2, 0, 1)
+    np.testing.assert_array_equal(
+        values, processor(array, return_tensors="np")["pixel_values"][0]
+    )
+
+
+def test_mistral_contrastive_processor_roundtrip(tmp_path):
+    from tokenizers.processors import TemplateProcessing
+
+    from mlx_vlm.models.mistral_contrastive.processing_mistral_contrastive import (
+        MistralContrastiveImageProcessor,
+        MistralContrastiveProcessor,
+    )
+
+    tok = Tokenizer(
+        WordLevel(
+            {"[UNK]": 0, "<s>": 1, "</s>": 2, "hello": 3, "<pad>": 4}, unk_token="[UNK]"
+        )
+    )
+    tok.post_processor = TemplateProcessing(
+        single="<s> $A </s>", special_tokens=[("<s>", 1), ("</s>", 2)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tok, bos_token="<s>", eos_token="</s>", pad_token="<pad>"
+    )
+    processor = MistralContrastiveProcessor(
+        tokenizer, MistralContrastiveImageProcessor(size=56)
+    )
+    processor.save_pretrained(tmp_path)
+    (tmp_path / "config.json").write_text(
+        json.dumps({"model_type": "mistral_contrastive"})
+    )
+    restored = AutoProcessor.from_pretrained(tmp_path, trust_remote_code=False)
+    image = Image.new("RGB", (56, 28))
+    result = restored(text=["hello"], images=[image], videos=[[image, image]])
+    assert result["input_ids"].tolist() == [[1, 3, 2]]
+    assert result["pixel_values"][0].shape == (3, 28, 56)
+    assert result["video_pixel_values"][0].shape == (2, 3, 28, 56)
+    assert restored.image_processor.size == 56
