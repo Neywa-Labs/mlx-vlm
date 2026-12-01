@@ -53,10 +53,8 @@ from mlx_vlm.utils import (
 
 
 def test_minicpm5_moe_draft_verification_and_rollback():
-    from mlx_vlm.models.minicpm5_moe import Model, ModelConfig
-
-    config = ModelConfig.from_dict(model_case("minicpm5_moe")["config"])
-    model = Model(config).language_model
+    module, config = regression_config(model_case("minicpm5_moe"))
+    model = module.Model(config).language_model
     tokens = mx.array([[1, 2, 3, 4, 5]])
     cache = model.make_cache()
     model(tokens[:, :2], cache=cache)
@@ -79,35 +77,32 @@ def test_minicpm5_moe_draft_verification_and_rollback():
         cache, verified.gdn_states, accepted=1, block_size=3
     )
     assert all(entry.offset == 4 for entry in cache)
-    replacement = mx.array([[6]])
-    actual = model(replacement, cache=cache).logits
-    expected = model(mx.concatenate([tokens[:, :4], replacement], axis=1)).logits
+    actual = model(mx.array([[6]]), cache=cache).logits
+    expected = model(mx.array([[1, 2, 3, 4, 6]])).logits
     assert mx.allclose(actual, expected[:, -1:], atol=1e-5)
 
 
 def test_minicpm5_moe_group_routing_and_expert_weights():
-    from mlx_vlm.models.minicpm5_moe import Model, ModelConfig
-
-    fields = model_case("minicpm5_moe")["config"]
-    model = Model(ModelConfig.from_dict(dict(fields, n_group=2, topk_group=1)))
+    module, config = regression_config(
+        model_case("minicpm5_moe"), {"n_group": 2, "topk_group": 1}
+    )
+    model = module.Model(config)
     router = model.layers[1].mlp.gate
     router.e_score_correction_bias = mx.array([-1.0, -1.0, -2.0, -2.0])
-    indices, weights = router(mx.zeros((1, 1, fields["hidden_size"])))
+    indices, weights = router(mx.zeros((1, 1, config.hidden_size)))
     assert sorted(indices[0, 0].tolist()) == [0, 1]
     assert mx.allclose(weights, mx.full((1, 1, 2), 0.5))
 
-    prefix = "model.layers.1.mlp"
-    tensors = [mx.full((2, 3), i) for i in range(fields["n_routed_experts"])]
-    raw = {
-        f"{prefix}.experts.{i}.gate_proj.weight": value
-        for i, value in enumerate(tensors)
+    expected = mx.arange(config.n_routed_experts * 6).reshape(-1, 2, 3)
+    weights = {
+        f"model.layers.1.mlp.experts.{i}.gate_proj.weight": tensor
+        for i, tensor in enumerate(expected)
     }
-    key = f"language_model.{prefix}.switch_mlp.gate_proj.weight"
-    once = model.sanitize(raw)
-    twice = model.sanitize(once)
-    assert set(once) == set(twice) == {key}
-    assert mx.array_equal(once[key], mx.stack(tensors))
-    assert mx.array_equal(twice[key], once[key])
+    key = "language_model.model.layers.1.mlp.switch_mlp.gate_proj.weight"
+    for _ in range(2):
+        weights = model.sanitize(weights)
+        assert weights.keys() == {key}
+        assert mx.array_equal(weights[key], expected)
 
 
 class TestMiniMaxM31Flash(unittest.TestCase):
