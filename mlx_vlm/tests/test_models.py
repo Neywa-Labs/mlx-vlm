@@ -6821,6 +6821,35 @@ def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
     assert ids_eos[-2:] == [125430, 28]
 
 
+@pytest.mark.parametrize(
+    "architectures, saved, expected",
+    [
+        (
+            ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
+            {},
+            (2048, 2048, False),
+        ),
+        (
+            ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
+            {"base_size": 1024, "image_size": 640, "cropping": True},
+            (1024, 640, True),
+        ),
+        (["DeepseekOCRForCausalLM"], {}, (None, None, None)),
+        (None, {}, (None, None, None)),
+    ],
+)
+def test_deepseek_ocr_attach_processor_sets_unlimited_svg_defaults(
+    architectures, saved, expected
+):
+    module = importlib.import_module("mlx_vlm.models.deepseekocr")
+    model = SimpleNamespace(config=SimpleNamespace(architectures=architectures))
+    processor = SimpleNamespace(
+        **{"base_size": None, "image_size": None, "cropping": None, **saved}
+    )
+    module.Model.attach_processor(model, processor)
+    assert (processor.base_size, processor.image_size, processor.cropping) == expected
+
+
 def test_deepseek_ocr_sam_chunked_attention_matches_unchunked():
     sam_mod = importlib.import_module("mlx_vlm.models.deepseekocr.sam")
     mx.random.seed(0)

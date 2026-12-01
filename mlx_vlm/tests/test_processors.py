@@ -1240,6 +1240,91 @@ def test_unlimited_svg_formats_one_image_for_generation(prompt):
     assert result["input_ids"].tolist() == [[0, 2, 2, 2, 3]]
 
 
+@pytest.mark.parametrize(
+    "model_type,prompt,expected",
+    [
+        # Converted Unlimited-SVG checkpoints declare model_type deepseekocr.
+        ("deepseekocr", "<image> SVG:", "<image> SVG:"),
+        ("deepseekocr", "<image>\nFree OCR.", "<image>\nFree OCR."),
+        ("deepseekocr", "Free OCR.", "<image>\nFree OCR."),
+        (
+            "deepseekocr",
+            _message({"type": "image_url"}, {"type": "text", "text": "<image> SVG:"}),
+            "<image> SVG:",
+        ),
+        (
+            "deepseekocr",
+            _message({"type": "image_url"}, {"type": "text", "text": "Free OCR."}),
+            "<image>\nFree OCR.",
+        ),
+        ("deepseekocr_2", "Free OCR.", "<image>\nFree OCR."),
+        ("deepseek_vl_v2", "Free OCR.", "<image>\nFree OCR."),
+    ],
+)
+def test_deepseek_ocr_keeps_inline_image_placeholder(model_type, prompt, expected):
+    from mlx_vlm.models.deepseekocr import DeepseekOCRProcessor
+
+    processor = DeepseekOCRProcessor(
+        tokenizer=fast_tokenizer(("[UNK]", "[PAD]", "<image>")),
+        candidate_resolutions=[[64, 64]],
+        patch_size=16,
+        downsample_ratio=4,
+    )
+    config = {"model_type": model_type, "architectures": ["DeepseekOCRForCausalLM"]}
+    assert apply_chat_template(processor, config, prompt, num_images=1) == expected
+
+
+@pytest.mark.parametrize(
+    "saved,kwargs,image_tokens",
+    [
+        # DeepSeek-OCR defaults: 1024px global view.
+        ({}, {}, 273),
+        ({"base_size": 64, "image_size": 64, "cropping": False}, {}, 3),
+        # Explicit processor kwargs still win.
+        (
+            {"base_size": 64, "image_size": 64, "cropping": False},
+            {"image_size": 128},
+            7,
+        ),
+    ],
+)
+def test_deepseek_ocr_processor_config_sets_call_defaults(
+    tmp_path, saved, kwargs, image_tokens
+):
+    _write_configs(
+        tmp_path,
+        config={
+            "model_type": "deepseekocr",
+            "architectures": ["DeepseekOCRForCausalLM"],
+        },
+        processor_config={
+            "candidate_resolutions": [[64, 64]],
+            "patch_size": 16,
+            "downsample_ratio": 4,
+            **saved,
+        },
+    )
+    fast_tokenizer(("[UNK]", "[PAD]", "<image>", " SVG:"), split=False).save_pretrained(
+        tmp_path
+    )
+    processor = load_processor(tmp_path, add_detokenizer=False, trust_remote_code=False)
+    result = processor(
+        text="<image> SVG:", images=[Image.new("RGB", (64, 64))], **kwargs
+    )
+    ids = result["input_ids"].tolist()[0]
+    assert ids == [0] + [2] * image_tokens + [3]
+
+    processor.save_pretrained(tmp_path / "saved")
+    saved_config = json.loads(
+        (tmp_path / "saved" / "processor_config.json").read_text()
+    )
+    assert {
+        k: saved_config[k]
+        for k in ("base_size", "image_size", "cropping")
+        if k in saved_config
+    } == saved
+
+
 def test_unlimited_ocr_default_chat_template_omits_trailing_space():
     Template = pytest.importorskip("jinja2").Template
     p = object.__new__(c.ocr)

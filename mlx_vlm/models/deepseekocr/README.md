@@ -294,6 +294,10 @@ result = generate(
 | `max_patches=3` | 1-3 | 401-689 |
 | `max_patches=6` (default) | 1-6 | 401-1121 |
 
+The processor defaults to `base_size=1024`, `image_size=640` and `cropping=True`.
+A checkpoint can override them in its `processor_config.json` (Unlimited-SVG
+uses `2048`, `2048` and `false`). Arguments passed at call time still win.
+
 ### CLI Examples for Dynamic Resolution
 
 ```bash

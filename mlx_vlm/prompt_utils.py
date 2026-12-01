@@ -20,6 +20,7 @@ class MessageFormat(Enum):
     START_IMAGE_TOKEN = "start_image_token"
     IMAGE_TOKEN_SPACE = "image_token_space"
     IMAGE_TOKEN_NEWLINE = "image_token_newline"
+    IMAGE_TOKEN_NEWLINE_INLINE = "image_token_newline_inline"
     SINGLE_IMAGE_TOKEN = "single_image_token"
     IMAGE_TOKEN_WRAPPED = "image_token_wrapped"
     NUMBERED_IMAGE_TOKENS = "numbered_image_tokens"
@@ -115,7 +116,7 @@ MODEL_CONFIG = {
     "multi_modality": MessageFormat.IMAGE_TOKEN,
     "deepseek_vl_v2": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "deepseekocr_2": MessageFormat.IMAGE_TOKEN_NEWLINE,
-    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE,
+    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE,
     "unlimited_svg": MessageFormat.IMAGE_TOKEN_SPACE,
     "unlimited-ocr": MessageFormat.SINGLE_IMAGE_TOKEN,
     "phi4-siglip": MessageFormat.IMAGE_TOKEN_NEWLINE,
@@ -422,6 +423,9 @@ class MessageFormatter:
             ),
             MessageFormat.IMAGE_TOKEN_NEWLINE: partial(
                 self._format_with_token, token="<image>\n"
+            ),
+            MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE: partial(
+                self._format_with_token, token="<image>\n", preserve_inline_images=True
             ),
             MessageFormat.SINGLE_IMAGE_TOKEN: partial(
                 self._format_with_token, token="<image>", repeat_image_token=False

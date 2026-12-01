@@ -175,10 +175,16 @@ class DeepseekOCRProcessor(ProcessorMixin):
         mask_prompt: bool = True,
         ignore_id: int = -100,
         chat_template=None,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
         **kwargs,
     ):
         self.candidate_resolutions = candidate_resolutions
-        self.image_size = candidate_resolutions[0][0]
+        # Checkpoint defaults for __call__ (e.g. Unlimited-SVG: 2048, no crops).
+        self.base_size = base_size
+        self.image_size = image_size
+        self.cropping = cropping
         self.patch_size = patch_size
         self.image_mean = image_mean
         self.image_std = image_std
@@ -240,6 +246,14 @@ class DeepseekOCRProcessor(ProcessorMixin):
     @property
     def default_chat_template(self):
         return "{{ messages | map(attribute='content') | join(' ') }}"
+
+    def to_dict(self):
+        output = super().to_dict()
+        # Only save call defaults that a checkpoint actually set.
+        for key in ("base_size", "image_size", "cropping"):
+            if output.get(key) is None:
+                output.pop(key, None)
+        return output
 
     @property
     def bos_id(self):
@@ -531,9 +545,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         text: str = None,
         images: List[Image.Image] = None,
         inference_mode: bool = True,
-        image_size: int = 640,
-        base_size: int = 1024,
-        cropping: bool = True,
+        image_size: Optional[int] = None,
+        base_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
         padding: bool = True,
         return_tensors: Literal["np", "mx", "pt"] = "mx",
         **kwargs,
@@ -552,6 +566,13 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 - image_id (int): the id of the image token
                 - num_image_tokens (List[int]): the number of image tokens
         """
+        # Explicit arguments win, then processor_config.json, then DeepSeek-OCR.
+        if image_size is None:
+            image_size = getattr(self, "image_size", None) or 640
+        if base_size is None:
+            base_size = getattr(self, "base_size", None) or 1024
+        if cropping is None:
+            cropping = getattr(self, "cropping", None) is not False
 
         # Handle batched inputs (list of prompts with list of images)
         if isinstance(text, list):
