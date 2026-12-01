@@ -11,6 +11,7 @@ def verify_hidden(language_model, inputs, cache):
     transaction = start_speculative_cache(cache, inputs.shape[1])
     try:
         hidden = model.embed_tokens(inputs) * model.embedding_multiplier
+        mask = create_attention_mask(hidden, cache[0])
         for layer, entry in zip(model.layers, cache):
             attention = layer.self_attn
             normalized = layer.input_layernorm(hidden)
@@ -27,7 +28,7 @@ def verify_hidden(language_model, inputs, cache):
                 queries,
                 keys,
                 values,
-                create_attention_mask(hidden, entry),
+                mask,
                 entry,
                 verify=True,
             )

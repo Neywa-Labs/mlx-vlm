@@ -811,14 +811,25 @@ class MTPBatch:
         ceiling = self.block_size
         if (
             len(self.rows) > 1
-            and not self.greedy
             and self.requested_block_size is None
             and getattr(self.draft.config, "runtime_block_size", None) is None
         ):
             ceiling = min(
                 ceiling,
-                getattr(self.draft, "default_batched_sampling_block_size", ceiling),
+                getattr(
+                    self.draft,
+                    (
+                        "default_batched_greedy_block_size"
+                        if self.greedy
+                        else "default_batched_sampling_block_size"
+                    ),
+                    ceiling,
+                ),
             )
+            if self.greedy:
+                # Keep the batched ceiling as requests finish. Growing the
+                # block again can spend more work than the accepted tail saves.
+                self.block_size = ceiling
         block_size = min(
             _mtp_next_block_size(
                 row.draft, ceiling, self.configured_block_size, min(budgets) + 1
@@ -1325,13 +1336,20 @@ def _mtp_rounds_batch(
     block_total = _dflash_block_total(draft_model, draft_block_size)
     if (
         B > 1
-        and not greedy_sampling
         and draft_block_size is None
         and getattr(draft_model.config, "runtime_block_size", None) is None
     ):
         block_total = min(
             block_total,
-            getattr(draft_model, "default_batched_sampling_block_size", block_total),
+            getattr(
+                draft_model,
+                (
+                    "default_batched_greedy_block_size"
+                    if greedy_sampling
+                    else "default_batched_sampling_block_size"
+                ),
+                block_total,
+            ),
         )
     configured_block_total = int(getattr(draft_model.config, "block_size", block_total))
     L_prefill, positions = _mtp_cache_positions(prompt_cache, B)

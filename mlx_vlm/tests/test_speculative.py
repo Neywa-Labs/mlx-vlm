@@ -5947,7 +5947,8 @@ def test_granite_verifier_matches_sequential_target(batch, dtype, quantization, 
 
 
 @parametrize("finish", ["length", "eos"])
-def test_granite_nvfp4_batch_tokens_match_ordinary(finish):
+@parametrize("block_setting", ["default", "explicit", "runtime"])
+def test_granite_nvfp4_batch_tokens_match_ordinary(finish, block_setting, monkeypatch):
     from mlx_vlm.models.granite_docling.language import LanguageModel
 
     base, _ = granite_docling_target_and_drafter()
@@ -5965,6 +5966,17 @@ def test_granite_nvfp4_batch_tokens_match_ordinary(finish):
     target = LanguageModel(config)
     module_ = module("speculative.drafters.granite_docling_mtp")
     draft = module_.Model(module_.ModelConfig(text_config=config))
+    if block_setting == "runtime":
+        draft.config.runtime_block_size = 3
+    widths = []
+    mtp = module("speculative.mtp")
+    verify = mtp._mtp_verify_target
+
+    def record_width(model, inputs, *args, **kwargs):
+        widths.append(inputs.shape[:2])
+        return verify(model, inputs, *args, **kwargs)
+
+    monkeypatch.setattr(mtp, "_mtp_verify_target", record_width)
     for model in (target, draft):
         model.set_dtype(mx.bfloat16)
         nn.quantize(model, bits=4, group_size=16, mode="nvfp4")
@@ -5979,7 +5991,11 @@ def test_granite_nvfp4_batch_tokens_match_ordinary(finish):
 
     def generate(use_draft, eos):
         options = (
-            dict(draft_model=draft, draft_kind="mtp", draft_block_size=4)
+            dict(
+                draft_model=draft,
+                draft_kind="mtp",
+                draft_block_size=4 if block_setting == "explicit" else None,
+            )
             if use_draft
             else {}
         )
@@ -6017,6 +6033,11 @@ def test_granite_nvfp4_batch_tokens_match_ordinary(finish):
         expected = generate(False, eos)
         assert any(values[-1] == eos[0] for values in expected.values())
     assert generate(True, eos) == expected
+    expected_width = {"default": 2, "explicit": 4, "runtime": 3}[block_setting]
+    assert max(length for batch, length in widths if batch > 1) == expected_width
+    if block_setting == "default":
+        first_batch = next(i for i, (batch, _) in enumerate(widths) if batch > 1)
+        assert max(length for _, length in widths[first_batch:]) == 2
 
 
 def test_granite_verifier_aborts_partial_layer_updates(monkeypatch):

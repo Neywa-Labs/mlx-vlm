@@ -635,7 +635,8 @@ def test_ragged_decode_strided_kv_matches_contiguous(pads, plan, layout):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("length,heads,dims", [(2, 8, 64), (4, 16, 128), (8, 8, 256)])
 @pytest.mark.parametrize("layout", ["cache_slice", "transposed", "head_dim_strided"])
-def test_block_matches_independent_decode(dtype, length, heads, dims, layout):
+@pytest.mark.parametrize("padding", [None, "short", "long"])
+def test_block_matches_independent_decode(dtype, length, heads, dims, layout, padding):
     mx.random.seed(42)
     batch, kv_heads, prefix = 2, 4, 4096
     total = prefix + length
@@ -661,12 +662,27 @@ def test_block_matches_independent_decode(dtype, length, heads, dims, layout):
     k, v = values(), values()
     positions = mx.arange(total)
     # Different left padding in each row, plus causal masking of future drafts.
-    mask = (positions[None, None, None, :] >= mx.array([0, 7])[:, None, None, None]) & (
+    pads = (
+        mx.array([1025, 0, 2**31 - 1, 0], mx.int32)[::2]
+        if padding == "long"
+        else mx.array([-7, 7])
+    )
+    mask = (positions[None, None, None, :] >= pads[:, None, None, None]) & (
         positions[None, None, None, :]
         <= (prefix + mx.arange(length))[None, None, :, None]
     )
     scale = dims**-0.5
-    actual = attention_verifier.decode_attention_block(q, k, v, scale=scale, mask=mask)
+    if padding == "long":
+        # A non-aligned prefix, additional masked keys and a fully masked row.
+        mask &= positions[None, None, None, :] % 11 != 3
+    actual = attention_verifier.decode_attention_block(
+        q,
+        k,
+        v,
+        scale=scale,
+        mask=mask,
+        left_padding=pads if padding is not None else None,
+    )
     if actual is None:
         pytest.skip("this GPU declines the block kernel")
     expected = mx.concatenate(
@@ -715,6 +731,13 @@ def test_block_mask_broadcasting(mask):
 def test_block_declines_mixed_plans_and_rejected_pipeline(monkeypatch):
     q = mx.zeros((1, 16, 4, 128), mx.bfloat16)
     k = v = mx.zeros((1, 4, 4100, 128), mx.bfloat16)
+    for padding in (mx.array([0, 1]), mx.array([0.0]), mx.array([0], mx.int64)):
+        assert (
+            attention_verifier.decode_attention_block(
+                q, k, v, scale=1, mask=None, left_padding=padding
+            )
+            is None
+        )
     monkeypatch.setattr(
         attention_verifier, "vector_plan", lambda n, *_: ("two_pass", 64 + n % 2 * 64)
     )

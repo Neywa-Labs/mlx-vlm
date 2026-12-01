@@ -69,7 +69,12 @@ class Attention(nn.Module):
 
         if verify and L > 1:
             output = decode_attention_block(
-                queries, keys, values, scale=self.scale, mask=mask
+                queries,
+                keys,
+                values,
+                scale=self.scale,
+                mask=mask,
+                left_padding=getattr(cache, "left_padding", None),
             )
             if output is not None:
                 return output.transpose(0, 2, 1, 3).reshape(B, L, -1)

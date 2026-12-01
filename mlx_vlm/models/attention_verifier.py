@@ -218,20 +218,34 @@ _BLOCK_SOURCE = r"""
 
     // For each key
     int i = block_idx;
+    if constexpr (LEFT_PADDED) {
+      // Retain the native block assignment and reduction order, but start at
+      // the first position that can be unmasked in this cache row.
+      int first_valid = clamp(int(left_padding[batch_idx]), 0, N);
+      int skipped = max(0, (first_valid - block_idx + blocks - 1) / blocks);
+      keys += skipped * stride_k_tok;
+      values += skipped * stride_v_tok;
+      bmask += skipped * stride_mask_tok;
+      i += skipped * blocks;
+    }
     for (; i + (TK - 1) * blocks < N; i += blocks * TK) {
       // Prefetch: issue all TK K/V loads first so the HW can overlap them.
       T k_reg[TK][qk_per_thread];
       T v_reg[TK][v_per_thread];
       for (int t = 0; t < TK; t++) {
-        const device T* kp = keys + t * stride_k_tok;
-        for (int j = 0; j < qk_per_thread; j++) {
-          k_reg[t][j] = kp[j * keys_strides[3]];
+        if (bmask[t * stride_mask_tok]) {
+          const device T* kp = keys + t * stride_k_tok;
+          for (int j = 0; j < qk_per_thread; j++) {
+            k_reg[t][j] = kp[j * keys_strides[3]];
+          }
         }
       }
       for (int t = 0; t < TK; t++) {
-        const device T* vp = values + t * stride_v_tok;
-        for (int j = 0; j < v_per_thread; j++) {
-          v_reg[t][j] = vp[j * values_strides[3]];
+        if (bmask[t * stride_mask_tok]) {
+          const device T* vp = values + t * stride_v_tok;
+          for (int j = 0; j < v_per_thread; j++) {
+            v_reg[t][j] = vp[j * values_strides[3]];
+          }
         }
       }
 
@@ -309,7 +323,14 @@ _BLOCK_SOURCE = r"""
 def _block_kernel():
     return mx.fast.metal_kernel(
         name="decode_equivalent_attention_block",
-        input_names=["queries", "keys", "values", "bmask", "scale_value"],
+        input_names=[
+            "queries",
+            "keys",
+            "values",
+            "bmask",
+            "scale_value",
+            "left_padding",
+        ],
         output_names=["partials", "sums", "maxs"],
         header="#include <metal_simdgroup>\nusing namespace metal;\n",
         source=_BLOCK_SOURCE,
@@ -317,8 +338,12 @@ def _block_kernel():
     )
 
 
-def decode_attention_block(queries, keys, values, *, scale, mask):
-    """Return a fused decode-equivalent block, or None for the ordinary fallback."""
+def decode_attention_block(queries, keys, values, *, scale, mask, left_padding=None):
+    """Return a fused decode-equivalent block, or None for the ordinary fallback.
+
+    ``left_padding`` must identify a masked prefix in each cache row. The mask
+    still determines which subsequent positions participate in attention.
+    """
     if (
         not mx.metal.is_available()
         or mx.default_device() != mx.gpu
@@ -371,8 +396,15 @@ def decode_attention_block(queries, keys, values, *, scale, mask):
         or mask.shape[2:] != (length, keys.shape[2])
     ):
         return None
+    padded = left_padding is not None
+    if padded and (
+        not isinstance(left_padding, mx.array)
+        or left_padding.shape != (batch,)
+        or left_padding.dtype != mx.int32
+    ):
+        return None
     gqa = heads // kv_heads
-    signature = (queries.dtype, dims, gqa, length, blocks)
+    signature = (queries.dtype, dims, gqa, length, blocks, padded)
     partials = try_launch(
         ("block", *signature),
         lambda: _block_kernel()(
@@ -382,6 +414,7 @@ def decode_attention_block(queries, keys, values, *, scale, mask):
                 values,
                 mask,
                 mx.array(scale, mx.float32),
+                mx.contiguous(left_padding) if padded else mx.array([0], mx.int32),
             ],
             template=[
                 ("T", queries.dtype),
@@ -389,6 +422,7 @@ def decode_attention_block(queries, keys, values, *, scale, mask):
                 ("V", dims),
                 ("TK", 4),
                 ("blocks", blocks),
+                ("LEFT_PADDED", padded),
             ],
             grid=(32 * kv_heads, gqa * batch, length * blocks),
             threadgroup=(32, gqa, length),

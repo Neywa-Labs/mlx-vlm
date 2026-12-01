@@ -109,6 +109,9 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
     native batch reductions and cache compaction match ordinary decoding.
     """
 
+    # Uniform acceptance often discards the deeper heads' verification work.
+    # Explicit block sizes and runtime config still take precedence.
+    default_batched_greedy_block_size = 2
     requires_uniform_batch_acceptance = True
     requires_batch_lookahead = True
     supports_left_padded_prefill = True
