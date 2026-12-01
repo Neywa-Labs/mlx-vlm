@@ -56,5 +56,20 @@ For a live source, create a stream with
 a rolling attention cache. Buffered mode may return zero or more predictions
 per step. Call `stream.flush()` at the end to retrieve any remaining predictions.
 
+## Float16
+
+The checkpoints are float32. For float16 inference, call `model.to_float16()`
+after loading instead of casting the parameters directly. The residual stream
+of the L encoder exceeds float16's range in its first blocks, so a plain cast
+returns NaN for L. `to_float16` first divides the stream by a power of two
+(exact in real arithmetic), as Apple's Core ML exporter does, then casts the
+encoder and decoder. The divisors default to the values in Apple's released
+Core ML packages: 16 for L, 4 for H+, none for S and B.
+
+```python
+model, processor = load("nativ-community/DepthPro2-L")
+model.to_float16()
+```
+
 Apple distributes the reference code under its [software license](https://github.com/apple-aiml-research/ml-depth-pro-2/blob/main/LICENSE)
 and the weights under the [Apple Machine Learning Research Model license](https://github.com/apple-aiml-research/ml-depth-pro-2/blob/main/LICENSE_MODEL).

@@ -2204,6 +2204,37 @@ def test_depth_pro_2_single_frame_cache_matches_independent_predictions():
     assert stream.flush() == []
 
 
+def test_depth_pro_2_residual_division_is_exact():
+    model = _extraction_model("depth_pro_2")
+    mx.random.seed(0)
+    # Give the layer scales weight so every block writes to the residual stream.
+    for block in model.encoder.blocks:
+        block.gamma_1 = mx.random.uniform(0.5, 1.5, block.gamma_1.shape)
+        block.gamma_2 = mx.random.uniform(0.5, 1.5, block.gamma_2.shape)
+    model.encoder.cls_token = mx.random.normal(model.encoder.cls_token.shape)
+    model.encoder.reg_token = mx.random.normal(model.encoder.reg_token.shape)
+    pixels = mx.random.normal((1, 64, 96, 3))
+    expected = model(pixels)
+    model.encoder.divide_residual_stream(16.0)
+    actual = model(pixels)
+    np.testing.assert_allclose(
+        np.array(actual), np.array(expected), rtol=1e-4, atol=1e-8
+    )
+
+
+def test_depth_pro_2_to_float16_uses_the_backbone_divisor():
+    from mlx_vlm.models.depth_pro_2.depth_pro_2 import FLOAT16_RESIDUAL_DIVISORS
+
+    model = _extraction_model("depth_pro_2")
+    model.to_float16()
+    expected = FLOAT16_RESIDUAL_DIVISORS.get(model.config.backbone_preset, 1.0)
+    assert model._residual_divisor == expected
+    assert model.encoder.blocks[0].attn.proj.weight.dtype == mx.float16
+    assert model.head[0].weight.dtype == mx.float32
+    with pytest.raises(ValueError):
+        model.to_float16()
+
+
 def test_video_depth_anything_rejects_unknown_encoder():
     from mlx_vlm.models.video_depth_anything import ModelConfig
 

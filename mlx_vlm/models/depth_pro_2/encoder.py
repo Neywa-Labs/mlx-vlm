@@ -152,6 +152,27 @@ class DINOv3Trunk(nn.Module):
         self.taps = frozenset(taps)
         self.cross_frame_blocks = frozenset(cross_frame_blocks)
 
+    def divide_residual_stream(self, divisor):
+        """Divide the residual stream by ``divisor``; exact in real arithmetic.
+
+        Everything that writes the stream is divided: the patch embedding, the
+        prefix tokens, and each block's attention and MLP output projections.
+        LayerNorm ignores the scale of its input except for its epsilon, which
+        is divided by ``divisor**2``. Readers of the raw stream multiply it back.
+        """
+        self.patch_embed.proj.weight = self.patch_embed.proj.weight / divisor
+        if "bias" in self.patch_embed.proj:
+            self.patch_embed.proj.bias = self.patch_embed.proj.bias / divisor
+        self.cls_token = self.cls_token / divisor
+        self.reg_token = self.reg_token / divisor
+        for block in self.blocks:
+            for writer in (block.attn.proj, block.mlp.fc2):
+                writer.weight = writer.weight / divisor
+                if "bias" in writer:
+                    writer.bias = writer.bias / divisor
+            block.norm1.eps /= divisor**2
+            block.norm2.eps /= divisor**2
+
     def encode(self, x, *, independent=False, cache=None):
         patches = self.patch_embed(x.astype(self.patch_embed.proj.weight.dtype))
         frames, height, width, dim = patches.shape
@@ -200,6 +221,12 @@ class MultiViewEncoder(DINOv3Trunk):
             )
         dim = channels[-1]
         self.reassemble[-1].append(nn.Conv2d(dim, dim, 3, stride=2, padding=1))
+
+    def divide_residual_stream(self, divisor):
+        super().divide_residual_stream(divisor)
+        # The reassemble projections read the raw stream at the feature taps.
+        for layers in self.reassemble:
+            layers[0].weight = layers[0].weight * divisor
 
     def decode_features(self, tokens, grid):
         pyramid = []
