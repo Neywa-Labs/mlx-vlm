@@ -51,6 +51,7 @@ from .request_normalization import (
     _normalize_instruction_messages,
 )
 from .responses_state import (
+    MiniCPM5ResponseOutput,
     ThinkingStreamState,
     ToolCallStreamState,
     _normalize_response_input,
@@ -1383,27 +1384,28 @@ async def responses_endpoint(request: Request):
                             )
                             yield f"event: response.content_part.added\ndata: {ResponseContentPartAddedEvent(type='response.content_part.added', item_id=item_id, output_index=index, content_index=0, part=part).model_dump_json()}\n\n"
 
-                    def stream_delta(kind, delta, rate):
+                    def stream_delta(kind, delta, rate, *, item_id=None):
                         if kind == "reasoning":
                             item = {
-                                "id": reasoning_item_id,
+                                "id": item_id or reasoning_item_id,
                                 "type": "reasoning",
                                 "summary": [],
                             }
                             event_type = "response.reasoning_text.delta"
                         else:
                             item = {
-                                "id": message_id,
+                                "id": item_id or message_id,
                                 "type": "message",
                                 "role": "assistant",
                                 "content": [],
                             }
                             event_type = "response.output_text.delta"
-                        text = pending_whitespace.get(kind, "") + delta
-                        if item["id"] not in output_indices:
-                            text = text.lstrip()
-                        delta = text.rstrip()
-                        pending_whitespace[kind] = text[len(delta) :]
+                        if ordered_output is None:
+                            text = pending_whitespace.get(kind, "") + delta
+                            if item["id"] not in output_indices:
+                                text = text.lstrip()
+                            delta = text.rstrip()
+                            pending_whitespace[kind] = text[len(delta) :]
                         if not delta:
                             return
                         yield from start_output_item(item)
@@ -1445,17 +1447,21 @@ async def responses_endpoint(request: Request):
                                     "arguments": "",
                                 }
                             )
-                            arguments = delta["function"].get("arguments", "")
-                            if arguments:
-                                yield _response_sse_event(
-                                    "response.function_call_arguments.delta",
-                                    {
-                                        "type": "response.function_call_arguments.delta",
-                                        "item_id": item_id,
-                                        "output_index": output_indices[item_id],
-                                        "delta": arguments,
-                                    },
-                                )
+                            yield from stream_arguments(
+                                item_id, delta["function"].get("arguments", "")
+                            )
+
+                    def stream_arguments(item_id, arguments):
+                        if arguments:
+                            yield _response_sse_event(
+                                "response.function_call_arguments.delta",
+                                {
+                                    "type": "response.function_call_arguments.delta",
+                                    "item_id": item_id,
+                                    "output_index": output_indices[item_id],
+                                    "delta": arguments,
+                                },
+                            )
 
                     # Stream text deltas using ResponseGenerator (continuous batching)
                     full_text = ""
@@ -1474,6 +1480,59 @@ async def responses_endpoint(request: Request):
                     )
                     reasoning_item_id = f"rs_{uuid.uuid4().hex}"
                     streamed_reasoning = ""
+
+                    ordered_output = (
+                        MiniCPM5ResponseOutput(
+                            tool_registry, message_id, reasoning_item_id
+                        )
+                        if isinstance(thinking_state, minicpm5.MiniCPM5Stream)
+                        else None
+                    )
+
+                    def stream_ordered_parts(delta, rate):
+                        for kind, value in delta.parts:
+                            item = ordered_output.append(kind, value)
+                            if kind == "call":
+                                yield from start_output_item(item)
+                                if item["type"] == "function_call":
+                                    yield from stream_arguments(
+                                        item["id"], item["arguments"]
+                                    )
+                            else:
+                                yield from stream_delta(
+                                    item["type"], value, rate, item_id=item["id"]
+                                )
+
+                    async def stream_chunk(raw_delta, finish, rate):
+                        nonlocal streamed_reasoning
+                        last = finish not in (None, "length")
+                        delta = thinking_state.feed(raw_delta, last=last)
+                        if ordered_output is not None:
+                            for event in stream_ordered_parts(delta, rate):
+                                yield event
+                            visible = delta.content
+                        else:
+                            if delta.reasoning:
+                                streamed_reasoning += delta.reasoning
+                                for event in stream_delta(
+                                    "reasoning", delta.reasoning, rate
+                                ):
+                                    yield event
+                            for event in stream_tool_deltas(
+                                tool_delta_state.feed_response(
+                                    delta,
+                                    raw_delta,
+                                    tool_thinking_state,
+                                    last=bool(finish),
+                                )
+                            ):
+                                yield event
+                            visible = tool_call_state.feed(delta.content, last=last)
+                            if visible:
+                                for event in stream_delta("message", visible, rate):
+                                    yield event
+                        if visible:
+                            await asyncio.sleep(0.01)
 
                     if runtime.response_generator is not None:
                         # generate() blocks on _cpu_preprocess + queue.get;
@@ -1526,34 +1585,14 @@ async def responses_endpoint(request: Request):
                             yield _response_sse_event(
                                 event.type, event.model_dump(exclude_none=True)
                             )
-                            last = token.finish_reason not in (None, "length")
-                            thinking_delta = thinking_state.feed(raw_delta, last=last)
-                            if thinking_delta.reasoning:
-                                streamed_reasoning += thinking_delta.reasoning
-                                for event in stream_delta(
-                                    "reasoning", thinking_delta.reasoning, chunk_rate
-                                ):
-                                    yield event
-                            for event in stream_tool_deltas(
-                                tool_delta_state.feed_response(
-                                    thinking_delta,
-                                    raw_delta,
-                                    tool_thinking_state,
-                                    last=bool(token.finish_reason),
-                                ),
+                            async for event in stream_chunk(
+                                raw_delta, token.finish_reason, chunk_rate
                             ):
                                 yield event
-                            delta = thinking_delta.content
-                            delta = tool_call_state.feed(delta, last=last)
                             usage_stats = {
                                 "input_tokens": ctx.prompt_tokens,
                                 "output_tokens": output_tokens,
                             }
-
-                            if delta:
-                                for event in stream_delta("message", delta, chunk_rate):
-                                    yield event
-                                await asyncio.sleep(0.01)
 
                             if token.finish_reason:
                                 finish_reason = token.finish_reason
@@ -1593,25 +1632,10 @@ async def responses_endpoint(request: Request):
                                 event.type, event.model_dump(exclude_none=True)
                             )
                             chunk_finish = getattr(chunk, "finish_reason", None)
-                            last = chunk_finish not in (None, "length")
-                            thinking_delta = thinking_state.feed(raw_delta, last=last)
-                            if thinking_delta.reasoning:
-                                streamed_reasoning += thinking_delta.reasoning
-                                for event in stream_delta(
-                                    "reasoning", thinking_delta.reasoning, chunk_rate
-                                ):
-                                    yield event
-                            for event in stream_tool_deltas(
-                                tool_delta_state.feed_response(
-                                    thinking_delta,
-                                    raw_delta,
-                                    tool_thinking_state,
-                                    last=bool(chunk_finish),
-                                ),
+                            async for event in stream_chunk(
+                                raw_delta, chunk_finish, chunk_rate
                             ):
                                 yield event
-                            delta = thinking_delta.content
-                            delta = tool_call_state.feed(delta, last=last)
                             if chunk_finish is not None:
                                 finish_reason = chunk_finish
                             usage_stats = {
@@ -1619,49 +1643,53 @@ async def responses_endpoint(request: Request):
                                 "output_tokens": chunk.generation_tokens,
                             }
 
-                            if delta:
-                                for event in stream_delta("message", delta, chunk_rate):
-                                    yield event
-                                await asyncio.sleep(0.01)
-
-                    parse_text, tail_reasoning, tail = _finish_tool_stream(
-                        full_text,
-                        finish_reason,
-                        thinking_state,
-                        tool_call_state,
-                        tool_delta_state,
-                    )
-                    if tail_reasoning:
-                        streamed_reasoning += tail_reasoning
-                        for event in stream_delta(
-                            "reasoning", tail_reasoning, metrics.rate
+                    if ordered_output is not None:
+                        for event in stream_ordered_parts(
+                            thinking_state.feed("", last=True), metrics.rate
                         ):
                             yield event
-                    if tail:
-                        for event in stream_delta("message", tail, metrics.rate):
-                            yield event
-
-                    output_items, clean_text, _, output_finish_reason = (
-                        _response_output_items_from_text(
-                            parse_text,
-                            message_id,
-                            tool_module,
-                            chat_tools,
-                            tool_registry,
-                            gen_args.thinking_start_token,
-                            gen_args.thinking_end_token,
-                            reasoning_item_id,
-                            processor=processor,
-                            starts_in_thinking=starts_in_thinking,
-                            tool_delta_state=tool_delta_state,
-                            use_template_content=(
-                                tool_delta_state.parser_name == "inkling"
-                                and message_id in output_indices
-                            ),
-                            prompt=formatted_prompt,
-                            finish_reason=finish_reason,
+                        output_items, clean_text, _, output_finish_reason = (
+                            ordered_output.result()
                         )
-                    )
+                    else:
+                        parse_text, tail_reasoning, tail = _finish_tool_stream(
+                            full_text,
+                            finish_reason,
+                            thinking_state,
+                            tool_call_state,
+                            tool_delta_state,
+                        )
+                        if tail_reasoning:
+                            streamed_reasoning += tail_reasoning
+                            for event in stream_delta(
+                                "reasoning", tail_reasoning, metrics.rate
+                            ):
+                                yield event
+                        if tail:
+                            for event in stream_delta("message", tail, metrics.rate):
+                                yield event
+
+                        output_items, clean_text, _, output_finish_reason = (
+                            _response_output_items_from_text(
+                                parse_text,
+                                message_id,
+                                tool_module,
+                                chat_tools,
+                                tool_registry,
+                                gen_args.thinking_start_token,
+                                gen_args.thinking_end_token,
+                                reasoning_item_id,
+                                processor=processor,
+                                starts_in_thinking=starts_in_thinking,
+                                tool_delta_state=tool_delta_state,
+                                use_template_content=(
+                                    tool_delta_state.parser_name == "inkling"
+                                    and message_id in output_indices
+                                ),
+                                prompt=formatted_prompt,
+                                finish_reason=finish_reason,
+                            )
+                        )
                     pending = tool_delta_state.incomplete_call
                     if pending and pending["id"] in function_item_ids:
                         output_items.append(
@@ -1703,7 +1731,9 @@ async def responses_endpoint(request: Request):
                             yield event
                         output_index = output_indices[item["id"]]
                         completed_output.append(item)
-                        if item["type"] == "reasoning" and streamed_reasoning:
+                        if item["type"] == "reasoning" and (
+                            ordered_output is not None or streamed_reasoning
+                        ):
                             yield _response_sse_event(
                                 "response.reasoning_text.done",
                                 {
@@ -1712,15 +1742,20 @@ async def responses_endpoint(request: Request):
                                     "item_id": item["id"],
                                     "output_index": output_index,
                                     "content_index": 0,
-                                    "text": streamed_reasoning.strip(),
+                                    "text": (
+                                        item["summary"][0]["text"]
+                                        if ordered_output is not None
+                                        else streamed_reasoning.strip()
+                                    ),
                                 },
                             )
                         elif item["type"] == "message":
-                            yield f"event: response.output_text.done\ndata: {ResponseOutputTextDoneEvent(type='response.output_text.done', item_id=message_id, output_index=output_index, content_index=0, text=clean_text, timings=StreamingTimings(predicted_per_second=metrics.rate)).model_dump_json()}\n\n"
+                            item_text = item["content"][0]["text"]
+                            yield f"event: response.output_text.done\ndata: {ResponseOutputTextDoneEvent(type='response.output_text.done', item_id=item['id'], output_index=output_index, content_index=0, text=item_text, timings=StreamingTimings(predicted_per_second=metrics.rate)).model_dump_json()}\n\n"
                             final_content_part = ContentPartOutputText(
-                                type="output_text", text=clean_text, annotations=[]
+                                type="output_text", text=item_text, annotations=[]
                             )
-                            yield f"event: response.content_part.done\ndata: {ResponseContentPartDoneEvent(type='response.content_part.done', item_id=message_id, output_index=output_index, content_index=0, part=final_content_part).model_dump_json()}\n\n"
+                            yield f"event: response.content_part.done\ndata: {ResponseContentPartDoneEvent(type='response.content_part.done', item_id=item['id'], output_index=output_index, content_index=0, part=final_content_part).model_dump_json()}\n\n"
                         elif (
                             item["type"] == "function_call"
                             and item["status"] != "incomplete"

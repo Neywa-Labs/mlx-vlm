@@ -20,17 +20,14 @@ _CDATA = "<![CDATA["
 _CDATA_END = "]]>"
 _PARAM_END = "</param>"
 _FUNCTION = re.compile(r"""<function\s+name\s*=\s*(['"])([^'"<>]+)\1[^<>]*>""")
-_PARAM = re.compile(r"""<param\s+name=['"]([^'"]+)['"][^>]*>""")
+_PARAM = re.compile(r"""<param\s+name\s*=\s*(['"])([^'"]+)\1[^>]*>""")
 _PARAM_BOUNDARY = re.compile(r"<!\[CDATA\[|</param>|<param")
 _CDATA_SECTION = re.compile(r"<!\[CDATA\[(.*?)\]\]>", re.DOTALL)
 _WHITESPACE = re.compile(r"\s*")
 
 
 def _schema_properties(schema):
-    properties = schema.get("properties")
-    if isinstance(properties, dict):
-        return properties
-    properties = {}
+    properties = dict(schema.get("properties") or {})
     for keyword in ("anyOf", "oneOf", "allOf"):
         branches = schema.get(keyword)
         if not isinstance(branches, list):
@@ -42,15 +39,22 @@ def _schema_properties(schema):
     return properties
 
 
-def _function_end(text, start, *, final):
+def _has_required_arguments(schema, arguments):
+    return set(schema.get("required") or ()).issubset(arguments) and all(
+        _has_required_arguments(branch, arguments)
+        for branch in schema.get("allOf", ())
+        if isinstance(branch, dict)
+    )
+
+
+def _function_end(text, start):
     while (close := text.find(tool_call_end, start)) != -1:
         cdata = text.find(_CDATA, start, close)
         if cdata == -1:
             return close
         cdata_end = text.find(_CDATA_END, cdata + len(_CDATA))
         if cdata_end == -1:
-            # A later chunk may still close CDATA around this tag.
-            return close if final else -1
+            return -1
 
         start = cdata_end + len(_CDATA_END)
     return -1
@@ -62,17 +66,13 @@ def _param_value(body, start):
     while boundary := _PARAM_BOUNDARY.search(body, pos):
         if boundary[0] != _CDATA:
             break
-        end = body.find(_CDATA_END, boundary.end())
-        if end < 0:
-            # Keep the source parser's recovery at end of generation.
-            if not body[start : boundary.start()].strip():
-                start = boundary.end()
-            pos = boundary.end()
-        else:
-            pos = end + len(_CDATA_END)
+        pos = body.index(_CDATA_END, boundary.end()) + len(_CDATA_END)
     end = boundary.start() if boundary else len(body)
     stop = boundary.end() if boundary and boundary[0] == _PARAM_END else end
-    raw = body[start:end].strip()
+    raw = body[start:end]
+    if _CDATA in raw:
+        # Models sometimes put a formatting newline outside the CDATA section.
+        raw = raw.strip()
     if _CDATA in raw or "&" in raw:
         # Decode XML entities only outside CDATA. Tolerate unescaped model text.
         try:
@@ -91,6 +91,12 @@ def _convert_value(value, schema):
         types = _extract_types_from_schema(schema, infer_containers=True)
         if types == ["string"]:
             return value
+        if "object" in types or "array" in types:
+            literal = _parse_literal(value)
+            if ("object" in types and isinstance(literal, dict)) or (
+                "array" in types and isinstance(literal, list)
+            ):
+                return literal
         return _convert_param_value_with_types(value, types)
     return _parse_literal(value)
 
@@ -105,7 +111,9 @@ def _parse_literal(value):
             return value
 
 
-def _parse_arguments(body, properties):
+def _parse_arguments(body, schema):
+    properties = _schema_properties(schema)
+    additional = schema.get("additionalProperties", True)
     arguments = {}
     pos = 0
     while pos < len(body):
@@ -119,19 +127,32 @@ def _parse_arguments(body, properties):
                 break
             pos = end + len(_PARAM_END)
             continue
-        name = match[1].strip()
+        name = match[2].strip()
         value, pos = _param_value(body, match.end())
-        if name not in arguments and (name in properties or not properties):
-            arguments[name] = _convert_value(value, properties.get(name))
+        spec = properties.get(name, additional)
+        if name not in arguments and spec is not False:
+            arguments[name] = (
+                _parse_literal(value) if spec is True else _convert_value(value, spec)
+            )
     return arguments
 
 
 @dataclass
 class MiniCPM5Delta:
-    content: str
-    reasoning: str
-    calls: list
+    parts: list[tuple[str, str | dict]]
     thinking_closed: bool
+
+    @property
+    def content(self):
+        return "".join(value for kind, value in self.parts if kind == "content")
+
+    @property
+    def reasoning(self):
+        return "".join(value for kind, value in self.parts if kind == "reasoning")
+
+    @property
+    def calls(self):
+        return [value for kind, value in self.parts if kind == "call"]
 
 
 class MiniCPM5Stream:
@@ -180,8 +201,8 @@ class MiniCPM5Stream:
                 schema = self.schemas.get(name)
                 if schema is None:
                     return None
-                arguments = _parse_arguments(body, _schema_properties(schema))
-                if not set(schema.get("required") or ()).issubset(arguments):
+                arguments = _parse_arguments(body, schema)
+                if not _has_required_arguments(schema, arguments):
                     return None
             call = format_tool_call(
                 name,
@@ -196,16 +217,25 @@ class MiniCPM5Stream:
     def feed(self, text, last=False, *, content_limit=None):
         text = self.pending + (text or "")
         self.pending = ""
-        content, reasoning, calls = [], [], []
+        parts = []
+        visible_length = 0
+
+        def append_text(kind, value):
+            nonlocal visible_length
+            if value:
+                parts.append((kind, value))
+                if kind == "content":
+                    visible_length += len(value)
+
         closed = False
         pos = 0
         while pos < len(text):
-            output = reasoning if self.in_thinking else content
+            kind = "reasoning" if self.in_thinking else "content"
             match = self.markers[self.in_thinking].search(text, pos, partial=not last)
             if match is None:
-                output.append(text[pos:])
+                append_text(kind, text[pos:])
                 break
-            output.append(text[pos : match.start()])
+            append_text(kind, text[pos : match.start()])
             if match.partial:
                 self.pending = text[match.start() :]
                 break
@@ -220,31 +250,27 @@ class MiniCPM5Stream:
                 continue
             opening = _FUNCTION.match(text, match.start(), partial=not last)
             if opening is None:
-                content.append(marker)
+                append_text("content", marker)
                 continue
-            close = (
-                -1
-                if opening.partial
-                else _function_end(text, opening.end(), final=last)
-            )
+            close = -1 if opening.partial else _function_end(text, opening.end())
             if close == -1:
                 if last:
-                    content.append(text[match.start() :])
+                    append_text("content", text[match.start() :])
                 else:
                     self.pending = text[match.start() :]
                 break
             pos = close + len(tool_call_end)
-            if content_limit is not None and sum(map(len, content)) > content_limit:
+            if content_limit is not None and visible_length > content_limit:
                 # Final replay after an API stop matched in visible text.
                 break
             call = self._call(opening[2].strip(), text[opening.end() : close])
             if call is None:
-                content.append(text[match.start() : pos])
+                append_text("content", text[match.start() : pos])
             else:
-                calls.append(call)
+                parts.append(("call", call))
                 if self.standalone:
-                    content.append(" ")
-        return MiniCPM5Delta("".join(content), "".join(reasoning), calls, closed)
+                    append_text("content", " ")
+        return MiniCPM5Delta(parts, closed)
 
 
 def parse_tool_call(text: str, tools=None):

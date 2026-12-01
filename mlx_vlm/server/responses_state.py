@@ -639,6 +639,69 @@ def parse_assistant_tool_calls(
     return result
 
 
+class MiniCPM5ResponseOutput:
+    """Build the same ordered Responses items from one parse or incremental deltas."""
+
+    def __init__(self, tool_registry, message_id, reasoning_id=None):
+        self.tool_registry = tool_registry
+        self.first_ids = {"message": message_id, "reasoning": reasoning_id}
+        self.items = []
+        self.text_parts = []
+
+    def _finish_text(self):
+        if self.text_parts:
+            item = self.items[-1]
+            field = "summary" if item["type"] == "reasoning" else "content"
+            item[field][0]["text"] = "".join(self.text_parts)
+            self.text_parts.clear()
+
+    def append(self, kind, value):
+        item_type = "message" if kind == "content" else kind
+        if self.items and self.items[-1]["type"] == item_type:
+            self.text_parts.append(value)
+            return self.items[-1]
+
+        self._finish_text()
+        if kind == "call":
+            item = _tool_call_to_response_item(value, self.tool_registry)
+        elif kind == "reasoning":
+            item = {
+                "id": self.first_ids.pop("reasoning", None) or f"rs_{uuid.uuid4().hex}",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": ""}],
+            }
+        else:
+            item = {
+                "id": self.first_ids.pop("message", None) or f"msg_{uuid.uuid4().hex}",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "", "annotations": []}],
+            }
+            if self.items and self.items[-1]["type"] == "reasoning":
+                item["reasoning"] = self.items[-1]["summary"][0]["text"]
+        self.items.append(item)
+        if kind != "call":
+            self.text_parts.append(value)
+        return item
+
+    def result(self):
+        self._finish_text()
+        content = "".join(
+            i["content"][0]["text"] for i in self.items if i["type"] == "message"
+        )
+        reasoning = "".join(
+            i["summary"][0]["text"] for i in self.items if i["type"] == "reasoning"
+        )
+        has_calls = any("call_id" in item for item in self.items)
+        return (
+            self.items,
+            content,
+            reasoning or None,
+            "tool_calls" if has_calls else "stop",
+        )
+
+
 def _response_output_items_from_text(
     full_text: str,
     message_id: str,
@@ -656,6 +719,21 @@ def _response_output_items_from_text(
     use_template_content: bool = False,
     finish_reason: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, Optional[str], str]:
+    if tool_module is minicpm5 and chat_tools:
+        parser = make_response_stream_state(
+            processor,
+            starts_in_thinking,
+            thinking_start_token,
+            thinking_end_token,
+            prompt=prompt,
+            tool_module=tool_module,
+            tools=chat_tools,
+        )
+        output = MiniCPM5ResponseOutput(tool_registry, message_id, reasoning_item_id)
+        for kind, value in parser.feed(full_text, last=True).parts:
+            output.append(kind, value)
+        return output.result()
+
     reasoning, content = _split_thinking(
         full_text,
         thinking_start_token,
@@ -675,24 +753,17 @@ def _response_output_items_from_text(
             thinking_end_token=thinking_end_token,
             finish_reason=finish_reason,
         )
-        if tool_module is minicpm5:
-            reasoning, content = tc.reasoning or None, tc.remaining_text
-            reasoning_items = _reasoning_output_items(reasoning, reasoning_item_id)
         if tool_delta_state is not None:
             tool_delta_state.finish(tc.calls, incomplete=finish_reason == "length")
         if tc.calls:
             items = [
                 _tool_call_to_response_item(call, tool_registry) for call in tc.calls
             ]
-            remaining = (
-                tc.remaining_text
-                if tool_module is minicpm5
-                else strip_protocol_markers(
-                    tc.remaining_text or "",
-                    tool_module,
-                    thinking_start_token,
-                    thinking_end_token,
-                )
+            remaining = strip_protocol_markers(
+                tc.remaining_text or "",
+                tool_module,
+                thinking_start_token,
+                thinking_end_token,
             )
             # Inkling's extractor consumes whole messages, including spoken text.
             if use_template_content and not remaining:

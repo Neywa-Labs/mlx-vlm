@@ -836,7 +836,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                         )
                         delta_content = stop_state.feed(delta_content)
 
-                        if delta_reasoning is not None and gen_args.enable_thinking:
+                        if delta_reasoning and gen_args.enable_thinking:
                             yield open_block("thinking")
                             yield _sse_event(
                                 "content_block_delta",
