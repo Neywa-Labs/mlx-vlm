@@ -34,6 +34,7 @@ from ..tools import (
     _prepare_chat_tool_choice,
     load_tool_module,
 )
+from ..tools.parsers import minicpm5
 from ..tools.streaming import ToolCallDeltaState
 from ..tools.types import ToolCallParseError
 from ..utils import prepare_inputs
@@ -1423,8 +1424,8 @@ async def responses_endpoint(request: Request):
                             },
                         )
 
-                    def stream_tool_deltas(text):
-                        for delta in tool_delta_state.feed(text):
+                    def stream_tool_deltas(deltas):
+                        for delta in deltas:
                             call = tool_delta_state.calls[delta["index"]]
                             function = call["function"]
                             if (
@@ -1459,23 +1460,17 @@ async def responses_endpoint(request: Request):
                     # Stream text deltas using ResponseGenerator (continuous batching)
                     full_text = ""
                     usage_stats = {"input_tokens": 0, "output_tokens": 0}
-                    tc_start = (
-                        tool_module.tool_call_start
-                        if tool_module is not None and chat_tools
-                        else None
+                    tool_call_state = ToolCallStreamState.for_parser(
+                        tool_module, chat_tools
                     )
-                    tc_end = (
-                        tool_module.tool_call_end
-                        if tool_module is not None and chat_tools
-                        else None
-                    )
-                    tool_call_state = ToolCallStreamState(tc_start, tc_end)
                     thinking_state = make_response_stream_state(
                         processor,
                         starts_in_thinking,
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
                         prompt=formatted_prompt,
+                        tool_module=tool_module,
+                        tools=chat_tools,
                     )
                     reasoning_item_id = f"rs_{uuid.uuid4().hex}"
                     streamed_reasoning = ""
@@ -1540,9 +1535,12 @@ async def responses_endpoint(request: Request):
                                 ):
                                     yield event
                             for event in stream_tool_deltas(
-                                tool_thinking_state.feed(
-                                    raw_delta, last=bool(token.finish_reason)
-                                ).content
+                                tool_delta_state.feed_response(
+                                    thinking_delta,
+                                    raw_delta,
+                                    tool_thinking_state,
+                                    last=bool(token.finish_reason),
+                                ),
                             ):
                                 yield event
                             delta = thinking_delta.content
@@ -1604,9 +1602,12 @@ async def responses_endpoint(request: Request):
                                 ):
                                     yield event
                             for event in stream_tool_deltas(
-                                tool_thinking_state.feed(
-                                    raw_delta, last=bool(chunk_finish)
-                                ).content
+                                tool_delta_state.feed_response(
+                                    thinking_delta,
+                                    raw_delta,
+                                    tool_thinking_state,
+                                    last=bool(chunk_finish),
+                                ),
                             ):
                                 yield event
                             delta = thinking_delta.content
@@ -2355,12 +2356,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
                             prompt=formatted_prompt,
+                            tool_module=tool_module,
+                            tools=tools,
                         )
                         full_output = ""  # raw output for tool call parsing
                         # Track tool-call state to suppress markup from content
-                        tc_start = tool_module.tool_call_start if tool_module else None
-                        tc_end = tool_module.tool_call_end if tool_module else None
-                        tool_call_state = ToolCallStreamState(tc_start, tc_end)
+                        tool_call_state = ToolCallStreamState.for_parser(
+                            tool_module, tools
+                        )
 
                         def _next_token():
                             try:
@@ -2383,10 +2386,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             thinking_delta = thinking_state.feed(token.text, last=last)
                             delta_reasoning = thinking_delta.reasoning
                             delta_content = thinking_delta.content
-                            tool_deltas = tool_delta_state.feed(
-                                tool_thinking_state.feed(
-                                    token.text, last=bool(token.finish_reason)
-                                ).content
+                            tool_deltas = tool_delta_state.feed_response(
+                                thinking_delta,
+                                token.text,
+                                tool_thinking_state,
+                                last=bool(token.finish_reason),
                             )
 
                             # Suppress tool-call markup from content
@@ -2552,10 +2556,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             gen_args.thinking_start_token,
                             gen_args.thinking_end_token,
                             prompt=formatted_prompt,
+                            tool_module=tool_module,
+                            tools=tools,
                         )
-                        tool_call_state = ToolCallStreamState(
-                            tool_module.tool_call_start if tool_module else None,
-                            tool_module.tool_call_end if tool_module else None,
+                        tool_call_state = ToolCallStreamState.for_parser(
+                            tool_module, tools
                         )
                         for chunk in token_iterator:
                             if chunk is None or not hasattr(chunk, "text"):
@@ -2571,10 +2576,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
                             last = chunk_finish not in (None, "length")
                             thinking_delta = thinking_state.feed(chunk.text, last=last)
-                            tool_deltas = tool_delta_state.feed(
-                                tool_thinking_state.feed(
-                                    chunk.text, last=bool(chunk_finish)
-                                ).content
+                            tool_deltas = tool_delta_state.feed_response(
+                                thinking_delta,
+                                chunk.text,
+                                tool_thinking_state,
+                                last=bool(chunk_finish),
                             )
                             delta_content = tool_call_state.feed(
                                 thinking_delta.content, last=last
@@ -2902,7 +2908,13 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                 parsed_tool_calls = None
                 if tool_module is not None:
                     tc = parse_tools(full_text, finish_reason=finish_reason)
-                    if tc.calls:
+                    if tool_module is minicpm5:
+                        reasoning, content = (
+                            tc.reasoning or None,
+                            tc.remaining_text or None,
+                        )
+                        parsed_tool_calls = tc.calls or None
+                    elif tc.calls:
                         parsed_tool_calls = tc.calls
                         clean_remaining = tc.remaining_text or ""
                         if template_response is not None:

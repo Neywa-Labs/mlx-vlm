@@ -12,7 +12,8 @@ from fastapi import HTTPException
 from transformers.utils.chat_parsing.response_templates import load_response_template
 
 from ..prompt_utils import _normalize_tool_message
-from ..tools import process_tool_calls
+from ..tools import ParseResult, process_tool_calls
+from ..tools.parsers import minicpm5
 
 logger = logging.getLogger("mlx_vlm.server")
 
@@ -266,7 +267,17 @@ def make_response_stream_state(
     thinking_end_token: Optional[str] = None,
     *,
     prompt: str = "",
+    tool_module=None,
+    tools=None,
 ):
+    if tool_module is minicpm5 and tools:
+        return minicpm5.MiniCPM5Stream(
+            tools,
+            thinking_markers=ThinkingStreamState._build_open_close_markers(
+                thinking_start_token, thinking_end_token
+            ),
+            starts_in_thinking=enable_thinking,
+        )
     tokenizer = _response_template_tokenizer(processor)
     if tokenizer is not None and hasattr(tokenizer, "get_response_parser"):
         try:
@@ -338,6 +349,13 @@ class ToolCallStreamState:
         self.shown_text = False
         self.closed_call = False
         self.finished = False
+
+    @classmethod
+    def for_parser(cls, module, tools):
+        # MiniCPM5Stream already separated XML, reasoning and visible text.
+        if not module or not tools or module is minicpm5:
+            return cls(None, None)
+        return cls(module.tool_call_start, module.tool_call_end)
 
     def feed(self, text: Optional[str], last: bool = False) -> Optional[str]:
         if not self.tc_start:
@@ -591,12 +609,24 @@ def parse_assistant_tool_calls(
     thinking_start_token=None,
     thinking_end_token=None,
     finish_reason=None,
+    content_limit=None,
 ):
     """Parse executable calls from the same content seen by the streaming parser.
 
     Response-template parsers may consume tool regions, so split reasoning with
     the delimiter state instead. Examples inside reasoning are never tool calls.
     """
+    if tool_module is minicpm5 and tools:
+        stream = make_response_stream_state(
+            None,
+            starts_in_thinking,
+            thinking_start_token,
+            thinking_end_token,
+            tool_module=tool_module,
+            tools=tools,
+        )
+        delta = stream.feed(text, last=True, content_limit=content_limit)
+        return ParseResult(delta.calls, delta.content, reasoning=delta.reasoning)
     content = (
         ThinkingStreamState(
             starts_in_thinking, thinking_start_token, thinking_end_token
@@ -645,17 +675,24 @@ def _response_output_items_from_text(
             thinking_end_token=thinking_end_token,
             finish_reason=finish_reason,
         )
+        if tool_module is minicpm5:
+            reasoning, content = tc.reasoning or None, tc.remaining_text
+            reasoning_items = _reasoning_output_items(reasoning, reasoning_item_id)
         if tool_delta_state is not None:
             tool_delta_state.finish(tc.calls, incomplete=finish_reason == "length")
         if tc.calls:
             items = [
                 _tool_call_to_response_item(call, tool_registry) for call in tc.calls
             ]
-            remaining = strip_protocol_markers(
-                tc.remaining_text or "",
-                tool_module,
-                thinking_start_token,
-                thinking_end_token,
+            remaining = (
+                tc.remaining_text
+                if tool_module is minicpm5
+                else strip_protocol_markers(
+                    tc.remaining_text or "",
+                    tool_module,
+                    thinking_start_token,
+                    thinking_end_token,
+                )
             )
             # Inkling's extractor consumes whole messages, including spoken text.
             if use_template_content and not remaining:

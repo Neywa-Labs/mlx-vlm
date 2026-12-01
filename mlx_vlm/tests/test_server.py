@@ -9415,6 +9415,93 @@ def fallback_processor(request):
 
 
 @pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("continuous", [False, True])
+def test_minicpm5_chat_xml_boundaries(client, stream, continuous):
+    tool = _tool()
+    tool["function"]["parameters"].update(
+        properties={
+            "city": {"type": "string"},
+            "days": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        },
+        required=["city"],
+    )
+    missing = '<function name="get_weather"><param name="days">5</param></function>'
+
+    def weather(value):
+        return (
+            '<function name="get_weather"><param name="city"><![CDATA['
+            + value
+            + ']]>\n</param><param name="days">5</param></function>'
+        )
+
+    example = weather("example")
+    value = "a</function><think>b</think> &amp;"
+    text = (
+        "<think>"
+        + example
+        + "</think>use <function> "
+        + weather(value)
+        + " between "
+        + missing
+        + weather("Tokyo").replace("<![CDATA[Tokyo]]>", "Tokyo &amp; <![CDATA[雪]]>")
+        + " tail <func"
+    )
+    tokens = [_token(char) for char in text] + [_token("", finish_reason="stop")]
+    with _endpoint(
+        result=_result(text, finish_reason="stop"),
+        chunks=[_result(char) for char in text],
+        generator=_streaming(tokens) if continuous else None,
+        processor=NS(chat_template='<function name="x"><param name="a">'),
+    ):
+        response = _post(client, stream=stream, tools=[tool])
+    parsed = _chat_tool_result(response, stream)
+    assert parsed.reasoning_content == example
+    assert parsed.content == "use <function>  between " + missing + " tail <func"
+    assert parsed.calls == [
+        ("get_weather", {"city": value, "days": 5}),
+        ("get_weather", {"city": "Tokyo & 雪", "days": 5}),
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("api", ["responses", "messages"])
+def test_minicpm5_tool_call_with_literal_markers(client, api, stream):
+    body = '<function name="get_weather"><param name="city"><![CDATA[a</function><think>b]]></param></function>'
+    # An Anthropic stop sequence can share a generation chunk with the next call.
+    output = "Checking." + body + ("STOP" + body if api == "messages" else "")
+    result = _result(output, finish_reason="stop")
+    payload = dict(tools=[_tool(api=api)], stream=stream)
+    if api == "messages":
+        payload["stop_sequences"] = ["STOP"]
+    with _endpoint(result=result, chunks=[result], parser=load_tool_module("minicpm5")):
+        response = _post(client, api, **payload)
+    assert response.status_code == 200, response.text
+    if api == "responses":
+        data = _completed_response(response) if stream else response.json()
+        calls = [item for item in data["output"] if item["type"] == "function_call"]
+        assert data["output_text"] == "Checking."
+        assert [json.loads(c["arguments"]) for c in calls] == [
+            {"city": "a</function><think>b"}
+        ]
+    elif stream:
+        assert _thinking_text(response, api) == ("", "Checking.")
+        inputs = [
+            d["partial_json"]
+            for d in _deltas(response, api)
+            if d["type"] == "input_json_delta"
+        ]
+        assert [json.loads(value) for value in inputs] == [
+            {"city": "a</function><think>b"}
+        ]
+    else:
+        blocks = response.json()["content"]
+        assert _joined(blocks, "text") == "Checking."
+        assert [b["input"] for b in blocks if b["type"] == "tool_use"] == [
+            {"city": "a</function><think>b"}
+        ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
 def test_chat_fallback_parses_tool_calls(client, stream, fallback_processor):
     # Without a response generator the stream_generate fallback streamed the
     # raw tool-call markup as content and never emitted tool_calls.

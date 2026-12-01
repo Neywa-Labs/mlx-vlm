@@ -3738,7 +3738,14 @@ def test_minicpm5_cdata_and_argument_types():
         dict(
             function=dict(
                 name="write_file",
-                parameters={"properties": {"version": {"type": "string"}}},
+                parameters={
+                    "properties": {
+                        "version": {"type": "string"},
+                        "content": {"type": "string"},
+                        "count": {"type": "integer"},
+                        "enabled": {"type": "boolean"},
+                    }
+                },
             )
         )
     ]
