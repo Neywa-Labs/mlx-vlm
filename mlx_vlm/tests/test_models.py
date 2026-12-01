@@ -8282,6 +8282,117 @@ class TestGemma4PerLayerConfig:
         sliding = attention_cls(cfg, 0)
         assert (sliding.head_dim, sliding.n_kv_heads) == (8, 4)
 
+    @pytest.mark.parametrize("model_type", ["gemma4", "gemma4_unified"])
+    @pytest.mark.parametrize("untied_location", ["top_level", "text_config"])
+    def test_untied_lm_head_sanitize_load_and_forward(
+        self, model_type, untied_location
+    ):
+        from mlx.utils import tree_flatten
+
+        module = importlib.import_module(f"mlx_vlm.models.{model_type}")
+        fields = copy.deepcopy(model_case(model_type)["config"])
+        if untied_location == "top_level":
+            fields["tie_word_embeddings"] = False
+            fields["text_config"].pop("tie_word_embeddings", None)
+        else:
+            fields["tie_word_embeddings"] = True
+            fields["text_config"]["tie_word_embeddings"] = False
+
+        config = module.ModelConfig.from_dict(fields)
+        if isinstance(config.text_config, dict):
+            config.text_config = module.TextConfig.from_dict(config.text_config)
+        if isinstance(config.vision_config, dict):
+            config.vision_config = module.VisionConfig.from_dict(config.vision_config)
+        if isinstance(config.audio_config, dict):
+            config.audio_config = module.AudioConfig.from_dict(config.audio_config)
+
+        model = module.Model(config)
+        assert hasattr(model.language_model, "lm_head")
+        vocab_size = config.text_config.vocab_size
+        hidden_size = config.text_config.hidden_size
+        assert model.language_model.lm_head.weight.shape == (vocab_size, hidden_size)
+
+        # Verify all lm_head checkpoint key layouts sanitize to language_model.lm_head.*
+        raw = {
+            "lm_head.weight": mx.ones((vocab_size, hidden_size)),
+            "lm_head.scales": mx.ones((vocab_size, 1)),
+            "lm_head.biases": mx.zeros((vocab_size, 1)),
+        }
+        sanitized = model.sanitize(raw)
+        assert set(sanitized.keys()) == {
+            "language_model.lm_head.weight",
+            "language_model.lm_head.scales",
+            "language_model.lm_head.biases",
+        }
+        assert set(
+            model.sanitize(
+                {"language_model.lm_head.weight": mx.ones((vocab_size, hidden_size))}
+            ).keys()
+        ) == {"language_model.lm_head.weight"}
+        assert set(
+            model.sanitize(
+                {
+                    "model.language_model.lm_head.weight": mx.ones(
+                        (vocab_size, hidden_size)
+                    )
+                }
+            ).keys()
+        ) == {"language_model.lm_head.weight"}
+
+        # Strict load with distinct embed_tokens and lm_head weights
+        weights = dict(tree_flatten(model.parameters()))
+        lm_head_weight = mx.zeros((vocab_size, hidden_size))
+        lm_head_weight[1] = 1.0
+        embed_weight = mx.zeros((vocab_size, hidden_size))
+        embed_weight[0] = 1.0
+        weights.pop("language_model.lm_head.weight")
+        weights["lm_head.weight"] = lm_head_weight
+        weights["language_model.model.embed_tokens.weight"] = embed_weight
+
+        sanitized_full = model.sanitize(weights)
+        model.load_weights(list(sanitized_full.items()), strict=True)
+
+        hidden = mx.ones((1, 1, hidden_size))
+        logits = model.language_model.logits_from_hidden(hidden)
+        expected = model.language_model.lm_head(hidden)
+        if model.language_model.final_logit_softcapping is not None:
+            from mlx_vlm.models.gemma4.language import logit_softcap
+
+            expected = logit_softcap(
+                model.language_model.final_logit_softcapping, expected
+            )
+        assert mx.allclose(logits, expected, atol=1e-5).item()
+        assert int(mx.argmax(logits[0, 0]).item()) == 1
+
+    def test_tied_gemma4_drops_redundant_lm_head(self):
+        from mlx_vlm.models.gemma4 import (
+            AudioConfig,
+            Model,
+            ModelConfig,
+            TextConfig,
+            VisionConfig,
+        )
+
+        fields = copy.deepcopy(model_case("gemma4")["config"])
+        config = ModelConfig.from_dict(fields)
+        config.text_config = TextConfig.from_dict(fields["text_config"])
+        config.vision_config = VisionConfig.from_dict(fields["vision_config"])
+        if isinstance(fields.get("audio_config"), dict):
+            config.audio_config = AudioConfig.from_dict(fields["audio_config"])
+        model = Model(config)
+        assert not hasattr(model.language_model, "lm_head")
+        sanitized = model.sanitize(
+            {
+                "lm_head.weight": mx.zeros(
+                    (config.text_config.vocab_size, config.text_config.hidden_size)
+                ),
+                "language_model.lm_head.weight": mx.zeros(
+                    (config.text_config.vocab_size, config.text_config.hidden_size)
+                ),
+            }
+        )
+        assert sanitized == {}
+
 
 def make_inkling2_model(family):
     from mlx_vlm.models.inkling2 import Model, ModelConfig
