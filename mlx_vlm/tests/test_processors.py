@@ -1161,6 +1161,85 @@ def test_nemotron_parse_packed_page_geometry_and_patch_order():
     equal(inputs["pixel_values"][0], expected[:, :16, :16].reshape(-1))
 
 
+@pytest.mark.parametrize("saved_template", ["default", "legacy", "custom"])
+def test_deepseek_ocr_checkpoint_chat_template(tmp_path, saved_template):
+    from mlx_vlm.models.deepseekocr import DeepseekOCRProcessor
+
+    _write_configs(
+        tmp_path,
+        config={
+            "model_type": "deepseek_vl_v2",
+            "architectures": ["DeepseekOCRForCausalLM"],
+        },
+        processor_config={
+            "candidate_resolutions": [[64, 64]],
+            "patch_size": 16,
+            "downsample_ratio": 4,
+        },
+    )
+    fast_tokenizer(("[UNK]", "[PAD]", "<image>")).save_pretrained(tmp_path)
+    if saved_template == "legacy":
+        (tmp_path / "chat_template.jinja").write_text(
+            "{% for message in messages %}{% if message['role'] == 'user' %}"
+            "{% elif message['role'] == 'assistant' %}{% endif %}{{message['content']}} "
+            "{% endfor %}{% if add_generation_prompt %}{% endif %}"
+        )
+    elif saved_template == "custom":
+        (tmp_path / "chat_template.jinja").write_text(
+            "custom {{ messages[-1].content }}"
+        )
+
+    processor = load_processor(tmp_path, add_detokenizer=False, trust_remote_code=False)
+    assert isinstance(processor, DeepseekOCRProcessor)
+    messages = [
+        {"role": "user", "content": "first"},
+        {"role": "assistant", "content": "second "},
+    ]
+    rendered = processor.apply_chat_template(messages, tokenize=False)
+    assert rendered == (
+        "custom second " if saved_template == "custom" else "first second "
+    )
+
+
+@pytest.mark.parametrize(
+    "prompt",
+    [
+        "SVG:",
+        "<image> SVG:",
+        _message({"type": "image_url"}, {"type": "text", "text": "SVG:"}),
+        _message({"type": "image_url"}, {"type": "text", "text": "<image> SVG:"}),
+    ],
+)
+def test_unlimited_svg_formats_one_image_for_generation(prompt):
+    from mlx_vlm.models.deepseekocr import DeepseekOCRProcessor, ModelConfig
+
+    config = ModelConfig.from_dict(
+        {
+            "model_type": "deepseek_vl_v2",
+            "architectures": ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
+            "vision_config": {"model_type": "vision"},
+            "projector_config": {},
+            "text_config": {},
+        }
+    )
+    processor = DeepseekOCRProcessor(
+        tokenizer=fast_tokenizer(("[UNK]", "[PAD]", "<image>", " SVG:"), split=False),
+        candidate_resolutions=[[64, 64]],
+        patch_size=16,
+        downsample_ratio=4,
+    )
+    rendered = apply_chat_template(processor, config, prompt, num_images=1)
+    assert rendered == "<image> SVG:"
+    result = processor(
+        text=rendered,
+        images=[Image.new("RGB", (64, 64))],
+        base_size=64,
+        image_size=64,
+        cropping=False,
+    )
+    assert result["input_ids"].tolist() == [[0, 2, 2, 2, 3]]
+
+
 def test_unlimited_ocr_default_chat_template_omits_trailing_space():
     Template = pytest.importorskip("jinja2").Template
     p = object.__new__(c.ocr)
@@ -2178,14 +2257,6 @@ def test_checkpoint_loading(tmp_path, name):
         elif family == "lfm":
             enter(patch.object(m.lfm, "Siglip2ImageProcessor", NS, create=True))
             enter(patch.object(m.lfm, "_SLOW_PROCESSOR_AVAILABLE", True))
-        elif name == "dots_ocr":
-            image_loader = Mock(return_value=_mock_ip())
-            enter(
-                patch.dict(
-                    "transformers.__dict__",
-                    {"AutoImageProcessor": NS(from_pretrained=image_loader)},
-                )
-            )
         elif name == "omni":
             fe = NS(model_input_names=["input_features"], sampling_rate=16000)
             enter(
@@ -2209,10 +2280,7 @@ def test_checkpoint_loading(tmp_path, name):
     _assert_attrs(p, **DATA["loader_attributes"].get(name, {}))
     for attr, expected in DATA["loader_components"].get(name, {}).items():
         assert type(getattr(p, attr)).__name__ == expected
-    if name == "dots_ocr":
-        image_loader.assert_called_once()
-        assert image_loader.call_args.kwargs["use_fast"] is False
-    elif name == "diffusion":
+    if name == "diffusion":
         assert p.get_attributes() == ["image_processor", "tokenizer", "video_processor"]
     elif name == "mistral3":
         out = p(text=["[IMG]Describe"], images=[[_make_image()]])
@@ -5976,3 +6044,46 @@ def test_mistral_contrastive_processor_roundtrip(tmp_path):
     assert result["pixel_values"][0].shape == (3, 28, 56)
     assert result["video_pixel_values"][0].shape == (2, 3, 28, 56)
     assert restored.image_processor.size == 56
+
+
+@pytest.mark.parametrize("nested_config", [False, True])
+def test_dots_ocr_native_image_processor(tmp_path, nested_config):
+    checkpoint = deepcopy(DATA["checkpoints"]["dots_ocr"])
+    if nested_config:
+        config = checkpoint.pop("preprocessor_config")
+        config["size"] = {
+            "shortest_edge": config.pop("min_pixels"),
+            "longest_edge": config.pop("max_pixels"),
+        }
+        checkpoint["processor_config"] = {"image_processor": config}
+    _write_configs(tmp_path, **checkpoint)
+    marker = "<|imgpad|>"
+    tokenizer = fast_tokenizer(extra_special_tokens=[marker])
+    tokenizer.save_pretrained(tmp_path)
+
+    processor = load_processor(tmp_path, add_detokenizer=False, trust_remote_code=False)
+    assert isinstance(processor, c.dots_ocr)
+    assert isinstance(processor.image_processor, m.qwen3.Qwen3VLImageProcessor)
+    assert processor.image_processor.max_pixels == 11289600
+    assert processor.image_token == marker
+    # Use the marker ID from this tiny tokenizer in place of the checkpoint's 151665.
+    processor.image_token_id = tokenizer.convert_tokens_to_ids(marker)
+
+    image = _make_image(56, 84)
+    for options, grid in [
+        ({}, [1, 4, 6]),
+        ({"max_pixels": 3136}, [1, 2, 4]),
+        ({"size": {"shortest_edge": 3136, "longest_edge": 3136}}, [1, 2, 4]),
+    ]:
+        out = processor(text=marker, images=[image], return_tensors="np", **options)
+        estimate = processor._get_num_multimodal_tokens(
+            image_sizes=[(56, 84)], **options
+        )
+        patches = int(np.prod(grid))
+        assert out["image_grid_thw"].tolist() == [grid]
+        assert out["pixel_values"].shape == (patches, 3 * 14 * 14)
+        assert estimate.num_image_patches == [patches]
+        assert estimate.num_image_tokens == [patches // 4]
+        assert out["input_ids"].tolist() == [
+            [processor.image_token_id] * (patches // 4)
+        ]

@@ -95,7 +95,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | PP-DocLayoutV3 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/pp_doclayout_v3/README.md) |
 | Granite Vision 3.2 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/granite_vision/README.md) |
 | Granite Vision (4.0, 4.1) | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/granite4_vision/README.md) |
-| Granite for Docling | [Docs](mlx_vlm/models/granite_docling/README.md) |
+| Granite Docling V2 | [Docs](mlx_vlm/models/granite_docling/README.md) · [ibm-granite/granite-docling-v2-2b-mlx](https://huggingface.co/ibm-granite/granite-docling-v2-2b-mlx) · [ibm-granite/granite-docling-v2-500m-mlx](https://huggingface.co/ibm-granite/granite-docling-v2-500m-mlx) |
 | MiniCPM-OCR 1.0 | [Docs](mlx_vlm/models/minicpm_ocr/README.md) |
 | MiniCPM-OCR Jev | [Docs](mlx_vlm/models/minicpm_ocr_jev/README.md) |
 | MiniCPM-V 4.7 | [Docs](https://github.com/Neywa-Labs/mlx-vlm/blob/main/mlx_vlm/models/minicpmv4_7/README.md) |
@@ -131,6 +131,26 @@ pip install -U 'mlx-vlm[ui]'
 
 Quote the package name so that shells which expand square brackets, such as
 `zsh`, do not treat `[ui]` as a glob pattern.
+
+### CUDA 12 on Linux and WSL2
+
+Install the CUDA 12 backend for MLX alongside MLX-VLM. See the [MLX CUDA installation guide](https://ml-explore.github.io/mlx/build/html/install.html#cuda) for platform and driver requirements.
+
+```sh
+python -m pip install -U 'mlx[cuda12]' mlx-vlm
+```
+
+Some GPU kernels, including GLiNER2.5's boundary head, compile on first use. If MLX reports `Can not find locations of CUDA headers`, install CUDA runtime and CCCL headers that match your MLX CUDA backend. For the MLX 0.32.4 CUDA 12 wheel, use the CUDA 12.9 packages:
+
+```sh
+python -m pip install 'nvidia-cuda-runtime-cu12==12.9.*' 'nvidia-cuda-cccl-cu12==12.9.*'
+```
+
+If MLX still cannot find the headers, set `CUDA_HOME` to the CUDA Toolkit directory containing `include/`. If you installed the runtime headers with pip, use their install location:
+
+```sh
+export CUDA_HOME="$(python -c 'from importlib.metadata import distribution; print(distribution("nvidia-cuda-runtime-cu12").locate_file("nvidia/cuda_runtime"))')"
+```
 
 ## Agent Skills
 
@@ -606,8 +626,8 @@ Use `--state-file request.txt` for UTF-8 text and `--questions-file questions.js
 for named questions. `mlx_vlm.decide` runs the same command.
 
 Models that read images take a repeatable `--image`, and models that read
-speech take one `--audio` (each a path or URL). The state is optional when
-media are given:
+speech take `--audio` (a path or URL). Jev Tiny accepts a second `--audio` for
+comparisons. The state is optional when media are given:
 
 ```sh
 python -m mlx_vlm decide --model LiquidAI/d1-omni-600M \
@@ -637,6 +657,9 @@ Both interfaces return the shared `predict()` result and preserve model-specific
 scoring. Decider, Laya, [d1-3B](mlx_vlm/models/d1/README.md), and
 [d1-omni-600M](mlx_vlm/models/d1_omni/README.md) support `choice`, `bool`, and
 `score`; the two LiquidAI d1 models also read images, and d1-omni reads speech.
+[Qwen-Audio-3.1-Jev-Tiny](mlx_vlm/models/qwen_audio_jev/README.md) supports
+these three decision types for audio and emits a decision every 160 ms in
+streaming mode.
 Consult each model's README for criteria and calibration details.
 
 ### Server (FastAPI)
