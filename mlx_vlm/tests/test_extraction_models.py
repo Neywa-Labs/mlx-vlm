@@ -2235,6 +2235,27 @@ def test_depth_pro_2_to_float16_uses_the_backbone_divisor():
         model.to_float16()
 
 
+def test_depth_pro_2_float16_prefix_pooling_does_not_overflow():
+    from mlx_vlm.models.depth_pro_2.encoder import CrossFrameCache
+
+    model = _extraction_model("depth_pro_2")
+    encoder = model.encoder
+    assert encoder.cross_frame_blocks
+    encoder.set_dtype(mx.float16)
+    # Prefix tokens a third of float16's largest value: their sum over four
+    # frames overflows float16, their mean does not.
+    encoder.cls_token = mx.full(encoder.cls_token.shape, 20000.0, mx.float16)
+    encoder.reg_token = mx.full(encoder.reg_token.shape, 20000.0, mx.float16)
+    mx.random.seed(0)
+    frames = mx.random.normal((4, 64, 96, 3)).astype(mx.float16)
+    features, _ = encoder.encode(frames)
+    assert all(mx.isfinite(feature).all().item() for feature in features)
+    cache = CrossFrameCache(4)
+    for frame in frames:
+        features, _ = encoder.encode(frame[None], cache=cache)
+    assert all(mx.isfinite(feature).all().item() for feature in features)
+
+
 def test_video_depth_anything_rejects_unknown_encoder():
     from mlx_vlm.models.video_depth_anything import ModelConfig
 

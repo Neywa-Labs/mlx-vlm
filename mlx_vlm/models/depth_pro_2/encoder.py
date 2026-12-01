@@ -113,7 +113,9 @@ class CrossFrameCache:
         slot = seen % self.window
         count = min(seen + 1, self.window)
         prefixes[slot] = prefix
-        pooled = prefixes[:count].mean(axis=0)
+        # Prefix tokens carry the stream's largest activations; average them in
+        # float32 so a float16 sum over the ring cannot overflow.
+        pooled = prefixes[:count].astype(mx.float32).mean(axis=0).astype(prefix.dtype)
         _, pooled_key, pooled_value = block.attn.project(block.norm1(pooled), None)
 
         patches = key.shape[2]
@@ -194,7 +196,11 @@ class DINOv3Trunk(nn.Module):
                 elif independent or frames == 1:
                     patches = block(tokens, rope)[:, PREFIX_TOKENS:]
                 else:
-                    pooled = prefix.mean(axis=0, keepdims=True)
+                    pooled = (
+                        prefix.astype(mx.float32)
+                        .mean(axis=0, keepdims=True)
+                        .astype(prefix.dtype)
+                    )
                     joint = mx.concatenate(
                         [pooled, patches.reshape(1, -1, dim)], axis=1
                     )
