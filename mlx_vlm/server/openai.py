@@ -1164,12 +1164,12 @@ async def responses_endpoint(request: Request):
         )
         _ensure_effective_input(chat_messages, images=images)
 
-        # Get model, processor, config - loading if necessary
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model,
-            openai_request.model,
-            _adapter_path_or_inherit(openai_request),
-        )
+        if compaction_args is None:
+            model, processor, config = await asyncio.to_thread(
+                get_cached_model,
+                openai_request.model,
+                _adapter_path_or_inherit(openai_request),
+            )
 
         chat_tools, tool_registry = _response_tool_registry(openai_request.tools)
         tool_parser_type = _infer_tool_parser_from_processor(
@@ -2106,7 +2106,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         )
 
         compacted_context = None
-        if request.context_management != []:
+        use_context_management = request.context_management != []
+        if use_context_management:
             _prepare_chat_tool_choice([], request.tools, request.tool_choice)
             model, processor, config = await asyncio.to_thread(
                 get_cached_model, request.model, adapter_path
@@ -2189,9 +2190,10 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             request.tool_choice,
         )
 
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model, request.model, adapter_path
-        )
+        if not use_context_management:
+            model, processor, config = await asyncio.to_thread(
+                get_cached_model, request.model, adapter_path
+            )
 
         video_resolution = resolve_video_inputs(
             processor,

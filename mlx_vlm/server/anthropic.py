@@ -35,7 +35,7 @@ from .responses_state import (
     prompt_has_open_thinking,
     strip_protocol_markers,
 )
-from .runtime import runtime
+from .runtime import TextModelInUseError, runtime
 from .schemas import AnthropicMessageResponse, AnthropicRequest, AnthropicUsage
 
 logger = logging.getLogger("mlx_vlm.server")
@@ -1239,6 +1239,8 @@ async def anthropic_messages_endpoint(http_request: Request):
                 500, f"Generation failed: {e}", "api_error"
             )
 
+    except TextModelInUseError as e:
+        return _anthropic_error_response(e.status_code, e.detail, "api_error")
     except Exception as e:
         traceback.print_exc()
         mx.clear_cache()
@@ -1291,5 +1293,7 @@ async def anthropic_count_tokens_endpoint(http_request: Request):
                 **gen_args.preprocessing_kwargs(),
             )
         return {"input_tokens": _count_prompt_tokens(raw_inputs)}
+    except TextModelInUseError as e:
+        return _anthropic_error_response(e.status_code, e.detail, "api_error")
     except Exception as e:
         return _anthropic_error_response(400, str(e))
