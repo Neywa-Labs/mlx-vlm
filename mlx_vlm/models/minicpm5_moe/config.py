@@ -1,4 +1,4 @@
-# Copyright © 2026 MLX Contributors
+# Copyright © 2026 Neywa Labs Inc.
 
 from dataclasses import dataclass
 
