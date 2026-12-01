@@ -1214,6 +1214,8 @@ def test_mtp_shared_resume_preserves_rows(
             state = checkpoint._batch_state
             saved = deepcopy(state.rows[0].state)
             row = state.rows[0]
+            if getattr(draft, "requires_batch_lookahead", False):
+                assert mtp._mtp_cache_positions(state.cache, 1)[1] == [row.position]
             assert row.draft is not draft
             if family not in ("gemma", "granite") and pause_after == 1:
                 position = row.draft._next_position
@@ -1240,7 +1242,11 @@ def test_mtp_shared_resume_preserves_rows(
             assert generator._generation_batch.uids == [1, 0]
             assert generator._generation_batch._batch_state.rows[-1] is row
             widths.clear()
+            pending = bool(generator._generation_batch._pending_first)
             step()
+            if pending:
+                # Emit the prepared lookahead before the next shared round.
+                step()
             assert 2 in widths
         for _ in range(100):
             if not generator.has_work:
@@ -1331,7 +1337,10 @@ def test_mtp_resume_joins_new_requests_after_all_rows_paused(family, monkeypatch
                 assert mx.array_equal(before, after).item()
         generator.resume(checkpoint)
         widths.clear()
+        pending = bool(generator._generation_batch._pending_first)
         step()
+        if pending:
+            step()
         assert 3 in widths
         assert generator.remove(2)
         cancelled = len(outputs[2])
@@ -2298,28 +2307,32 @@ def test_native_block_projection(dtype, batch, length, kind):
 
 
 @parametrize("dtype", [mx.bfloat16, mx.float16])
-@parametrize("length", [3, 4, 8])
-@parametrize("dims,outputs", [(512, 640), (2048, 8192), (8192, 2048)])
-def test_native_nvfp4_singleton_block(dtype, length, dims, outputs):
-    from mlx_vlm.models.quantized import native_nvfp4_singleton_block
+@parametrize(
+    "batch,length",
+    [(1, 3), (2, 4), (3, 3), (4, 4), (5, 5), (6, 4), (7, 3), (8, 4), (8, 8)],
+)
+@parametrize("dims,outputs", [(512, 640), (2048, 512), (2048, 8192), (8192, 2048)])
+def test_native_nvfp4_block(dtype, batch, length, dims, outputs):
+    from mlx_vlm.models.quantized import native_nvfp4_block
 
     mx.random.seed(42)
     dense = nn.Linear(dims, outputs, bias=True)
     dense.set_dtype(dtype)
     layer = dense.to_quantized(group_size=16, bits=4, mode="nvfp4")
     layer.eval()
-    x = mx.random.normal((1, length, dims)).astype(dtype)
-    actual = native_nvfp4_singleton_block(layer, x)
-    if not mx.metal.is_available():
-        assert actual is None
-        return
-    assert actual is not None
+    x = mx.random.normal((batch, 2 * length, dims)).astype(dtype)[:, ::2]
+    actual = native_nvfp4_block(layer, x)
+    if actual is None:
+        pytest.skip("Native NVFP4 block QMV is unavailable on this device")
     expected = mx.concatenate(
         [layer(mx.contiguous(x[:, i : i + 1])) for i in range(length)], axis=1
     )
-    equal(actual, expected)
-    assert native_nvfp4_singleton_block(layer, x[:, :1]) is None
-    assert native_nvfp4_singleton_block(layer, mx.concatenate([x, x])) is None
+    assert mx.array_equal(actual, expected)
+    assert mx.array_equal(native_batch_linear(layer, x), expected)
+    assert native_nvfp4_block(layer, x[:, :1]) is None
+    assert native_nvfp4_block(layer, mx.zeros((9, length, dims), dtype)) is None
+    layer.train()
+    assert native_nvfp4_block(layer, x) is None
 
 
 @parametrize(
@@ -5866,6 +5879,7 @@ def test_granite_docling_ragged_verification_matches_independent_requests():
 def test_granite_verifier_matches_sequential_target(batch, dtype, quantization, tied):
     from mlx_vlm.models.cache import RaggedBatchKVCache
     from mlx_vlm.models.granite_docling.language import LanguageModel
+    from mlx_vlm.sample_utils import greedy_argmax
 
     target, _ = granite_docling_target_and_drafter()
     model = LanguageModel(
@@ -5917,7 +5931,7 @@ def test_granite_verifier_matches_sequential_target(batch, dtype, quantization, 
             logits, mx.concatenate([o.logits for o in expected], axis=1)
         )
         assert mx.array_equal(
-            model.speculative_argmax_from_hidden(hidden), mx.argmax(logits, -1)
+            model.speculative_argmax_from_hidden(hidden), greedy_argmax(logits)
         )
         if retained is None:
             transaction.abort()
@@ -5930,6 +5944,79 @@ def test_granite_verifier_matches_sequential_target(batch, dtype, quantization, 
                     wanted.trim(4 - count)
                     assert actual.offset == wanted.offset
                     equal(actual.state, wanted.state, atol=0, rtol=0)
+
+
+@parametrize("finish", ["length", "eos"])
+def test_granite_nvfp4_batch_tokens_match_ordinary(finish):
+    from mlx_vlm.models.granite_docling.language import LanguageModel
+
+    base, _ = granite_docling_target_and_drafter()
+    config = replace(
+        base.config.text_config,
+        hidden_size=512,
+        intermediate_size=1024,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        vocab_size=640,
+        tie_word_embeddings=False,
+        num_mtp_layers=3,
+    )
+    target = LanguageModel(config)
+    module_ = module("speculative.drafters.granite_docling_mtp")
+    draft = module_.Model(module_.ModelConfig(text_config=config))
+    for model in (target, draft):
+        model.set_dtype(mx.bfloat16)
+        nn.quantize(model, bits=4, group_size=16, mode="nvfp4")
+        model.eval()
+    # Three prompt-length cohorts merge into a batch of eight, then finish at
+    # different times. Both changes affect native reductions and KV padding.
+    prompts = [
+        [(7 * j + 3 * i) % 630 + 1 for j in range(length)]
+        for i, length in enumerate([11, 515, 23, 1031, 15, 537, 27, 1051])
+    ]
+    limits = [5, 21, 9, 31, 7, 23, 11, 33]
+
+    def generate(use_draft, eos):
+        options = (
+            dict(draft_model=draft, draft_kind="mtp", draft_block_size=4)
+            if use_draft
+            else {}
+        )
+        generator = BatchGenerator(
+            target,
+            NS(stopping_criteria=StoppingCriteria(eos)),
+            prefill_batch_size=8,
+            completion_batch_size=8,
+            prefill_step_size=None,
+            greedy_sampling=True,
+            compute_logprobs=False,
+            **options,
+        )
+        try:
+            uids = generator.insert(
+                prompts,
+                max_tokens=limits,
+                prompt_kwargs=[
+                    {"inputs_embeds": target.model.embed_tokens(mx.array([p]))}
+                    for p in prompts
+                ],
+            )
+            tokens = {uid: [] for uid in uids}
+            while generator.has_work:
+                for response in generator.next()[1]:
+                    if response.token is not None:
+                        tokens[response.uid].append(response.token)
+            return tokens
+        finally:
+            generator.close()
+
+    expected = generate(False, [])
+    eos = [expected[0][3]] if finish == "eos" else []
+    if eos:
+        expected = generate(False, eos)
+        assert any(values[-1] == eos[0] for values in expected.values())
+    assert generate(True, eos) == expected
 
 
 def test_granite_verifier_aborts_partial_layer_updates(monkeypatch):

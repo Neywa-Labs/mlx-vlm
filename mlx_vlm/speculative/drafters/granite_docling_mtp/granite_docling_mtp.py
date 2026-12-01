@@ -105,11 +105,12 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
     the next round are ready when a round is committed. The draft positions
     are removed from the head caches before the next commit.
 
-    Each sequence of a batch has its own caches, so the sequences can accept
-    different numbers of draft tokens.
+    Each sequence owns its draft caches. Target acceptance stays uniform so
+    native batch reductions and cache compaction match ordinary decoding.
     """
 
-    requires_uniform_batch_acceptance = False
+    requires_uniform_batch_acceptance = True
+    requires_batch_lookahead = True
     supports_left_padded_prefill = True
 
     def __init__(self, config: GraniteDoclingMTPConfig):

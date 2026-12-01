@@ -789,7 +789,23 @@ class MTPBatch:
             self.rope_deltas = None
         self.rows = [self.rows[i] for i in keep]
 
-    def step(self, budgets, positions, thinking_budget_criteria=None):
+    def advance(self, positions):
+        """Consume the emitted bonus before a batch layout changes."""
+        if not self.greedy or not getattr(
+            self.draft, "requires_batch_lookahead", False
+        ):
+            return None
+        return self.step([1] * len(self.rows), positions, draft=False)
+
+    def step(
+        self,
+        budgets,
+        positions,
+        thinking_budget_criteria=None,
+        *,
+        draft=True,
+        stop_criteria=None,
+    ):
         if not budgets or min(budgets) <= 0:
             raise ValueError("Only live requests with remaining tokens can decode")
         ceiling = self.block_size
@@ -809,26 +825,32 @@ class MTPBatch:
             )
             for row in self.rows
         )
+        if not draft:
+            block_size = 1
         if self.rope_deltas is not None:
             self.model._rope_deltas = self.rope_deltas
             self.model._position_ids = None
         padding = _batch_cache_left_padding(self.cache)
         verify = None
         try:
-            proposals = mx.concatenate(
-                [
-                    row.rng.draft_tokens(
-                        row.draft.draft_block,
-                        row.bonus,
-                        row.hidden,
-                        None,
-                        block_size,
-                        self.sampler,
-                        self.dtype,
-                        **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
-                    )
-                    for row in self.rows
-                ]
+            proposals = (
+                mx.concatenate(
+                    [
+                        row.rng.draft_tokens(
+                            row.draft.draft_block,
+                            row.bonus,
+                            row.hidden,
+                            None,
+                            block_size,
+                            self.sampler,
+                            self.dtype,
+                            **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
+                        )
+                        for row in self.rows
+                    ]
+                )
+                if draft
+                else mx.zeros((len(self.rows), 0), self.dtype)
             )
             for row in self.rows:
                 _release_shared_kv(row.draft)
@@ -884,6 +906,18 @@ class MTPBatch:
                 # A nearly finished row can emit less than the common accepted
                 # prefix. Keep every cache at that shorter commit boundary.
                 retained = min(accepted)
+                if stop_criteria is not None:
+                    # A finished row changes native projection and attention
+                    # dispatch. Do not commit its peers beyond that boundary.
+                    retained = min(
+                        (
+                            i
+                            for values in tokens
+                            for i, token in enumerate(values[: retained + 1])
+                            if stop_criteria(token)
+                        ),
+                        default=retained,
+                    )
                 accepted = [retained] * len(accepted)
                 tokens = [values[: retained + 1] for values in tokens]
             accepted, tokens = _apply_thinking_budget(
@@ -945,10 +979,12 @@ class MTPBatch:
                 padding if verify.committed_shared_kv is None else None,
                 block_size - count - 1 if verify.committed_shared_kv is None else 0,
             )
-            _record_speculative_round(row.draft, count, block_size - 1)
-        _record_speculative_round(
-            self.draft, sum(accepted) / len(accepted), block_size - 1
-        )
+            if draft:
+                _record_speculative_round(row.draft, count, block_size - 1)
+        if draft:
+            _record_speculative_round(
+                self.draft, sum(accepted) / len(accepted), block_size - 1
+            )
         return tokens
 
 

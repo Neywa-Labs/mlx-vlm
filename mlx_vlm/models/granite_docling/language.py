@@ -260,7 +260,9 @@ class LanguageModel(nn.Module):
         return logits / self.logits_scaling
 
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
-        return mx.argmax(self.speculative_logits_from_hidden(hidden), axis=-1)
+        from ...sample_utils import greedy_argmax
+
+        return greedy_argmax(self.speculative_logits_from_hidden(hidden))
 
     @property
     def layers(self):

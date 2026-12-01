@@ -7,12 +7,7 @@ from functools import lru_cache
 import mlx.core as mx
 import mlx.nn as nn
 
-from .quantized import (
-    _BLOCK_POSITION,
-    _BLOCK_STORE,
-    _nvfp4_kernel,
-    native_nvfp4_singleton_block,
-)
+from .quantized import _BLOCK_POSITION, _BLOCK_STORE, _nvfp4_kernel, native_nvfp4_block
 
 DECODE_BLOCK_SIZE = 8
 
@@ -59,7 +54,7 @@ def native_block_linear(layer, x):
     from ..quantization.nvfp4 import ScaledQuantizedLinear
 
     if type(layer) in (nn.QuantizedLinear, nn.QuantizedEmbedding):
-        return native_nvfp4_singleton_block(layer, x)
+        return native_nvfp4_block(layer, x)
 
     if (
         type(layer) not in (nn.Linear, ScaledQuantizedLinear)

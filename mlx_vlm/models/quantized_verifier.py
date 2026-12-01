@@ -411,9 +411,9 @@ def exact_quantized_linear(linear, x: mx.array) -> Optional[mx.array]:
         return None
     if x.shape[1] <= 1:
         return linear.as_linear(x) if embedding else linear(x)
-    from .quantized import native_affine_batch_linear, native_nvfp4_singleton_block
+    from .quantized import native_affine_batch_linear, native_nvfp4_block
 
-    output = native_nvfp4_singleton_block(linear, x)
+    output = native_nvfp4_block(linear, x)
     if output is None:
         output = native_affine_batch_linear(linear, x)
     return _exact_time_batch(linear, x) if output is None else output

@@ -157,15 +157,15 @@ def _affine_kernel():
     )
 
 
-def native_nvfp4_singleton_block(layer, x):
-    """Share NVFP4 weights across draft positions, retaining singleton QMV math."""
+def native_nvfp4_block(layer, x):
+    """Share NVFP4 weights across positions with the native batch reduction."""
     if (
         type(layer) not in (nn.QuantizedLinear, nn.QuantizedEmbedding)
         or layer.training
         or not mx.metal.is_available()
         or mx.default_device() != mx.gpu
         or x.ndim != 3
-        or x.shape[0] != 1
+        or not 1 <= x.shape[0] <= 8
         or not 2 <= x.shape[1] <= 8
         or x.dtype not in (mx.bfloat16, mx.float16)
         or layer.mode != "nvfp4"
@@ -175,12 +175,22 @@ def native_nvfp4_singleton_block(layer, x):
         or x.shape[-1] != layer.scales.shape[-1] * 16
     ):
         return None
-    _, length, dims = x.shape
+    batch, length, dims = x.shape
     outputs = layer.weight.shape[0]
+    if batch > 1:
+        # Older GPUs can dispatch these batch sizes to GEMM instead of QMV.
+        architecture = mx.device_info().get("architecture", "").split("_g")[-1][:2]
+        if not architecture.isdigit() or int(architecture) < 15:
+            return None
     # Keep narrow outputs on native dispatch, which can split the reduction.
     if dims >= 16 * outputs:
         return None
-    vectors, groups = min(length, 4), 2
+    # Flatten B and T only for weight reuse. The reduction must still match
+    # B-row decoding: singleton QMV uses 32 lanes, small-batch QMV uses 16.
+    # Keep the native five-vector tile for B=5; other batches use up to four.
+    vectors = min(batch * length, 5 if batch == 5 else 4)
+    groups, lanes = 2, 32 if batch == 1 else 16
+    rows = groups * (32 // lanes)
     result = _nvfp4_kernel()(
         inputs=[x, layer.weight, layer.scales],
         template=[
@@ -188,21 +198,21 @@ def native_nvfp4_singleton_block(layer, x):
             ("O", x.dtype),
             ("K", dims),
             ("N", outputs),
-            ("M", length),
+            ("M", batch * length),
             ("V", vectors),
             ("SG", groups),
-            ("L", 32),
+            ("L", lanes),
             ("R", 1),
-            ("SINGLE", True),
+            ("SINGLE", batch == 1),
             ("QUANTIZED", True),
         ],
         grid=(
-            32 * ((length + vectors - 1) // vectors),
-            groups * ((outputs + groups - 1) // groups),
+            32 * ((batch * length + vectors - 1) // vectors),
+            groups * ((outputs + rows - 1) // rows),
             1,
         ),
         threadgroup=(32, groups, 1),
-        output_shapes=[(1, length, outputs)],
+        output_shapes=[(batch, length, outputs)],
         output_dtypes=[x.dtype],
     )[0]
     return result + layer.bias if "bias" in layer else result
