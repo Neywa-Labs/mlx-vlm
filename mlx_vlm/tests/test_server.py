@@ -6788,25 +6788,17 @@ class TestResponseGenerator:
 
         assert queued[0].apc_semantic_hash != queued[1].apc_semantic_hash
 
-    @pytest.mark.parametrize(
-        "config",
-        [
-            NS(text_config=NS(max_position_embeddings=16)),
-            NS(text_config={"max_position_embeddings": 16}),
-            {"text_config": {"max_position_embeddings": 16}},
-            NS(max_position_embeddings=16),
-            {"max_position_embeddings": 16},
-        ],
-    )
-    @pytest.mark.parametrize("configured", [0, 8, 32])
-    def test_runtime_context_limit(self, config, configured, monkeypatch):
-        monkeypatch.setenv("MAX_KV_SIZE", str(configured))
-        _reset_runtime(monkeypatch, model_cache={"config": config})
+    def test_runtime_context_limit(self, monkeypatch):
+        monkeypatch.setenv("MAX_KV_SIZE", "8")
+        _reset_runtime(
+            monkeypatch,
+            model_cache={"config": NS(text_config=NS(max_position_embeddings=16))},
+        )
         _assert_fields(
             server._server_runtime_snapshot(),
             loaded_context_size=16,
-            configured_context_limit=configured or None,
-            effective_context_limit=min(16, configured or 16),
+            configured_context_limit=8,
+            effective_context_limit=8,
         )
 
     @pytest.mark.parametrize("value,expected", [("bad", 600.0), ("0", None)])

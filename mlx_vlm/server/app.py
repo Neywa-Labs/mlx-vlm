@@ -166,16 +166,8 @@ def _server_runtime_snapshot() -> dict:
     default_cache = registry.for_kind("text_generation")
     processor = default_cache.get("processor")
     config = default_cache.get("config")
-    text_config = (
-        config.get("text_config")
-        if isinstance(config, dict)
-        else getattr(config, "text_config", None)
-    ) or config
-    native_context_size = (
-        text_config.get("max_position_embeddings")
-        if isinstance(text_config, dict)
-        else getattr(text_config, "max_position_embeddings", None)
-    )
+    text_config = getattr(config, "text_config", None)
+    native_context_size = getattr(text_config, "max_position_embeddings", None)
     configured_context_limit = get_configured_context_limit()
     effective_context_limit = (
         min(native_context_size, configured_context_limit)
