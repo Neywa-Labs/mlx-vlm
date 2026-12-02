@@ -1806,6 +1806,19 @@ def test_responses_endpoint_rejects_empty_effective_input(client, input_value):
 @pytest.mark.parametrize(
     "part",
     [
+        {"type": "input_video", "video_url": {"url": "   "}},
+        {"type": "video", "video": "   "},
+    ],
+    ids=["input_video-blank", "video-blank"],
+)
+def test_chat_completions_rejects_blank_video_only_message(client, part):
+    response = _post(client, messages=[_msg([part])])
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    "part",
+    [
         {"type": "input_video", "video_url": {"url": "/tmp/clip.mp4"}},
         {"type": "video_url", "video_url": {"url": "/tmp/clip.mp4"}},
         {"type": "video", "video": "/tmp/clip.mp4"},
