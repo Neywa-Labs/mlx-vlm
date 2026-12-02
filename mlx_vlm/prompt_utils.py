@@ -1049,6 +1049,10 @@ def apply_chat_template(
     model_type = config["model_type"]
     if "UnlimitedSVGForCausalLM" in (config.get("architectures") or ()):
         model_type = "unlimited_svg"
+    elif model_type.lower() == "deepseek_vl_v2":
+        from .utils import get_model_type
+
+        model_type = get_model_type(config)
 
     # Use standard formatting for text-only models.
     if model_type.lower() not in MODEL_CONFIG:

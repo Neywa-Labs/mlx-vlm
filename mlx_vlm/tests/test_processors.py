@@ -1275,6 +1275,101 @@ def test_deepseek_ocr_keeps_inline_image_placeholder(model_type, prompt, expecte
 
 
 @pytest.mark.parametrize(
+    "architecture,prompt",
+    [
+        ("DeepseekOCRForCausalLM", "<image>\nFree OCR."),
+        ("DeepseekVLV2ForCausalLM", "Free OCR."),
+    ],
+)
+def test_deepseek_vl_v2_prompt_uses_architecture(architecture, prompt):
+    config = {"model_type": "deepseek_vl_v2", "architectures": [architecture]}
+    messages = apply_chat_template(
+        None, config, prompt, num_images=1, return_messages=True
+    )
+    assert messages == [{"role": "user", "content": "<image>\nFree OCR."}]
+
+
+def test_deepseek_ocr_configured_crop_size_matches_image_tokens():
+    from mlx_vlm.models.deepseekocr import DeepseekOCRProcessor
+
+    processor = DeepseekOCRProcessor(
+        tokenizer=fast_tokenizer(("[UNK]", "[PAD]", "<image>")),
+        candidate_resolutions=[[1024, 1024]],
+        patch_size=16,
+        downsample_ratio=4,
+        image_size=512,
+    )
+    inputs = processor(text="<image>", images=[Image.new("RGB", (900, 450))])
+    crops, global_view = inputs["images"]
+    assert inputs["images_spatial_crop"].tolist() == [[2, 1]]
+    assert crops.shape == (2, 3, 512, 512)
+    assert global_view.shape == (1, 3, 1024, 1024)
+    # 16 global rows, 8 local rows spanning two tiles, and a view separator.
+    assert inputs["images_seq_mask"].sum().item() == 16 * 17 + 8 * 17 + 1
+
+
+@pytest.mark.parametrize(
+    "saved,expected",
+    [
+        ({}, (2048, 2048, False)),
+        ({"image_size": 128}, (2048, 128, False)),
+        ({"base_size": 128, "image_size": 64, "cropping": True}, (128, 64, True)),
+    ],
+)
+def test_unlimited_svg_calibration_processor_defaults(tmp_path, saved, expected):
+    from mlx_vlm.models.deepseekocr import DeepseekOCRProcessor
+    from mlx_vlm.utils import fetch_from_hub
+
+    _write_configs(
+        tmp_path,
+        config={
+            "model_type": "deepseek_vl_v2",
+            "architectures": ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
+        },
+        processor_config={
+            "candidate_resolutions": [[1024, 1024]],
+            "patch_size": 16,
+            "downsample_ratio": 4,
+            **saved,
+        },
+    )
+    fast_tokenizer(("[UNK]", "[PAD]", "<image>")).save_pretrained(tmp_path)
+    # Conversion loads the real processor without loading model weights here.
+    with patch("mlx_vlm.utils.load_model"):
+        _, config, processor = fetch_from_hub(tmp_path, lazy=True)
+    assert isinstance(processor, DeepseekOCRProcessor)
+    assert (processor.base_size, processor.image_size, processor.cropping) == expected
+    prompt = apply_chat_template(processor, config, "<image> SVG:", num_images=1)
+    inputs = prepare_inputs(
+        processor, prompts=prompt, images=[Image.new("RGB", (64, 64))]
+    )
+    base_size, image_size, cropping = expected
+    size = base_size if cropping else image_size
+    assert inputs["pixel_values"][1].shape == (1, 3, size, size)
+    assert inputs["images_seq_mask"].sum().item() == (size // 64) * (size // 64 + 1) + 1
+
+
+def test_unlimited_ocr_crop_defaults_survive_save_pretrained(tmp_path):
+    processor = c.ocr(
+        tokenizer=fast_tokenizer(("[UNK]", "[PAD]", "<image>")),
+        page_layout=True,
+        base_size=128,
+        image_size=64,
+        cropping=False,
+    )
+    processor.save_pretrained(tmp_path)
+    reloaded = c.ocr.from_pretrained(tmp_path)
+    assert (reloaded.base_size, reloaded.image_size, reloaded.cropping) == (
+        128,
+        64,
+        False,
+    )
+    inputs = reloaded(text="<image>", images=[Image.new("RGB", (900, 450))])
+    assert inputs["images_spatial_crop"].tolist() == [[1, 1]]
+    assert inputs["images"][1].shape == (1, 3, 128, 128)
+
+
+@pytest.mark.parametrize(
     "saved,kwargs,image_tokens",
     [
         # DeepSeek-OCR defaults: 1024px global view.

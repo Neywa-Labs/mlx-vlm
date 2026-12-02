@@ -309,15 +309,6 @@ class Model(nn.Module):
     def layers(self):
         return self.language_model.model.layers
 
-    def attach_processor(self, processor):
-        # Unlimited-SVG is trained on one uncropped 2048px view, but its
-        # processor_config.json does not say so.
-        if "UnlimitedSVGForCausalLM" in (self.config.architectures or ()):
-            defaults = (("base_size", 2048), ("image_size", 2048), ("cropping", False))
-            for key, value in defaults:
-                if getattr(processor, key, None) is None:
-                    setattr(processor, key, value)
-
     def __call__(
         self,
         input_ids: mx.array,

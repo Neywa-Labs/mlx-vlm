@@ -2,6 +2,7 @@
 From https://github.com/deepseek-ai/DeepSeek-VL2
 """
 
+import json
 import math
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
@@ -11,6 +12,7 @@ import numpy as np
 from PIL import Image, ImageOps
 from transformers import LlamaTokenizerFast
 from transformers.processing_utils import ProcessorMixin
+from transformers.utils.hub import cached_file
 
 _LEGACY_CHAT_TEMPLATE = (
     "{% for message in messages %}"
@@ -247,12 +249,40 @@ class DeepseekOCRProcessor(ProcessorMixin):
     def default_chat_template(self):
         return "{{ messages | map(attribute='content') | join(' ') }}"
 
+    @classmethod
+    def get_processor_dict(cls, pretrained_model_name_or_path, **kwargs):
+        settings, processor_kwargs = super().get_processor_dict(
+            pretrained_model_name_or_path, **kwargs
+        )
+        # Unlimited-SVG omits its 2048px preprocessing settings from processor_config.json.
+        config_path = cached_file(
+            pretrained_model_name_or_path,
+            "config.json",
+            _raise_exceptions_for_missing_entries=False,
+            **kwargs,
+        )
+        if config_path:
+            with open(config_path, encoding="utf-8") as f:
+                architectures = json.load(f).get("architectures") or ()
+            if "UnlimitedSVGForCausalLM" in architectures:
+                for key, value in (
+                    ("base_size", 2048),
+                    ("image_size", 2048),
+                    ("cropping", False),
+                ):
+                    if settings.get(key) is None:
+                        settings[key] = value
+        return settings, processor_kwargs
+
     def to_dict(self):
         output = super().to_dict()
-        # Only save call defaults that a checkpoint actually set.
+        # ProcessorMixin filters constructor fields inherited via **kwargs.
         for key in ("base_size", "image_size", "cropping"):
-            if output.get(key) is None:
+            value = getattr(self, key)
+            if value is None:
                 output.pop(key, None)
+            else:
+                output[key] = value
         return output
 
     @property
@@ -398,20 +428,13 @@ class DeepseekOCRProcessor(ProcessorMixin):
 
             if cropping:
 
-                if image.size[0] <= 640 and image.size[1] <= 640:
+                if max(image.size) <= image_size:
                     crop_ratio = [1, 1]
-
                 else:
-                    if cropping:
-                        # best_width, best_height = select_best_resolution(image.size, self.candidate_resolutions)
-                        images_crop_raw, crop_ratio = dynamic_preprocess(image)
+                    images_crop_raw, crop_ratio = dynamic_preprocess(
+                        image, image_size=image_size
+                    )
 
-                    else:
-                        # best_width, best_height = self.image_size, self.image_size
-                        crop_ratio = [1, 1]
-
-                """process the global view"""
-                # image = image.resize((base_size, base_size))
                 global_view = ImageOps.pad(
                     image,
                     (base_size, base_size),
