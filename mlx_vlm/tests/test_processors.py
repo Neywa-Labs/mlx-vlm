@@ -3114,6 +3114,8 @@ WIRE_CALLS = {
     '<｜DSML｜parameter name="days" string="false">3</｜DSML｜parameter>\n'
     "</｜DSML｜invoke>\n"
     "</｜DSML｜tool_calls>",
+    "ergo": '<ctrl3>{"name":"get_weather",'
+    '"arguments":{"city":"Paris","days":3}}<ctrl4>',
     "gemma4": '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>,days:3}<tool_call|>',
     "glm47": "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
     "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
