@@ -1293,7 +1293,8 @@ def generate(
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
     diffusion_output = DiffusionOutputHandler(model, kwargs, verbose)
 
-    criteria = getattr(tokenizer, "stopping_criteria", None)
+    missing_criteria = object()
+    criteria = getattr(tokenizer, "stopping_criteria", missing_criteria)
     prior_eos_token_ids = None
 
     # Add custom EOS tokens to the stopping criteria
@@ -1336,8 +1337,10 @@ def generate(
         # stream_generate calls on the same tokenizer.
         if prior_eos_token_ids is not None:
             criteria.eos_token_ids = prior_eos_token_ids
-        if criteria is not None:
+        if criteria is not missing_criteria:
             tokenizer.stopping_criteria = criteria
+        elif stopping_criteria is not None and hasattr(tokenizer, "stopping_criteria"):
+            del tokenizer.stopping_criteria
 
     clean_output = getattr(processor, "clean_output", None)
     if callable(clean_output):

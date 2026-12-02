@@ -3169,6 +3169,7 @@ def test_generate_custom_criteria_on_tokenizer_without_shared_criteria(
         )
 
     assert observed == [custom]
+    assert not hasattr(tokenizer, "stopping_criteria")
 
 
 def test_load_processor_preserves_additional_eos_tokens_on_reset():
