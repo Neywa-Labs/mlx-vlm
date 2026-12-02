@@ -105,6 +105,19 @@ def test_minicpm5_moe_group_routing_and_expert_weights():
         assert mx.array_equal(weights[key], expected)
 
 
+@pytest.mark.parametrize("n_group", [1, 2])
+def test_minicpm5_moe_router_backpropagates_through_dispatch(n_group):
+    module, config = regression_config(
+        model_case("minicpm5_moe"), {"n_group": n_group, "topk_group": 1}
+    )
+    block = module.Model(config).layers[1].mlp
+    x = mx.random.normal((1, 3, config.hidden_size))
+    _, grads = nn.value_and_grad(block, lambda m, inp: m(inp).sum())(block, x)
+    gate_grad = grads["gate"]["weight"]
+    assert bool(mx.all(mx.isfinite(gate_grad)))
+    assert bool(mx.any(gate_grad != 0))
+
+
 class TestMiniMaxM31Flash(unittest.TestCase):
     def test_router_dtype_sanitization_is_idempotent(self):
         from mlx_vlm.models.minimax_m3_vl import Model, ModelConfig
