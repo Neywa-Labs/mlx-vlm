@@ -5773,6 +5773,18 @@ class TestCompaction:
         monkeypatch.setattr(server.runtime.config, "max_kv_size", 4096)
         assert compaction._context_limit(config) == 4096
 
+    @pytest.mark.parametrize("configured,expected", [(None, 500000), (4096, 4096)])
+    def test_cohere_context_limit_survives_config_loading(
+        self, configured, expected, monkeypatch
+    ):
+        from mlx_vlm.models.cohere2_moe.config import ModelConfig
+
+        config = ModelConfig.from_dict(
+            {"model_type": "cohere2_moe", "max_position_embeddings": 500000}
+        )
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", configured)
+        assert compaction._context_limit(config) == expected
+
     @pytest.mark.parametrize("stream", [False, True])
     def test_auto_compaction_replay_and_stream_indices(self, mocked, stream):
         final = mocked.request(
@@ -6776,17 +6788,25 @@ class TestResponseGenerator:
 
         assert queued[0].apc_semantic_hash != queued[1].apc_semantic_hash
 
-    def test_runtime_context_limit(self, monkeypatch):
-        monkeypatch.setenv("MAX_KV_SIZE", "8")
-        _reset_runtime(
-            monkeypatch,
-            model_cache={"config": NS(text_config=NS(max_position_embeddings=16))},
-        )
+    @pytest.mark.parametrize(
+        "config",
+        [
+            NS(text_config=NS(max_position_embeddings=16)),
+            NS(text_config={"max_position_embeddings": 16}),
+            {"text_config": {"max_position_embeddings": 16}},
+            NS(max_position_embeddings=16),
+            {"max_position_embeddings": 16},
+        ],
+    )
+    @pytest.mark.parametrize("configured", [0, 8, 32])
+    def test_runtime_context_limit(self, config, configured, monkeypatch):
+        monkeypatch.setenv("MAX_KV_SIZE", str(configured))
+        _reset_runtime(monkeypatch, model_cache={"config": config})
         _assert_fields(
             server._server_runtime_snapshot(),
             loaded_context_size=16,
-            configured_context_limit=8,
-            effective_context_limit=8,
+            configured_context_limit=configured or None,
+            effective_context_limit=min(16, configured or 16),
         )
 
     @pytest.mark.parametrize("value,expected", [("bad", 600.0), ("0", None)])
