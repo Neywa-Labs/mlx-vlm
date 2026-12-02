@@ -66,7 +66,7 @@ On complete ViDoRe DocVQA, InfoVQA, and TabFQuAD test subsets (1,225 distinct qu
 | MLX 8-bit | 0.8175 | 0.7162 |
 | MLX 4-bit | 0.8139 | 0.7032 |
 
-BF16 and 8-bit stayed close to upstream on this scope. The 4-bit single-vector score fell by 0.0108 (paired 95% interval: -0.0185 to -0.0033). Quantized variants retain BF16 vision weights. These are not full-suite ViDoRe scores. See [the benchmark report](BENCHMARK.md) for per-dataset results, pinned revisions, confidence intervals, and evaluation details.
+BF16 and 8-bit stayed close to upstream on this scope. The 4-bit single-vector score fell by 0.0108 (paired 95% interval: -0.0185 to -0.0033). Quantized variants retain BF16 vision weights. These are not full-suite ViDoRe scores.
 
 ## Functional validation
 
