@@ -1831,6 +1831,16 @@ class LanguageModel(nn.Module):
                 rope_deltas_src = (
                     rope_deltas_kw if rope_deltas_kw is not None else self._rope_deltas
                 )
+                if (
+                    cache_offsets is None
+                    and c0 is not None
+                    and isinstance(c0.offset, mx.array)
+                    and c0.offset.ndim > 0
+                ):
+                    # A one-row batch cache can keep padding that filter() did
+                    # not trim, such as right padding rolled left by finalize().
+                    # Position it by its offset, as with several rows.
+                    cache_offsets = mx.maximum(c0.offset, 0)
                 if cache_offsets is not None and cache_offsets.size >= batch_size:
                     offsets = cache_offsets[:batch_size]
                     rope_deltas = rope_deltas_src
@@ -1878,6 +1888,11 @@ class LanguageModel(nn.Module):
         supports_batch_invariant_decode = getattr(
             self, "_supports_batch_invariant_decode", None
         )
+        # Prompt chunks that still hold left padding must not run it through
+        # the batch-invariant decode path.
+        pending_left_padding = (
+            kwargs.get("pending_left_padding", False) and capture_layer_ids is None
+        )
         if (
             cache is not None
             and inputs.ndim == 2
@@ -1887,6 +1902,7 @@ class LanguageModel(nn.Module):
                 supports_batch_invariant_decode is None
                 or supports_batch_invariant_decode()
             )
+            and not pending_left_padding
         ):
             return batch_invariant_decode(
                 inputs,
@@ -1907,6 +1923,7 @@ class LanguageModel(nn.Module):
             position_ids=position_ids,
             capture_layer_ids=capture_layer_ids,
             hidden_sink=hidden_sink,
+            **({"pending_left_padding": True} if pending_left_padding else {}),
         )
         if return_hidden:
             if hidden_sink is None:

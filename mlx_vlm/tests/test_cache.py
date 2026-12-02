@@ -1837,6 +1837,67 @@ def test_qwen3_5_single_row_decode_retains_batch_cache(dtype, prefix_length):
                     ).item()
 
 
+@pytest.mark.parametrize("survivor", [0, 1])
+def test_qwen3_5_shrinking_batch_preserves_capacity_and_matches_regular_cache(
+    survivor,
+):
+    mx.random.seed(7)
+    module, config = apc_config("qwen3_5")
+    config.text_config.linear_key_head_dim = 32
+    lm = module.LanguageModel(config.text_config, config)
+    lm.eval()
+    fa_idx = lm.model.fa_idx
+    seeds = [lm.make_cache(), lm.make_cache()]
+    for cache, tokens in zip(seeds, ([1, 2, 3, 4], [2, 3])):
+        mx.eval(lm(mx.array([tokens]), cache=cache).logits)
+    reference = copy.deepcopy(seeds[survivor])
+    batch = [type(a).merge([a, b]) for a, b in zip(*seeds)]
+    mx.eval(lm(mx.array([[5], [6]]), cache=batch).logits)
+    mx.eval(lm(mx.array([[5 + survivor]]), cache=reference).logits)
+    for entry in batch:
+        entry.filter(mx.array([survivor]))
+    attention = batch[fa_idx]
+    assert type(attention) is BatchKVCache
+    assert attention.left_padding.tolist() == [0]
+
+    capacities = []
+    for step in range(270):
+        token = mx.array([[7 + step % 5]])
+        expected = lm(token, cache=reference).logits
+        actual = lm(token, cache=batch).logits
+        assert mx.allclose(actual, expected, atol=1e-4, rtol=1e-4).item()
+        # Crossing the 256-column block boundary must grow the batch cache in
+        # place rather than rebuild a regular cache.
+        assert batch[fa_idx] is attention
+        assert attention._idx == reference[fa_idx].offset
+        assert attention.offset.tolist() == [attention._idx]
+        for stored, expected_state in zip(
+            (attention.keys, attention.values), reference[fa_idx].state
+        ):
+            assert mx.allclose(
+                stored[:, :, : attention._idx], expected_state, atol=1e-5, rtol=1e-5
+            ).item()
+        capacities.append(attention.keys.shape[2])
+    assert len(set(capacities)) <= 3
+    assert capacities[-1] > attention._idx
+
+    joining = lm.make_cache()
+    mx.eval(lm(mx.array([[2, 4, 6]]), cache=joining).logits)
+    joining_reference = copy.deepcopy(joining)
+    for live, new in zip(batch, joining):
+        live.extend(type(new).merge([new]))
+    for step in range(3):
+        first, second = mx.array([[8 + step]]), mx.array([[12 + step]])
+        expected = mx.concatenate(
+            [
+                lm(first, cache=reference).logits,
+                lm(second, cache=joining_reference).logits,
+            ]
+        )
+        actual = lm(mx.concatenate([first, second]), cache=batch).logits
+        assert mx.allclose(actual, expected, atol=1e-4, rtol=1e-4).item()
+
+
 def test_hashes_and_dependencies():
     tokens = tuple(range(16))
     hash_tokens = P._hash_tokens
