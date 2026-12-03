@@ -106,6 +106,19 @@ def test_minicpm5_moe_group_routing_and_expert_weights():
         assert mx.array_equal(weights[key], expected)
 
 
+@pytest.mark.parametrize("n_group", [1, 2])
+def test_minicpm5_moe_router_backpropagates_through_dispatch(n_group):
+    module, config = regression_config(
+        model_case("minicpm5_moe"), {"n_group": n_group, "topk_group": 1}
+    )
+    block = module.Model(config).layers[1].mlp
+    x = mx.random.normal((1, 3, config.hidden_size))
+    _, grads = nn.value_and_grad(block, lambda m, inp: m(inp).sum())(block, x)
+    gate_grad = grads["gate"]["weight"]
+    assert bool(mx.all(mx.isfinite(gate_grad)))
+    assert bool(mx.any(gate_grad != 0))
+
+
 class TestMiniMaxM31Flash(unittest.TestCase):
     def test_router_dtype_sanitization_is_idempotent(self):
         from mlx_vlm.models.minimax_m3_vl import Model, ModelConfig
@@ -966,7 +979,9 @@ class ModelChecks:
         mask = mx.array([[1, 1, 1, 0]])
         output = model(mx.array([[1, 2, 3, 0]]), attention_mask=mask)
         changed_padding = model(mx.array([[1, 2, 3, 9]]), attention_mask=mask)
-        width = config.text_config.embedding_dim
+        width = getattr(
+            config.text_config, "embedding_dim", config.text_config.hidden_size
+        )
         assert output.last_hidden_state.shape == (1, 4, width)
         assert output.text_embeds.shape == (1, width)
         assert output.text_embeds.dtype == mx.float32
@@ -1320,6 +1335,7 @@ class ModelChecks:
         batch = kwargs.pop("batch_size", 1)
         flat = (
             "qwen2_5_vl qwen3_5 qwen3_5_moe qwen4_exp "
+            "qwen4_vision qwen4_moe_vision "
             "glm4v_moe glm4v hunyuan_vl siglip2_vision_model mimovl siglip2_navit"
         ).split()
         shape = (
@@ -1627,8 +1643,8 @@ def regression_cases(check):
     ]
 
 
-def regression_config(case, overrides=None):
-    """Reuse a model case with ordinary constructor-value overrides."""
+def regression_fields(case, overrides=None):
+    """Return fresh constructor values for a model case and its regressions."""
     fields = copy.deepcopy(case["config"])
     for updates in (case.get("regression", {}).get("config", {}), overrides or {}):
         for name, value in updates.items():
@@ -1636,8 +1652,13 @@ def regression_config(case, overrides=None):
                 fields[name].update(copy.deepcopy(value))
             else:
                 fields[name] = copy.deepcopy(value)
+    return fields
+
+
+def regression_config(case, overrides=None):
+    """Reuse a model case with ordinary constructor-value overrides."""
     module = importlib.import_module("mlx_vlm.models." + case["module"])
-    return module, build_config(module, fields)
+    return module, build_config(module, regression_fields(case, overrides))
 
 
 def regression_model(case):
@@ -3000,6 +3021,191 @@ class TestLfm2ColbertCheckpoint:
         np.testing.assert_array_equal(
             actual.last_hidden_state, expected.last_hidden_state
         )
+
+
+@pytest.fixture
+def granite_embedding_case():
+    mx.random.seed(17)
+    return regression_config(model_case("granite_embedding_vision"))
+
+
+@pytest.fixture
+def granite_embedding_image_inputs(granite_embedding_case):
+    _, config = granite_embedding_case
+    # An 8x4 patch grid yields 4x2 image tokens plus four row separators.
+    return {
+        "input_ids": mx.array([[2, *([config.image_token_id] * 12), 1]]),
+        "pixel_values": mx.random.normal((1, 32, 12)),
+        "spatial_shapes": mx.array([[8, 4]]),
+    }
+
+
+@pytest.mark.parametrize("left", [False, True])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_granite_embedding_padding_preserves_both_embedding_heads(
+    granite_embedding_case, left, dtype
+):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    model.set_dtype(dtype)
+    model.eval()
+    ids = mx.array([[2, 4, 5, 1]])
+    single = model(ids)
+    short = [0, 0, 2, 4, 5, 1] if left else [2, 4, 5, 1, 0, 0]
+    mask = [0, 0, 1, 1, 1, 1] if left else [1, 1, 1, 1, 0, 0]
+    batch = model(
+        mx.array([short, [2, 9, 8, 7, 6, 1]]), attention_mask=mx.array([mask, [1] * 6])
+    )
+    valid = slice(2, 6) if left else slice(0, 4)
+    tolerance = 0.02 if dtype == mx.bfloat16 else 1e-5
+    np.testing.assert_allclose(
+        batch.text_embeds[0], single.text_embeds[0], atol=tolerance
+    )
+    np.testing.assert_allclose(
+        batch.token_embeddings[0, valid], single.token_embeddings[0], atol=tolerance
+    )
+    assert (
+        float(mx.max(mx.abs(batch.token_embeddings[0] * (1 - mx.array(mask))[:, None])))
+        == 0
+    )
+    np.testing.assert_allclose(mx.linalg.norm(batch.text_embeds, axis=-1), 1, atol=1e-6)
+
+
+@pytest.mark.parametrize("bits", [4, 8])
+def test_granite_embedding_quantized_roundtrip(granite_embedding_case, tmp_path, bits):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    nn.quantize(
+        model,
+        bits=bits,
+        group_size=32,
+        class_predicate=lambda p, m: hasattr(m, "to_quantized")
+        and m.weight.shape[-1] % 32 == 0
+        and model.quant_predicate(p, m),
+    )
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    cfg = asdict(config)
+    cfg["quantization"] = {"bits": bits, "group_size": 32}
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    reloaded = embedding_loader.load_embedding_model(tmp_path)
+    ids = mx.array([[2, 4, 1]])
+    np.testing.assert_array_equal(
+        reloaded(ids).token_embeddings, model(ids).token_embeddings
+    )
+
+
+def test_granite_embedding_explicit_positions_and_bidirectional_attention(
+    granite_embedding_case,
+):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    model.eval()
+    ids = mx.array([[2, 4, 5, 1]])
+    original = model(ids)
+    explicit = model(ids, position_ids=mx.array([[0, 1, 2, 3]]))
+    np.testing.assert_allclose(
+        original.token_embeddings, explicit.token_embeddings, atol=1e-5
+    )
+    changed_positions = model(ids, position_ids=mx.array([[0, 1, 10, 11]]))
+    assert (
+        float(
+            mx.max(
+                mx.abs(original.token_embeddings - changed_positions.token_embeddings)
+            )
+        )
+        > 1e-4
+    )
+    changed_suffix = model(mx.array([[2, 4, 9, 1]]))
+    assert (
+        float(mx.max(mx.abs(original.text_embeds - changed_suffix.text_embeds))) > 1e-4
+    )
+
+
+@pytest.mark.parametrize(
+    "loader",
+    [load_model, embedding_loader.load_embedding_model],
+    ids=["standard", "embedding"],
+)
+def test_granite_embedding_checkpoint_roundtrip(
+    granite_embedding_case, granite_embedding_image_inputs, tmp_path, loader
+):
+    module, config = granite_embedding_case
+    model = module.Model(config)
+    model.eval()
+    inputs = granite_embedding_image_inputs
+    original = {}
+    for key, value in tree_flatten(model.parameters()):
+        if key.startswith("projection."):
+            continue
+        key = key.replace(
+            "additional_embedding.",
+            "text_model.embeddings.tok_embeddings.additional_embedding.",
+        )
+        original[key] = value
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), original)
+    dense = tmp_path / "2_Dense"
+    dense.mkdir()
+    mx.save_safetensors(
+        str(dense / "model.safetensors"), {"linear.weight": model.projection.weight}
+    )
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    loaded = loader(tmp_path)
+    np.testing.assert_allclose(
+        loaded(**inputs).token_embeddings, model(**inputs).token_embeddings, atol=1e-6
+    )
+    sanitized = model.sanitize(
+        {**original, "2_Dense.linear.weight": model.projection.weight}
+    )
+    assert set(sanitized) == set(model.sanitize(sanitized))
+    # A copied ST sidecar must not overwrite an already converted projection.
+    mx.save_safetensors(
+        str(dense / "model.safetensors"),
+        {"linear.weight": mx.zeros_like(model.projection.weight)},
+    )
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(loaded.parameters()))
+    )
+    converted = loader(tmp_path)
+    np.testing.assert_allclose(
+        converted(**inputs).text_embeds, model(**inputs).text_embeds, atol=1e-6
+    )
+    np.testing.assert_array_equal(converted.projection.weight, model.projection.weight)
+
+
+@pytest.mark.parametrize(
+    "scenario,error",
+    [
+        ("truncated_tokens", "does not match"),
+        ("missing_spatial_shapes", "spatial_shapes is required"),
+    ],
+)
+def test_granite_embedding_image_validation(
+    granite_embedding_case, granite_embedding_image_inputs, scenario, error
+):
+    module, config = granite_embedding_case
+    inputs = granite_embedding_image_inputs
+    if scenario == "truncated_tokens":
+        inputs["input_ids"] = inputs["input_ids"][:, :4]
+        inputs["attention_mask"] = mx.ones((1, 4), mx.int32)
+    else:
+        del inputs["spatial_shapes"]
+    with pytest.raises(ValueError, match=error):
+        module.Model(config)(**inputs)
+
+
+def test_granite_embedding_maxsim_masks_padding_even_for_negative_matches(
+    granite_embedding_case,
+):
+    module, _ = granite_embedding_case
+    queries = mx.array([[[1.0, 0.0], [0.0, 0.0]]])
+    documents = mx.array([[[-1.0, 0.0], [0.0, 0.0]], [[0.0, 1.0], [0.0, 0.0]]])
+    np.testing.assert_array_equal(
+        module.score_multi_vector(queries, documents), [[-1.0, 0.0]]
+    )
+    with pytest.raises(ValueError, match="at least one"):
+        module.score_multi_vector(queries, mx.zeros((1, 2, 2)))
 
 
 @pytest.fixture
@@ -9324,3 +9530,159 @@ def test_mistral_contrastive_checkpoint_roundtrip(
     np.testing.assert_array_equal(
         restored.get_image_features(pixels), model.get_image_features(pixels)
     )
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+def test_qwen4_config_and_loader(case):
+    family = case["module"]
+    values = regression_fields(case)
+    module, kind = get_model_and_args(values)
+    config = module.ModelConfig.from_dict(values)
+    assert kind == family
+    assert asdict(module.ModelConfig.from_dict(asdict(config))) == asdict(config)
+    model = module.Model(config)
+    text = getattr(config, "text_config", config)
+    assert text.output_gate_type == "silu"
+    assert model.language_model.layers[1].self_attn.indexer.head_dim == 16
+    if "moe" not in family:
+        assert all(
+            "ple" not in layer and "switch_mlp" not in layer.mlp
+            for layer in model.language_model.layers
+        )
+        assert "num_experts" not in asdict(text)
+    weights = dict(tree_flatten(model.parameters()))
+    sanitized = model.sanitize(weights)
+    assert sanitized.keys() == weights.keys()
+    for key in weights:
+        assert mx.array_equal(sanitized[key], weights[key])
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("tied", [False, True])
+def test_qwen4_quantized_roundtrip(tmp_path, case, tied):
+    mx.random.seed(7)
+    values = regression_fields(case)
+    values.get("text_config", values)["tie_word_embeddings"] = tied
+    module, _ = get_model_and_args(values)
+    model = module.Model(module.ModelConfig.from_dict(values))
+    # Small matrices need group 32; PLE rows and narrower indexer projections
+    # remain floating point. The loader must infer this from saved tensors.
+    nn.quantize(
+        model,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda _, m: (
+            isinstance(m, (nn.Linear, nn.Embedding))
+            and m.weight.shape[-1] % 32 == 0
+            and m.weight.size % 64 == 0
+        ),
+    )
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(tree_flatten(model.parameters())),
+        metadata={"format": "mlx"},
+    )
+    values["quantization"] = {"group_size": 32, "bits": 4}
+    (tmp_path / "config.json").write_text(json.dumps(values))
+    loaded = load_model(tmp_path)
+    ids = mx.array([[3, 5, 7, 9, 11]])
+    expected = model.language_model(ids).logits
+    actual = loaded.language_model(ids).logits
+    assert mx.allclose(actual, expected, atol=1e-5)
+    cache = loaded.language_model.make_cache()
+    loaded.language_model(ids[:, :-1], cache=cache)
+    decoded = loaded.language_model(ids[:, -1:], cache=cache).logits
+    assert mx.allclose(decoded, actual[:, -1:], atol=2e-3)
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+def test_qwen4_rope_and_gate_defaults(case):
+    module = importlib.import_module("mlx_vlm.models." + case["module"])
+    values = regression_fields(case)
+    text_values = values.get("text_config", values)
+    text_values["rope_parameters"] = {"rope_type": "default"}
+    config = module.ModelConfig.from_dict(values)
+    text = getattr(config, "text_config", config)
+    assert text.rope_parameters["rope_theta"] == 10000.0
+    assert text.rope_parameters["partial_rotary_factor"] == 1.0
+    assert text.output_gate_type == "silu"
+    text_values["output_gate_type"] = "sigmoid"
+    config = module.ModelConfig.from_dict(values)
+    assert getattr(config, "text_config", config).output_gate_type == "sigmoid"
+
+
+@pytest.fixture
+def qwen4_reference_checkpoint(tmp_path, case, original_format):
+    family = case["module"]
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen4Config"):
+        pytest.skip("Requires Transformers with Qwen4 support")
+    prefix = "Qwen4Moe" if "moe" in family else "Qwen4"
+    text_only = family.endswith("_text")
+    config_cls = getattr(
+        transformers, prefix + ("TextConfig" if text_only else "Config")
+    )
+    model_cls = getattr(
+        transformers,
+        prefix + ("ForCausalLM" if text_only else "ForConditionalGeneration"),
+    )
+    values = regression_fields(case)
+    values.get("text_config", values)["tie_word_embeddings"] = not original_format
+    if "moe" in family:
+        values.get("text_config", values)["norm_topk_prob"] = original_format
+    if not text_only:
+        values["tie_word_embeddings"] = not original_format
+    config = config_cls(**values)
+    torch.manual_seed(7)
+    reference = model_cls(config).eval()
+    with torch.no_grad():
+        for name, parameter in reference.named_parameters():
+            if ".ple." in name and "conv" in name and parameter.ndim > 1:
+                parameter.normal_(std=0.02)
+    reference.save_pretrained(tmp_path, save_original_format=original_format)
+
+    # CPU float32 is the strict mathematical comparator. Metal float32 matmul
+    # can use reduced-precision multiplication on some Apple GPUs.
+    previous_device = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        model = load_model(tmp_path)
+        yield model, reference, torch
+    finally:
+        mx.set_default_device(previous_device)
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("original_format", [False, True])
+def test_qwen4_transformers_forward_parity(qwen4_reference_checkpoint, case):
+    model, reference, torch = qwen4_reference_checkpoint
+    text_only = case["module"].endswith("_text")
+    ids = np.array([[3 + (i * 7) % 50 for i in range(48)]])
+    with torch.no_grad():
+        expected = reference(torch.tensor(ids), use_cache=False).logits.numpy()
+    actual = np.array(model.language_model(mx.array(ids)).logits)
+    np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-5)
+    if not text_only:
+        for modality, token in (("image", 60), ("video", 61)):
+            image_ids = np.array([[3, 59, token, 4, 5]])
+            pixels = np.random.default_rng(42).normal(size=(4, 24)).astype(np.float32)
+            grid = np.array([[1, 2, 2]])
+            torch_kwargs = {
+                (
+                    "pixel_values" if modality == "image" else "pixel_values_videos"
+                ): torch.tensor(pixels),
+                f"{modality}_grid_thw": torch.tensor(grid),
+                "mm_token_type_ids": torch.tensor(
+                    [[0, 0, 1 if modality == "image" else 2, 0, 0]]
+                ),
+            }
+            with torch.no_grad():
+                expected = reference(
+                    torch.tensor(image_ids), use_cache=False, **torch_kwargs
+                ).logits.numpy()
+            mlx_kwargs = {
+                key: mx.array(value.numpy()) for key, value in torch_kwargs.items()
+            }
+            actual = np.array(model(mx.array(image_ids), **mlx_kwargs).logits)
+            np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)

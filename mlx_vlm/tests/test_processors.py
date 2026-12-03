@@ -41,6 +41,11 @@ from mlx_vlm.prompt_utils import (
     get_chat_template,
 )
 from mlx_vlm.server.generation import GenerationArguments
+from mlx_vlm.tests.test_models import (
+    regression_cases,
+    regression_config,
+    regression_fields,
+)
 from mlx_vlm.tokenizer_utils import (
     REPLACEMENT_CHAR,
     BPEStreamingDetokenizer,
@@ -4641,6 +4646,55 @@ def test_prepare_inputs_image_limits_are_per_request(name):
     assert processor.image_processor.max_pixels == 1048576
 
 
+def test_paddleocr_vl_image_limits_reach_image_processor():
+    # PaddleOCR-VL-1.8's "Spotting:" task needs a larger max_pixels; the
+    # processor used to drop these kwargs (and ignored `size`) silently.
+    module = importlib.import_module(
+        "mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl"
+    )
+    tok = ProcessorTokenizer(tokens={"<image>": 100})
+    image_processor = module.ImageProcessor(
+        min_pixels=28 * 28, max_pixels=112 * 112, patch_size=14, merge_size=2
+    )
+    with _ignore_types(module.PaddleOCRVLProcessor):
+        processor = module.PaddleOCRVLProcessor(
+            image_processor=image_processor, tokenizer=tok
+        )
+    image = Image.new("RGB", (112, 112))
+    for options, expected_tokens in [
+        ({}, 16),
+        (dict(max_pixels=56 * 56), 4),
+        (dict(min_pixels=224 * 224), 64),
+        ({}, 16),
+    ]:
+        inputs = prepare_inputs(
+            processor,
+            prompts=processor.image_token,
+            images=[image],
+            temperature=0.7,
+            max_tokens=8,
+            **options,
+        )
+        assert int(inputs["image_grid_thw"][0].prod()) // 4 == expected_tokens
+        assert inputs["input_ids"].shape[-1] == expected_tokens
+        assert not (
+            {"min_pixels", "max_pixels", "size", "temperature", "max_tokens"}
+            & tok.last_kwargs.keys()
+        )
+    one_token = {"shortest_edge": 784, "longest_edge": 784}
+    for options, expected_tokens in [
+        (dict(images_kwargs={"max_pixels": 56 * 56}), 4),
+        (dict(size=one_token), 1),
+        (dict(images_kwargs={"size": one_token}), 1),
+        (dict(size=one_token, max_pixels=56 * 56), 4),
+    ]:
+        direct = processor(images=[image], text=processor.image_token, **options)
+        assert int(np.prod(direct["image_grid_thw"][0])) // 4 == expected_tokens
+        assert not ({"images_kwargs", "size", "max_pixels"} & tok.last_kwargs.keys())
+    assert image_processor.min_pixels == 28 * 28
+    assert image_processor.max_pixels == 112 * 112
+
+
 def _make_test_image_bytes():
     """Create a small valid PNG in memory."""
     from PIL import Image as PILImage
@@ -4910,6 +4964,128 @@ class TestVideoMetadataForwarding:
             prepare_inputs(processor, videos=["clip.mp4"], prompts="Describe this.")
         assert "video_metadata" not in processor.kwargs
         assert processor.fps == [metadata.sampled_fps]
+
+
+@pytest.fixture
+def granite_embedding_processor():
+    from tokenizers.processors import TemplateProcessing
+
+    vocab = {
+        "<pad>": 0,
+        "<eos>": 1,
+        "<bos>": 2,
+        "<unk>": 3,
+        "Mars": 4,
+        "pages": 5,
+        "about": 6,
+        "revenue": 7,
+        "<image>": 71,
+    }
+    tokenizer = Tokenizer(WordLevel(vocab, unk_token="<unk>"))
+    tokenizer.pre_tokenizer = Whitespace()
+    tokenizer.post_processor = TemplateProcessing(
+        single="<bos> $A <eos>", special_tokens=[("<bos>", 2), ("<eos>", 1)]
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer,
+        pad_token="<pad>",
+        bos_token="<bos>",
+        eos_token="<eos>",
+        unk_token="<unk>",
+        additional_special_tokens=["<image>"],
+    )
+    image_processor = m.granite_embedding_vision.GraniteEmbeddingVisionImageProcessor(
+        **PROFILES["granite_embedding_vision_image"]
+    )
+    return c.granite_embedding_vision(tokenizer, image_processor)
+
+
+@pytest.fixture
+def granite_embedding_model():
+    from mlx_vlm.tests.test_models import model_case, regression_config
+
+    module, config = regression_config(model_case("granite_embedding_vision"))
+    model = module.Model(config)
+    model.eval()
+    return model
+
+
+def test_granite_embedding_rectangular_image_batch_matches_individual(
+    granite_embedding_model, granite_embedding_processor
+):
+    model, processor = granite_embedding_model, granite_embedding_processor
+    images = [Image.new("RGB", (8, 8), "red"), Image.new("RGB", (16, 8), "blue")]
+    batch = model(**processor(images=images))
+    for i, image in enumerate(images):
+        inputs = processor(images=image)
+        single = model(**inputs)
+        n = inputs["input_ids"].shape[1]
+        np.testing.assert_allclose(
+            batch.text_embeds[i], single.text_embeds[0], atol=2e-5
+        )
+        np.testing.assert_allclose(
+            batch.token_embeddings[i, :n], single.token_embeddings[0], atol=2e-5
+        )
+    # The patch grid and separator tokens are part of the text sequence.
+    inputs = processor(images=images)
+    assert inputs["spatial_shapes"].tolist() == [[4, 4], [4, 8]]
+    assert inputs["attention_mask"].sum(axis=1).tolist() == [8, 12]
+    assert batch.image_embeds.shape == (2, 32)
+
+
+def test_granite_embedding_query_expansion_and_image_validation(
+    granite_embedding_processor,
+):
+    processor = granite_embedding_processor
+    np.testing.assert_array_equal(
+        processor(text="Mars", task="query")["input_ids"],
+        processor(text="pages about Mars")["input_ids"],
+    )
+    assert processor(text="Mars")["input_ids"].shape[1] == 3
+    images = [Image.new("RGBA", (8, 8), "white")]
+    with pytest.raises(ValueError, match="More images"):
+        processor(text="revenue", images=images)
+    with pytest.raises(ValueError, match="More image placeholders"):
+        processor(text="<image><image>", images=images)
+    with pytest.raises(ValueError, match="truncated"):
+        processor(images=images, truncation=True, max_length=4)
+    assert processor(images=images)["spatial_shapes"].tolist() == [[4, 4]]
+
+
+@pytest.mark.parametrize(
+    "shape,expected",
+    [((768, 512), (48, 32)), ((512, 768), (32, 48)), ((160, 256), (20, 32))],
+)
+def test_granite_embedding_patch_budget_preserves_aspect(shape, expected):
+    assert m.granite_embedding_vision.patch_grid(*shape, 16, 4, 576, 2880) == expected
+
+
+def test_granite_embedding_processor_checkpoint_roundtrip(
+    granite_embedding_model, granite_embedding_processor, tmp_path
+):
+    from dataclasses import asdict
+
+    from mlx.utils import tree_flatten
+
+    from mlx_vlm.utils import load
+
+    model, processor = granite_embedding_model, granite_embedding_processor
+    processor.save_pretrained(tmp_path)
+    _write_configs(tmp_path, config=asdict(model.config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    image = Image.new("RGB", (8, 16), "green")
+    inputs = processor(images=image)
+    converted, loaded_processor = load(str(tmp_path))
+    restored_inputs = loaded_processor(images=image)
+    for key in inputs:
+        equal(restored_inputs[key], inputs[key])
+    expected, actual = model(**inputs), converted(**restored_inputs)
+    for head in ("text_embeds", "token_embeddings"):
+        np.testing.assert_allclose(
+            getattr(actual, head), getattr(expected, head), atol=1e-6
+        )
 
 
 @pytest.fixture
@@ -6396,3 +6572,56 @@ def test_dots_ocr_native_image_processor(tmp_path, nested_config):
         assert out["input_ids"].tolist() == [
             [processor.image_token_id] * (patches // 4)
         ]
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+def test_qwen4_load_and_generate(tmp_path, case):
+    from mlx.utils import tree_flatten
+
+    from mlx_vlm import load
+
+    mx.random.seed(7)
+    module, config = regression_config(case)
+    model = module.Model(config)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(tree_flatten(model.parameters())),
+        metadata={"format": "mlx"},
+    )
+    tokens = [f"t{i}" for i in range(64)]
+    tokens[58:62] = [
+        "<|vision_end|>",
+        "<|vision_start|>",
+        "<|image_pad|>",
+        "<|video_pad|>",
+    ]
+    fast_tokenizer(
+        tokens, eos_token="t2", additional_special_tokens=tokens[58:62]
+    ).save_pretrained(tmp_path)
+    _write_configs(
+        tmp_path,
+        config=regression_fields(case),
+        preprocessor_config={
+            "patch_size": 2,
+            "temporal_patch_size": 2,
+            "merge_size": 2,
+            "size": {"shortest_edge": 16, "longest_edge": 64},
+        },
+    )
+    model, processor = load(tmp_path)
+    text_only = case["module"].endswith("_text")
+    kwargs = {} if text_only else {"image": [Image.new("RGB", (4, 4), "red")]}
+    prompt = (
+        "t3 t5" if text_only else "<|vision_start|><|image_pad|><|vision_end|> t3 t5"
+    )
+    result = generate(
+        model,
+        processor,
+        prompt=prompt,
+        max_tokens=4,
+        temperature=0,
+        verbose=False,
+        **kwargs,
+    )
+    assert 0 < result.generation_tokens <= 4
+    assert result.text

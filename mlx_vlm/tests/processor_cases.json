@@ -1,5 +1,6 @@
 {
   "modules": {
+    "granite_embedding_vision": ["granite_embedding_vision", "GraniteEmbeddingVisionProcessor"],
     "flint": ["flint", "FlintProcessor"],
     "aya_vision": ["aya_vision", "AyaVisionProcessor"],
     "deepseek": ["deepseek_v4", "DeepseekV4Processor"],
@@ -113,6 +114,8 @@
     "ernie4_5_moe_vl": {"class": "Ernie4_5_VLProcessor"}
   },
   "routes": [
+    ["granite_embedding_vision", "granite_embedding_vision", "GraniteEmbeddingVisionProcessor"],
+    ["modernvbertr2_granite_naflex_qformer", "granite_embedding_vision", "GraniteEmbeddingVisionProcessor"],
     ["unlimited-ocr", "unlimited_ocr", "UnlimitedOCRProcessor"],
     ["inkling2", "inkling2", "Inkling2Processor"],
     ["inkling2_loop", "inkling2", "Inkling2Processor"],
@@ -128,6 +131,10 @@
     ["hunyuan_vl", "hunyuan_vl.processing_hunyuan_vl", "HunYuanVLProcessor"],
     ["ernie4_5_moe_vl", "ernie4_5_moe_vl", "Ernie4_5_VLProcessor"],
     ["qwen4_exp", "qwen4_exp", "Qwen3VLProcessor"],
+    ["qwen4", "qwen4", "Qwen3VLProcessor"],
+    ["qwen4_moe", "qwen4_moe", "Qwen3VLProcessor"],
+    ["qwen4_text", "qwen4_text", "PreTrainedTokenizerFast"],
+    ["qwen4_moe_text", "qwen4_moe_text", "PreTrainedTokenizerFast"],
     ["mimo_v2", "mimo_v2.processing", "MiMoV2Processor"],
     ["prism_hadamard_qwen35", "prism_hadamard_qwen35", "Qwen3VLProcessor"],
     ["deepseek_v41", "deepseek_v41.processing_deepseek_v41", "DeepseekV41Processor"]
@@ -304,6 +311,7 @@
     }
   },
   "profiles": {
+    "granite_embedding_vision_image": {"patch_size": 2, "min_num_patches": 16, "max_num_patches": 64},
     "gemma_image": {
       "patch_size": 2,
       "pooling_kernel_size": 2,
