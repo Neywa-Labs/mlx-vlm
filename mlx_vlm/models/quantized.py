@@ -236,6 +236,37 @@ def native_nvfp4_block(layer, x):
     # Keep narrow outputs on native dispatch, which can split the reduction.
     if dims >= 16 * outputs:
         return None
+
+    # Two requests can share two positions in native QMV-wide without
+    # crossing its six-row matrix-kernel threshold.
+    native_positions = 2 if batch == 2 else 0
+    nax_available = getattr(mx.metal, "is_nax_available", None)
+    if batch >= 6 and nax_available is not None:
+        # Newer MLX versions use matrix arithmetic for eligible small batches.
+        # The scalar kernel below cannot reproduce that reduction. On devices
+        # without NAX, use independent native Bx1 projections.
+        if not nax_available():
+            native_positions = 1
+        else:
+            minimum = 2048 if batch < 8 or batch * outputs < 16384 else 1024
+            if dims >= minimum and outputs >= minimum and outputs % 32 == 0:
+                # NAX uses the same reduction for up to sixteen rows. Keep
+                # larger draft blocks within that dispatch range.
+                native_positions = 16 // batch
+            elif batch == 8 and 2048 <= outputs <= 8192 and outputs % 64 == 0:
+                # Smaller inner dimensions can use native split-K instead.
+                # Its partitioning depends on M, so preserve each Bx1 call.
+                native_positions = 1
+    if native_positions:
+        project = layer.as_linear if type(layer) is nn.QuantizedEmbedding else layer
+        parts = []
+        for start in range(0, length, native_positions):
+            # A contiguous view can still have an unaligned base offset.
+            # Materialize it as independent native Bx1 calls would.
+            part = mx.asarray(x[:, start : start + native_positions], copy=True)
+            parts.append(project(part))
+        return mx.concatenate(parts, axis=1)
+
     # Flatten B and T only for weight reuse. The reduction must still match
     # B-row decoding: singleton QMV uses 32 lanes, small-batch QMV uses 16.
     # Keep the native five-vector tile for B=5; other batches use up to four.
@@ -302,6 +333,14 @@ def native_affine_batch_linear(layer, x):
         return None
     b, t, k = x.shape
     n = layer.weight.shape[0]
+    if (
+        hasattr(mx.metal, "is_nax_available")
+        and b >= 4
+        and min(k, n) >= 512
+        and (k >= 1024 or k * n >= 1 << 20)
+    ):
+        # Recent MLX can select MMA/NAX here; scalar QMV no longer matches.
+        return None
     vectors = 6 if b * t <= 12 else 4
     groups = 2 if b * t <= 6 or n < 10240 else 8
     columns = min(4, (b * t + vectors - 1) // vectors)

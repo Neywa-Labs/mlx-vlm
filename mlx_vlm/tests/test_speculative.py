@@ -2311,6 +2311,8 @@ def test_native_block_projection(dtype, batch, length, kind):
     "batch,length",
     [
         (1, 3),
+        (2, 2),
+        (2, 3),
         (2, 4),
         (3, 3),
         (4, 4),
@@ -2320,13 +2322,26 @@ def test_native_block_projection(dtype, batch, length, kind):
         (6, 4),
         (7, 2),
         (7, 3),
+        (8, 2),
+        (8, 3),
         (8, 4),
         (8, 8),
     ],
 )
 @parametrize(
     "dims,outputs",
-    [(512, 640), (512, 2049), (2048, 512), (2048, 8192), (8192, 2048)],
+    [
+        (512, 640),
+        (512, 2048),
+        (512, 2049),
+        (1024, 1024),
+        (1024, 2048),
+        (2048, 512),
+        (2048, 1024),
+        (2048, 2048),
+        (2048, 8192),
+        (8192, 2048),
+    ],
 )
 def test_native_nvfp4_block(dtype, batch, length, dims, outputs):
     from mlx_vlm.models.quantized import native_nvfp4_block
@@ -2349,6 +2364,45 @@ def test_native_nvfp4_block(dtype, batch, length, dims, outputs):
     assert native_nvfp4_block(layer, mx.zeros((9, length, dims), dtype)) is None
     layer.train()
     assert native_nvfp4_block(layer, x) is None
+
+
+@parametrize("dtype", [mx.bfloat16, mx.float16])
+@parametrize("batch,length", [(2, 2), (6, 2), (8, 2), (8, 3)])
+def test_native_nvfp4_block_unaligned_input(dtype, batch, length):
+    from mlx_vlm.models.quantized import native_nvfp4_block
+
+    mx.random.seed(42)
+    dense = nn.Linear(2048, 8192, bias=False)
+    dense.set_dtype(dtype)
+    layer = dense.to_quantized(group_size=16, bits=4, mode="nvfp4")
+    layer.eval()
+    inputs = mx.random.normal((1 + batch * length * 2048,)).astype(dtype)
+    inputs = inputs[1:].reshape(batch, length, 2048)
+    actual = native_nvfp4_block(layer, inputs)
+    if actual is None:
+        pytest.skip("Native NVFP4 block projection is unavailable on this device")
+    expected = mx.concatenate(
+        [layer(mx.contiguous(inputs[:, i : i + 1])) for i in range(length)], axis=1
+    )
+    assert mx.array_equal(actual, expected)
+
+
+def test_native_nvfp4_block_without_nax(monkeypatch):
+    from mlx_vlm.models.quantized import native_nvfp4_block
+
+    monkeypatch.setattr(mx.metal, "is_nax_available", lambda: False, raising=False)
+    layer = nn.Linear(2048, 8192, bias=False)
+    layer.set_dtype(mx.bfloat16)
+    layer = layer.to_quantized(group_size=16, bits=4, mode="nvfp4")
+    layer.eval()
+    inputs = mx.random.normal((8, 2, 2048)).astype(mx.bfloat16)
+    actual = native_nvfp4_block(layer, inputs)
+    if actual is None:
+        pytest.skip("Native NVFP4 block projection is unavailable on this device")
+    expected = mx.concatenate(
+        [layer(mx.contiguous(inputs[:, i : i + 1])) for i in range(2)], axis=1
+    )
+    assert mx.array_equal(actual, expected)
 
 
 @parametrize(

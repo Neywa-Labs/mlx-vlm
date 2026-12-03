@@ -373,6 +373,7 @@ def _exact_time_batch(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
         and x.shape[0] <= 8
         and mx.metal.is_available()
         and mx.default_device() == mx.gpu
+        and not (hasattr(mx.metal, "is_nax_available") and x.shape[0] >= 3)
     ):
         # A leading weight dimension keeps MLX from flattening B and T into
         # one matrix. Each position uses the same B-row dispatch as decoding.
@@ -387,8 +388,8 @@ def _exact_time_batch(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
             mode=linear.mode,
         ).transpose(1, 0, 2)
         return output + linear.bias if "bias" in linear else output
-    # Larger matrices can use different GEMM tiling when a weight batch axis
-    # is present. Keep the original calls for those shapes and CPU execution.
+    # A weight batch axis also disables recent MLX's small-row MMA/NAX routes.
+    # Keep original calls for those runtimes, larger matrices and CPU execution.
     project = linear.as_linear if type(linear) is nn.QuantizedEmbedding else linear
     return mx.concatenate(
         [
