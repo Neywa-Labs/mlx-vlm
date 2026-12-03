@@ -79,6 +79,16 @@
             2
           ]
         ]
+      },
+      "regression": {
+        "checks": [
+          "qwen4"
+        ],
+        "config": {
+          "text_config": {
+            "indexer_n_heads": 4
+          }
+        }
       }
     },
     {
@@ -169,6 +179,19 @@
             2
           ]
         ]
+      },
+      "regression": {
+        "checks": [
+          "qwen4"
+        ],
+        "config": {
+          "text_config": {
+            "indexer_n_heads": 4,
+            "ple_layer_ids": [
+              1
+            ]
+          }
+        }
       }
     },
     {
@@ -216,7 +239,15 @@
       "checks": [
         "forward_cache",
         "language"
-      ]
+      ],
+      "regression": {
+        "checks": [
+          "qwen4"
+        ],
+        "config": {
+          "indexer_n_heads": 4
+        }
+      }
     },
     {
       "id": "qwen4_moe_text",
@@ -273,7 +304,18 @@
       "checks": [
         "forward_cache",
         "language"
-      ]
+      ],
+      "regression": {
+        "checks": [
+          "qwen4"
+        ],
+        "config": {
+          "indexer_n_heads": 4,
+          "ple_layer_ids": [
+            1
+          ]
+        }
+      }
     },
     {
       "id": "ernie5_5_moe",
