@@ -2309,7 +2309,20 @@ def test_native_block_projection(dtype, batch, length, kind):
 @parametrize("dtype", [mx.bfloat16, mx.float16])
 @parametrize(
     "batch,length",
-    [(1, 3), (2, 4), (3, 3), (4, 4), (5, 5), (6, 4), (7, 3), (8, 4), (8, 8)],
+    [
+        (1, 3),
+        (2, 4),
+        (3, 3),
+        (4, 4),
+        (5, 2),
+        (5, 5),
+        (6, 2),
+        (6, 4),
+        (7, 2),
+        (7, 3),
+        (8, 4),
+        (8, 8),
+    ],
 )
 @parametrize(
     "dims,outputs",

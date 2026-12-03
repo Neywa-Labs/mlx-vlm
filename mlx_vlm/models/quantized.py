@@ -244,7 +244,11 @@ def native_nvfp4_block(layer, x):
     row_tile = 1
     kernel = _nvfp4_kernel()
     if batch > 1 and outputs >= 2048:
-        vectors, groups, row_tile = min(batch * length, 8), 4, 2
+        # Balance the same number of tiles to avoid repeating padded dots as
+        # the batch shrinks: 14 positions fit in two tiles of seven vectors.
+        vector_tiles = (batch * length + 7) // 8
+        vectors = (batch * length + vector_tiles - 1) // vector_tiles
+        groups, row_tile = 4, 2
         kernel = _nvfp4_batch_kernel()
     rows = groups * (32 // lanes) * row_tile
     result = kernel(
