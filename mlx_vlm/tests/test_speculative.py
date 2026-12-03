@@ -923,9 +923,6 @@ def test_speculative_row_resume_preserves_state_and_other_requests(
 
 
 def mtp_resume_case(family, *, shared=False):
-    if family == "granite":
-        target, draft = granite_docling_target_and_drafter()
-        return target.language_model, draft
     if family != "gemma":
         target, config = language(family, inference=True)
         return target, mtp_drafter(family, config)
@@ -1143,7 +1140,7 @@ def test_mtp_ragged_acceptance_respects_remaining_token_budgets(monkeypatch):
         generator.close()
 
 
-@parametrize("family", ["qwen", "glm", "deepseek", "gemma", "ling", "granite"])
+@parametrize("family", ["qwen", "glm", "deepseek", "gemma", "ling"])
 @parametrize("pause_after", [1, 8])
 @parametrize("sampling", [False, True, "positioned"])
 @parametrize("phased", [False, True])
@@ -1214,10 +1211,8 @@ def test_mtp_shared_resume_preserves_rows(
             state = checkpoint._batch_state
             saved = deepcopy(state.rows[0].state)
             row = state.rows[0]
-            if getattr(draft, "requires_batch_lookahead", False):
-                assert mtp._mtp_cache_positions(state.cache, 1)[1] == [row.position]
             assert row.draft is not draft
-            if family not in ("gemma", "granite") and pause_after == 1:
+            if family != "gemma" and pause_after == 1:
                 position = row.draft._next_position
                 if isinstance(position, mx.array):
                     position = position.item()
@@ -1242,11 +1237,7 @@ def test_mtp_shared_resume_preserves_rows(
             assert generator._generation_batch.uids == [1, 0]
             assert generator._generation_batch._batch_state.rows[-1] is row
             widths.clear()
-            pending = bool(generator._generation_batch._pending_first)
             step()
-            if pending:
-                # Emit the prepared lookahead before the next shared round.
-                step()
             assert 2 in widths
         for _ in range(100):
             if not generator.has_work:
@@ -1337,10 +1328,7 @@ def test_mtp_resume_joins_new_requests_after_all_rows_paused(family, monkeypatch
                 assert mx.array_equal(before, after).item()
         generator.resume(checkpoint)
         widths.clear()
-        pending = bool(generator._generation_batch._pending_first)
         step()
-        if pending:
-            step()
         assert 3 in widths
         assert generator.remove(2)
         cancelled = len(outputs[2])
@@ -2306,105 +2294,6 @@ def test_native_block_projection(dtype, batch, length, kind):
         equal(native_batch_linear(layer, x), expected)
 
 
-@parametrize("dtype", [mx.bfloat16, mx.float16])
-@parametrize(
-    "batch,length",
-    [
-        (1, 3),
-        (2, 2),
-        (2, 3),
-        (2, 4),
-        (3, 3),
-        (4, 4),
-        (5, 2),
-        (5, 5),
-        (6, 2),
-        (6, 4),
-        (7, 2),
-        (7, 3),
-        (8, 2),
-        (8, 3),
-        (8, 4),
-        (8, 8),
-    ],
-)
-@parametrize(
-    "dims,outputs",
-    [
-        (512, 640),
-        (512, 2048),
-        (512, 2049),
-        (1024, 1024),
-        (1024, 2048),
-        (2048, 512),
-        (2048, 1024),
-        (2048, 2048),
-        (2048, 8192),
-        (8192, 2048),
-    ],
-)
-def test_native_nvfp4_block(dtype, batch, length, dims, outputs):
-    from mlx_vlm.models.quantized import native_nvfp4_block
-
-    mx.random.seed(42)
-    dense = nn.Linear(dims, outputs, bias=True)
-    dense.set_dtype(dtype)
-    layer = dense.to_quantized(group_size=16, bits=4, mode="nvfp4")
-    layer.eval()
-    x = mx.random.normal((batch, 2 * length, dims)).astype(dtype)[:, ::2]
-    actual = native_nvfp4_block(layer, x)
-    if actual is None:
-        pytest.skip("Native NVFP4 block QMV is unavailable on this device")
-    expected = mx.concatenate(
-        [layer(mx.contiguous(x[:, i : i + 1])) for i in range(length)], axis=1
-    )
-    assert mx.array_equal(actual, expected)
-    assert mx.array_equal(native_batch_linear(layer, x), expected)
-    assert native_nvfp4_block(layer, x[:, :1]) is None
-    assert native_nvfp4_block(layer, mx.zeros((9, length, dims), dtype)) is None
-    layer.train()
-    assert native_nvfp4_block(layer, x) is None
-
-
-@parametrize("dtype", [mx.bfloat16, mx.float16])
-@parametrize("batch,length", [(2, 2), (6, 2), (8, 2), (8, 3)])
-def test_native_nvfp4_block_unaligned_input(dtype, batch, length):
-    from mlx_vlm.models.quantized import native_nvfp4_block
-
-    mx.random.seed(42)
-    dense = nn.Linear(2048, 8192, bias=False)
-    dense.set_dtype(dtype)
-    layer = dense.to_quantized(group_size=16, bits=4, mode="nvfp4")
-    layer.eval()
-    inputs = mx.random.normal((1 + batch * length * 2048,)).astype(dtype)
-    inputs = inputs[1:].reshape(batch, length, 2048)
-    actual = native_nvfp4_block(layer, inputs)
-    if actual is None:
-        pytest.skip("Native NVFP4 block projection is unavailable on this device")
-    expected = mx.concatenate(
-        [layer(mx.contiguous(inputs[:, i : i + 1])) for i in range(length)], axis=1
-    )
-    assert mx.array_equal(actual, expected)
-
-
-def test_native_nvfp4_block_without_nax(monkeypatch):
-    from mlx_vlm.models.quantized import native_nvfp4_block
-
-    monkeypatch.setattr(mx.metal, "is_nax_available", lambda: False, raising=False)
-    layer = nn.Linear(2048, 8192, bias=False)
-    layer.set_dtype(mx.bfloat16)
-    layer = layer.to_quantized(group_size=16, bits=4, mode="nvfp4")
-    layer.eval()
-    inputs = mx.random.normal((8, 2, 2048)).astype(mx.bfloat16)
-    actual = native_nvfp4_block(layer, inputs)
-    if actual is None:
-        pytest.skip("Native NVFP4 block projection is unavailable on this device")
-    expected = mx.concatenate(
-        [layer(mx.contiguous(inputs[:, i : i + 1])) for i in range(2)], axis=1
-    )
-    assert mx.array_equal(actual, expected)
-
-
 @parametrize(
     "family,failure",
     [
@@ -2553,30 +2442,6 @@ def bf16_parameters(linear):
     if linear.biases is not None:
         linear.biases = linear.biases.astype(mx.bfloat16)
     return linear
-
-
-@parametrize("mode,bits,size", formats())
-@parametrize("batch", [1, 3, 8, 32])
-@parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
-@parametrize("embedding", [False, True])
-def test_time_batched_quantized_projection(mode, bits, size, batch, dtype, embedding):
-    # Exercise the native small-row and matrix dispatches with a strided input.
-    mx.random.seed(2131)
-    dense = nn.Embedding(80, 512) if embedding else nn.Linear(512, 80, bias=True)
-    dense.set_dtype(dtype)
-    if embedding:
-        layer = nn.QuantizedEmbedding.from_embedding(dense, size, bits, mode=mode)
-        project = layer.as_linear
-    else:
-        layer = nn.QuantizedLinear.from_linear(dense, size, bits, mode=mode)
-        project = layer
-    layer.eval()
-    inputs = mx.random.normal((batch, 8, 512)).astype(dtype)[:, ::2]
-    expected = mx.concatenate(
-        [project(mx.contiguous(inputs[:, i : i + 1])) for i in range(4)], axis=1
-    )
-    actual = quantized.exact_quantized_linear(layer, inputs)
-    assert mx.array_equal(actual, expected)
 
 
 @parametrize("mode,bits,size", formats())
@@ -5906,228 +5771,6 @@ def test_granite_docling_mtp_batch_rows_match_single_rows():
     assert len(drafter._sequences) == 1
 
 
-def test_granite_docling_ragged_verification_matches_independent_requests():
-    from mlx_vlm.models.cache import RaggedBatchKVCache
-
-    target, draft = granite_docling_target_and_drafter()
-    model = target.language_model
-    references = [model.make_cache() for _ in range(3)]
-    for row, length in zip(references, [3, 7, 5]):
-        mx.eval(model(mx.array([list(range(1, length + 1))]), cache=row).logits)
-    caches = [BatchKVCache.merge(list(layer)) for layer in zip(*deepcopy(references))]
-    draft.prepare_target_cache(caches)
-    assert all(isinstance(cache, RaggedBatchKVCache) for cache in caches)
-    for cache in caches:
-        cache.step = 4  # Cross an allocation boundary after ragged rollback.
-    for retained in ([1, 3, 2], [4, 1, 2], None, [0, 2, 4], [3, 4, 1]):
-        tokens = mx.random.randint(1, 30, (3, 4))
-        expected = [
-            model(tokens[i : i + 1], cache=deepcopy(row)).logits
-            for i, row in enumerate(references)
-        ]
-        transaction = start_speculative_cache(caches, 4)
-        actual = model(tokens, cache=caches).logits
-        equal(actual, mx.concatenate(expected), atol=3e-5, rtol=3e-5)
-        if retained is None:
-            transaction.abort()
-        else:
-            transaction.commit(retained)
-            for i, (row, count) in enumerate(zip(references, retained)):
-                if count:
-                    mx.eval(model(tokens[i : i + 1, :count], cache=row).logits)
-        for i, row in enumerate(references):
-            for cache, reference in zip(caches, row):
-                extracted = cache.extract(i)
-                assert extracted.offset == reference.offset
-                equal(extracted.state, reference.state, atol=3e-5, rtol=3e-5)
-
-
-@parametrize("batch", [1, 3, 8])
-@parametrize("dtype", [mx.float32, mx.bfloat16])
-@parametrize("quantization", [None, "affine", "nvfp4"])
-@parametrize("tied", [False, True])
-def test_granite_verifier_matches_sequential_target(batch, dtype, quantization, tied):
-    from mlx_vlm.models.cache import RaggedBatchKVCache
-    from mlx_vlm.models.granite_docling.language import LanguageModel
-    from mlx_vlm.sample_utils import greedy_argmax
-
-    target, _ = granite_docling_target_and_drafter()
-    model = LanguageModel(
-        replace(
-            target.config.text_config,
-            hidden_size=512,
-            intermediate_size=1024,
-            num_hidden_layers=2,
-            num_attention_heads=4,
-            num_key_value_heads=2,
-            vocab_size=640,
-            tie_word_embeddings=tied,
-        )
-    )
-    model.set_dtype(dtype)
-    if quantization:
-        nn.quantize(
-            model,
-            bits=4,
-            group_size=16 if quantization == "nvfp4" else 64,
-            mode=quantization,
-        )
-    model.eval()
-    cache = (
-        model.make_cache()
-        if batch == 1
-        else [RaggedBatchKVCache([i % 3 for i in range(batch)]) for _ in model.layers]
-    )
-    mx.eval(model(mx.random.randint(1, 40, (batch, 7)), cache=cache).logits)
-    if batch > 1:
-        for entry in cache:
-            entry.trim_right([i % 3 for i in range(batch)])
-    for retained in (None, [i % 4 + 1 for i in range(batch)]):
-        reference = deepcopy(cache)
-        inputs = mx.random.randint(1, 40, (batch, 4))
-        expected = [
-            model(
-                mx.contiguous(inputs[:, i : i + 1]), cache=reference, return_hidden=True
-            )
-            for i in range(4)
-        ]
-        hidden, shared, transaction = model.speculative_verify_hidden(inputs, cache)
-        logits = model.speculative_logits_from_hidden(hidden)
-        assert shared == {}
-        assert mx.array_equal(
-            hidden, mx.concatenate([o.hidden_states[-1] for o in expected], axis=1)
-        )
-        assert mx.array_equal(
-            logits, mx.concatenate([o.logits for o in expected], axis=1)
-        )
-        assert mx.array_equal(
-            model.speculative_argmax_from_hidden(hidden), greedy_argmax(logits)
-        )
-        if retained is None:
-            transaction.abort()
-        else:
-            transaction.commit(retained)
-            for i, count in enumerate(retained):
-                for actual, wanted in zip(cache, reference):
-                    if batch > 1:
-                        actual, wanted = actual.extract(i), wanted.extract(i)
-                    wanted.trim(4 - count)
-                    assert actual.offset == wanted.offset
-                    equal(actual.state, wanted.state, atol=0, rtol=0)
-
-
-@parametrize("finish", ["length", "eos"])
-@parametrize("block_setting", ["default", "explicit", "runtime"])
-def test_granite_nvfp4_batch_tokens_match_ordinary(finish, block_setting, monkeypatch):
-    from mlx_vlm.models.granite_docling.language import LanguageModel
-
-    base, _ = granite_docling_target_and_drafter()
-    config = replace(
-        base.config.text_config,
-        hidden_size=512,
-        intermediate_size=1024,
-        num_hidden_layers=2,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        vocab_size=640,
-        tie_word_embeddings=False,
-        num_mtp_layers=3,
-    )
-    target = LanguageModel(config)
-    module_ = module("speculative.drafters.granite_docling_mtp")
-    draft = module_.Model(module_.ModelConfig(text_config=config))
-    if block_setting == "runtime":
-        draft.config.runtime_block_size = 3
-    widths = []
-    mtp = module("speculative.mtp")
-    verify = mtp._mtp_verify_target
-
-    def record_width(model, inputs, *args, **kwargs):
-        widths.append(inputs.shape[:2])
-        return verify(model, inputs, *args, **kwargs)
-
-    monkeypatch.setattr(mtp, "_mtp_verify_target", record_width)
-    for model in (target, draft):
-        model.set_dtype(mx.bfloat16)
-        nn.quantize(model, bits=4, group_size=16, mode="nvfp4")
-        model.eval()
-    # Three prompt-length cohorts merge into a batch of eight, then finish at
-    # different times. Both changes affect native reductions and KV padding.
-    prompts = [
-        [(7 * j + 3 * i) % 630 + 1 for j in range(length)]
-        for i, length in enumerate([11, 515, 23, 1031, 15, 537, 27, 1051])
-    ]
-    limits = [5, 21, 9, 31, 7, 23, 11, 33]
-
-    def generate(use_draft, eos):
-        options = (
-            dict(
-                draft_model=draft,
-                draft_kind="mtp",
-                draft_block_size=4 if block_setting == "explicit" else None,
-            )
-            if use_draft
-            else {}
-        )
-        generator = BatchGenerator(
-            target,
-            NS(stopping_criteria=StoppingCriteria(eos)),
-            prefill_batch_size=8,
-            completion_batch_size=8,
-            prefill_step_size=None,
-            greedy_sampling=True,
-            compute_logprobs=False,
-            **options,
-        )
-        try:
-            uids = generator.insert(
-                prompts,
-                max_tokens=limits,
-                prompt_kwargs=[
-                    {"inputs_embeds": target.model.embed_tokens(mx.array([p]))}
-                    for p in prompts
-                ],
-            )
-            tokens = {uid: [] for uid in uids}
-            while generator.has_work:
-                for response in generator.next()[1]:
-                    if response.token is not None:
-                        tokens[response.uid].append(response.token)
-            return tokens
-        finally:
-            generator.close()
-
-    expected = generate(False, [])
-    eos = [expected[0][3]] if finish == "eos" else []
-    if eos:
-        expected = generate(False, eos)
-        assert any(values[-1] == eos[0] for values in expected.values())
-    assert generate(True, eos) == expected
-    expected_width = {"default": 2, "explicit": 4, "runtime": 3}[block_setting]
-    assert max(length for batch, length in widths if batch > 1) == expected_width
-    if block_setting == "default":
-        first_batch = next(i for i, (batch, _) in enumerate(widths) if batch > 1)
-        assert max(length for _, length in widths[first_batch:]) == 2
-
-
-def test_granite_verifier_aborts_partial_layer_updates(monkeypatch):
-    target, _ = granite_docling_target_and_drafter()
-    model = target.language_model
-    cache = model.make_cache()
-    mx.eval(model(mx.array([[1, 2, 3]]), cache=cache).logits)
-    before = deepcopy(cache)
-
-    def fail(*args, **kwargs):
-        raise RuntimeError("verification failed")
-
-    monkeypatch.setattr(model.layers[1].self_attn, "_apply_attention", fail)
-    with pytest.raises(RuntimeError, match="verification failed"):
-        model.speculative_verify_hidden(mx.array([[4, 5, 6, 7]]), cache)
-    for actual, expected in zip(cache, before):
-        assert actual.offset == expected.offset
-        equal(actual.state, expected.state, atol=0, rtol=0)
-
-
 def test_granite_docling_mtp_head_logits_are_not_scaled():
     target, drafter = granite_docling_target_and_drafter()
     drafter.reset(target)
@@ -6139,129 +5782,6 @@ def test_granite_docling_mtp_head_logits_are_not_scaled():
         drafter._lm_head_fn(hidden),
         lm.logits_from_hidden(hidden) * lm.logits_scaling,
     )
-
-
-@parametrize("dtype", [mx.float32, mx.bfloat16])
-@parametrize("quantized", [False, True])
-@parametrize("block_size", [2, 3, 4])
-def test_granite_docling_mtp_shared_commit_preserves_request_caches(
-    dtype, quantized, block_size
-):
-    from copy import copy
-
-    target, shared = granite_docling_target_and_drafter()
-    target.set_dtype(dtype)
-    shared.set_dtype(dtype)
-    if quantized:
-        nn.quantize(target.language_model, group_size=16, bits=4, mode="nvfp4")
-        nn.quantize(shared, group_size=16, bits=4, mode="nvfp4")
-    greedy = lambda x: mx.argmax(x, -1)
-    mx.random.seed(37)
-    tokens = mx.random.randint(0, 30, (3, 9))
-    hidden = mx.random.normal((3, 8, 32)).astype(dtype)
-    drafts, references = [], []
-    for row, padding in enumerate([0, 2, 4]):
-        pair = []
-        for _ in range(2):
-            draft = copy(shared)
-            draft.reset(target)
-            draft.prefill_from_target_hidden(
-                tokens[row : row + 1, padding:8],
-                hidden[row : row + 1, padding:],
-                tokens[row, 8].item(),
-                greedy,
-                greedy=True,
-            )
-            pair.append(draft)
-        drafts.append(pair[0])
-        references.append(pair[1])
-    for step, accepted in enumerate([[0, 1, 3], [3, 0, 2], [2, 3, 1], [0, 3, 2]]):
-        accepted = [min(n, block_size - 1) for n in accepted]
-        verify_hidden = mx.random.normal((3, 4, 32)).astype(dtype)
-        proposed = mx.random.randint(0, 30, (3, 3))
-        values = [proposed[i, :n].tolist() + [7 + i] for i, n in enumerate(accepted)]
-        if step == 3:
-            values[0] = []
-        for i, (draft, reference) in enumerate(zip(drafts, references)):
-            for item in (draft, reference):
-                item.draft_block(
-                    0, hidden[:1, :1], None, block_size, greedy, greedy=True
-                )
-            reference.accept_verified_tokens(
-                verify_hidden[i : i + 1],
-                proposed[i : i + 1],
-                accepted[i],
-                values[i],
-                greedy,
-                greedy=True,
-            )
-        shared.accept_verified_rows(
-            drafts, verify_hidden, proposed, accepted, values, greedy
-        )
-        for actual, expected in zip(drafts, references):
-            a, e = actual._sequences[0], expected._sequences[0]
-            equal(a.draft_tokens, e.draft_tokens)
-            assert a.draft_appended == e.draft_appended
-            for ac, ec in zip(a.cache, e.cache):
-                assert ac.offset == ec.offset
-                for av, ev in zip(ac.state, ec.state):
-                    assert mx.allclose(
-                        av,
-                        ev,
-                        rtol=0.03 if dtype == mx.bfloat16 else 1e-4,
-                        atol=0.03 if dtype == mx.bfloat16 else 1e-5,
-                    ).item()
-        assert drafts[0]._sequences[0].cache[0] is not drafts[1]._sequences[0].cache[0]
-
-
-@parametrize("depth", [1, 2])
-@parametrize("prefill", [False, True])
-def test_granite_docling_mtp_head_limit_preserves_proposals(depth, prefill):
-    from copy import copy
-
-    target, shared = granite_docling_target_and_drafter()
-    drafts = [copy(shared), copy(shared)]
-    greedy = lambda logits: mx.argmax(logits, axis=-1)
-    for draft in drafts:
-        draft.reset(target)
-    drafts[1].limit_draft_heads(depth)
-    hidden = mx.random.normal((1, 8, 32))
-    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
-    if prefill:
-        for draft in drafts:
-            draft.prefill_from_target_hidden(tokens, hidden, 9, greedy, greedy=True)
-    for step in range(3):
-        proposals = [
-            draft.draft_block(
-                9 + step,
-                hidden[:, -1:],
-                None,
-                4 if draft is drafts[0] else depth + 1,
-                greedy,
-                greedy=True,
-            )
-            for draft in drafts
-        ]
-        equal(proposals[0][:, :depth], proposals[1], atol=0, rtol=0)
-        accepted = step % (depth + 1)
-        values = proposals[0][0, :accepted].tolist() + [10 + step]
-        verified = mx.random.normal((1, depth + 1, 32))
-        for draft, proposed in zip(drafts, proposals):
-            draft.accept_verified_tokens(
-                verified, proposed, accepted, values, greedy, greedy=True
-            )
-        limited = drafts[1]._sequences[0]
-        reference = drafts[0]._sequences[0]
-        equal(limited.draft_tokens, reference.draft_tokens[:, :depth], atol=0, rtol=0)
-        for actual, expected in zip(limited.cache[:depth], reference.cache[:depth]):
-            assert actual.offset == expected.offset
-            equal(actual.state, expected.state, atol=0, rtol=0)
-        assert all(cache.offset == 0 for cache in limited.cache[depth:])
-    # A ceiling can shrink but cannot grow without rebuilding omitted history.
-    drafts[1].limit_draft_heads(3)
-    assert drafts[1]._head_limit == depth
-    drafts[1].reset(target)
-    assert drafts[1]._head_limit == 3
 
 
 def test_granite_docling_mtp_load_and_split(tmp_path):

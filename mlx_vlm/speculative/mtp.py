@@ -649,25 +649,12 @@ class MTPBatch:
         self.model = getattr(model, "language_model", model)
         self.draft = draft
         self.cache = cache
-        prepare_cache = getattr(draft, "prepare_target_cache", None)
-        if callable(prepare_cache):
-            prepare_cache(cache)
         self.sampler, self.dtype, self.greedy = sampler, dtype, greedy
         self.block_size = _dflash_block_total(draft, block_size)
         self.requested_block_size = block_size
         self.configured_block_size = int(
             getattr(draft.config, "block_size", self.block_size)
         )
-        if (
-            len(bonus) > 1
-            and greedy
-            and block_size is None
-            and getattr(draft.config, "runtime_block_size", None) is None
-        ):
-            self.block_size = min(
-                self.block_size,
-                getattr(draft, "default_batched_greedy_block_size", self.block_size),
-            )
         self.positioned = _sampler_supports_positioned_target(sampler)
         self.rope_deltas = rope_deltas
         _, positions = _mtp_cache_positions(cache, len(bonus))
@@ -682,9 +669,6 @@ class MTPBatch:
             # replaces the request's mutable caches, seeds and counters.
             row_draft = copy(draft)
             row_draft.reset(model)
-            limit_heads = getattr(row_draft, "limit_draft_heads", None)
-            if greedy and callable(limit_heads):
-                limit_heads(self.block_size - 1)
             rng = _SpeculativeSamplerRNG(
                 row_draft, enabled=not greedy and not self.positioned
             )
@@ -751,9 +735,6 @@ class MTPBatch:
             raise ValueError("This model does not support continuation cache merging")
         result = copy(self)
         result.cache = caches
-        prepare_cache = getattr(self.draft, "prepare_target_cache", None)
-        if callable(prepare_cache):
-            prepare_cache(caches)
         # Transfer the row's private drafter, including its pending seed and
         # sampler state; the caller immediately removes it from this batch.
         result.rows = [self.rows[index]]
@@ -802,84 +783,46 @@ class MTPBatch:
             self.rope_deltas = None
         self.rows = [self.rows[i] for i in keep]
 
-    def advance(self, positions):
-        """Consume the emitted bonus before a batch layout changes."""
-        if not self.greedy or not getattr(
-            self.draft, "requires_batch_lookahead", False
-        ):
-            return None
-        return self.step([1] * len(self.rows), positions, draft=False)
-
-    def step(
-        self,
-        budgets,
-        positions,
-        thinking_budget_criteria=None,
-        *,
-        draft=True,
-        stop_criteria=None,
-    ):
+    def step(self, budgets, positions, thinking_budget_criteria=None):
         if not budgets or min(budgets) <= 0:
             raise ValueError("Only live requests with remaining tokens can decode")
         ceiling = self.block_size
         if (
             len(self.rows) > 1
+            and not self.greedy
             and self.requested_block_size is None
             and getattr(self.draft.config, "runtime_block_size", None) is None
         ):
             ceiling = min(
                 ceiling,
-                getattr(
-                    self.draft,
-                    (
-                        "default_batched_greedy_block_size"
-                        if self.greedy
-                        else "default_batched_sampling_block_size"
-                    ),
-                    ceiling,
-                ),
+                getattr(self.draft, "default_batched_sampling_block_size", ceiling),
             )
-            if self.greedy:
-                # Keep the batched ceiling as requests finish. Growing the
-                # block again can spend more work than the accepted tail saves.
-                self.block_size = ceiling
-        if self.greedy:
-            for row in self.rows:
-                limit_heads = getattr(row.draft, "limit_draft_heads", None)
-                if callable(limit_heads):
-                    limit_heads(ceiling - 1)
         block_size = min(
             _mtp_next_block_size(
                 row.draft, ceiling, self.configured_block_size, min(budgets) + 1
             )
             for row in self.rows
         )
-        if not draft:
-            block_size = 1
         if self.rope_deltas is not None:
             self.model._rope_deltas = self.rope_deltas
             self.model._position_ids = None
         padding = _batch_cache_left_padding(self.cache)
         verify = None
         try:
-            proposals = (
-                mx.concatenate(
-                    [
-                        row.rng.draft_tokens(
-                            row.draft.draft_block,
-                            row.bonus,
-                            row.hidden,
-                            None,
-                            block_size,
-                            self.sampler,
-                            self.dtype,
-                            **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
-                        )
-                        for row in self.rows
-                    ]
-                )
-                if draft
-                else mx.zeros((len(self.rows), 0), self.dtype)
+            proposals = mx.concatenate(
+                [
+                    row.rng.draft_tokens(
+                        row.draft.draft_block,
+                        row.bonus,
+                        row.hidden,
+                        None,
+                        block_size,
+                        self.sampler,
+                        self.dtype,
+                        **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
+                    )
+                    for row in self.rows
+                ]
             )
             for row in self.rows:
                 _release_shared_kv(row.draft)
@@ -935,18 +878,6 @@ class MTPBatch:
                 # A nearly finished row can emit less than the common accepted
                 # prefix. Keep every cache at that shorter commit boundary.
                 retained = min(accepted)
-                if stop_criteria is not None:
-                    # A finished row changes native projection and attention
-                    # dispatch. Do not commit its peers beyond that boundary.
-                    retained = min(
-                        (
-                            i
-                            for values in tokens
-                            for i, token in enumerate(values[: retained + 1])
-                            if stop_criteria(token)
-                        ),
-                        default=retained,
-                    )
                 accepted = [retained] * len(accepted)
                 tokens = [values[: retained + 1] for values in tokens]
             accepted, tokens = _apply_thinking_budget(
@@ -956,12 +887,10 @@ class MTPBatch:
                 list(range(len(self.rows))),
                 uniform=uniform,
             )
-            commit_rows = getattr(self.draft, "accept_verified_rows", None)
-            batch_commit = self.greedy and callable(commit_rows)
             for i, (row, count, values) in enumerate(zip(self.rows, accepted, tokens)):
                 row.rng.target_sampled(sync_draft=not self.positioned)
                 commit = getattr(row.draft, "accept_verified_tokens", None)
-                if callable(commit) and not batch_commit:
+                if callable(commit):
                     row.rng.draft_call(
                         commit,
                         verify.hidden[i : i + 1],
@@ -972,16 +901,6 @@ class MTPBatch:
                         self.dtype,
                         **_mtp_draft_kwargs(row.draft, self.greedy, self.sampler),
                     )
-            if batch_commit:
-                commit_rows(
-                    [row.draft for row in self.rows],
-                    verify.hidden,
-                    proposals,
-                    accepted,
-                    tokens,
-                    self.sampler,
-                    self.dtype,
-                )
             verify.commit(self.model, self.cache, accepted, block_size)
         except BaseException:
             if verify is not None:
@@ -1008,12 +927,10 @@ class MTPBatch:
                 padding if verify.committed_shared_kv is None else None,
                 block_size - count - 1 if verify.committed_shared_kv is None else 0,
             )
-            if draft:
-                _record_speculative_round(row.draft, count, block_size - 1)
-        if draft:
-            _record_speculative_round(
-                self.draft, sum(accepted) / len(accepted), block_size - 1
-            )
+            _record_speculative_round(row.draft, count, block_size - 1)
+        _record_speculative_round(
+            self.draft, sum(accepted) / len(accepted), block_size - 1
+        )
         return tokens
 
 
@@ -1354,20 +1271,13 @@ def _mtp_rounds_batch(
     block_total = _dflash_block_total(draft_model, draft_block_size)
     if (
         B > 1
+        and not greedy_sampling
         and draft_block_size is None
         and getattr(draft_model.config, "runtime_block_size", None) is None
     ):
         block_total = min(
             block_total,
-            getattr(
-                draft_model,
-                (
-                    "default_batched_greedy_block_size"
-                    if greedy_sampling
-                    else "default_batched_sampling_block_size"
-                ),
-                block_total,
-            ),
+            getattr(draft_model, "default_batched_sampling_block_size", block_total),
         )
     configured_block_total = int(getattr(draft_model.config, "block_size", block_total))
     L_prefill, positions = _mtp_cache_positions(prompt_cache, B)

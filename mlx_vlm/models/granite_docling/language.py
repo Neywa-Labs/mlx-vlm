@@ -3,15 +3,12 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..attention_verifier import decode_attention_block
 from ..base import (
     LanguageModelOutput,
     cache_position_offset,
     create_attention_mask,
-    kv_sequence_length,
     project_logits,
     scaled_dot_product_attention,
-    slice_kv_sequence,
 )
 from ..cache import KVCache
 from ..mlp import SwiGLUMLP as MLP
@@ -47,17 +44,10 @@ class Attention(nn.Module):
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
     ) -> mx.array:
-        return self.o_proj(
-            self._apply_attention(
-                self.q_proj(x), self.k_proj(x), self.v_proj(x), mask, cache
-            )
-        )
-
-    def _apply_attention(self, queries, keys, values, mask, cache, *, verify=False):
-        B, L, _ = queries.shape
-        queries = queries.reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
-        keys = keys.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
-        values = values.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        B, L, _ = x.shape
+        queries = self.q_proj(x).reshape(B, L, self.n_heads, -1).transpose(0, 2, 1, 3)
+        keys = self.k_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        values = self.v_proj(x).reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
 
         if cache is not None:
             queries = self.rope(queries, offset=cache.offset)
@@ -67,43 +57,10 @@ class Attention(nn.Module):
             queries = self.rope(queries)
             keys = self.rope(keys)
 
-        if verify and L > 1:
-            output = decode_attention_block(
-                queries,
-                keys,
-                values,
-                scale=self.scale,
-                mask=mask,
-                left_padding=getattr(cache, "left_padding", None),
-            )
-            if output is not None:
-                return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-            # Append the block once, but preserve each decode step's prefix
-            # length and SDPA reduction, including ragged row masks.
-            prefix = kv_sequence_length(keys) - L
-            output = mx.concatenate(
-                [
-                    scaled_dot_product_attention(
-                        queries[:, :, i : i + 1],
-                        slice_kv_sequence(keys, prefix + i + 1),
-                        slice_kv_sequence(values, prefix + i + 1),
-                        cache=cache,
-                        scale=self.scale,
-                        mask=(
-                            mask[..., i : i + 1, : prefix + i + 1]
-                            if isinstance(mask, mx.array)
-                            else None
-                        ),
-                    )
-                    for i in range(L)
-                ],
-                axis=2,
-            )
-        else:
-            output = scaled_dot_product_attention(
-                queries, keys, values, cache=cache, scale=self.scale, mask=mask
-            )
-        return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
+        output = scaled_dot_product_attention(
+            queries, keys, values, cache=cache, scale=self.scale, mask=mask
+        )
+        return self.o_proj(output.transpose(0, 2, 1, 3).reshape(B, L, -1))
 
 
 class TransformerBlock(nn.Module):
@@ -245,29 +202,6 @@ class LanguageModel(nn.Module):
     ) -> mx.array:
         logits = project_logits(hidden, self.output_projection, logits_to_keep)
         return logits / self.logits_scaling
-
-    def speculative_verify_hidden(self, inputs: mx.array, cache):
-        from .speculative_verifier import verify_hidden
-
-        return verify_hidden(self, inputs, cache)
-
-    def speculative_logits_from_hidden(self, hidden: mx.array) -> mx.array:
-        from ..linear import native_batch_linear, tokenwise
-        from ..quantized_verifier import exact_quantized_linear
-
-        if self.config.tie_word_embeddings:
-            embedding = self.model.embed_tokens
-            logits = exact_quantized_linear(embedding, hidden)
-            if logits is None:
-                logits = tokenwise(embedding.as_linear, hidden)
-        else:
-            logits = native_batch_linear(self.lm_head, hidden)
-        return logits / self.logits_scaling
-
-    def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
-        from ...sample_utils import greedy_argmax
-
-        return greedy_argmax(self.speculative_logits_from_hidden(hidden))
 
     @property
     def layers(self):

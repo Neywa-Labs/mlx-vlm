@@ -5,7 +5,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ....models.base import create_attention_mask
-from ....models.cache import BatchKVCache, KVCache, RaggedBatchKVCache
+from ....models.cache import KVCache
 from ....models.granite_docling.language import TransformerBlock
 from ..mtp_base import AutoregressiveMTPDraftModel
 from .config import GraniteDoclingMTPConfig
@@ -28,52 +28,6 @@ class GraniteDoclingMTPHead(TransformerBlock):
         )
         mask = create_attention_mask(x, cache)
         return self.post_norm(self(x, mask, cache))
-
-    def predict_many(self, embeddings, hidden, caches):
-        """Share projections across requests while keeping attention caches private."""
-        if len(caches) == 1:
-            return [self.predict(embeddings[0], hidden[0], caches[0])]
-        ends = []
-        length = 0
-        for value in hidden:
-            length += value.shape[1]
-            ends.append(length)
-        x = self.eh_proj(
-            mx.concatenate(
-                [
-                    self.enorm(mx.concatenate(embeddings, axis=1)),
-                    self.hnorm(mx.concatenate(hidden, axis=1)),
-                ],
-                axis=-1,
-            )
-        )
-        normed = self.input_layernorm(x)
-        attention = self.self_attn
-        queries, keys, values = (
-            projection(normed)
-            for projection in (attention.q_proj, attention.k_proj, attention.v_proj)
-        )
-        outputs = []
-        start = 0
-        for end, cache in zip(ends, caches):
-            mask = create_attention_mask(x[:, start:end], cache)
-            outputs.append(
-                attention._apply_attention(
-                    queries[:, start:end],
-                    keys[:, start:end],
-                    values[:, start:end],
-                    mask,
-                    cache,
-                )
-            )
-            start = end
-        h = (
-            x
-            + attention.o_proj(mx.concatenate(outputs, axis=1))
-            * self.residual_multiplier
-        )
-        h = h + self.mlp(self.post_attention_layernorm(h)) * self.residual_multiplier
-        return mx.split(self.post_norm(h), ends[:-1], axis=1)
 
 
 @dataclass
@@ -105,15 +59,11 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
     the next round are ready when a round is committed. The draft positions
     are removed from the head caches before the next commit.
 
-    Each sequence owns its draft caches. Target acceptance stays uniform so
-    native batch reductions and cache compaction match ordinary decoding.
+    Each sequence of a batch has its own caches, so the sequences can accept
+    different numbers of draft tokens.
     """
 
-    # Uniform acceptance often discards the deeper heads' verification work.
-    # Explicit block sizes and runtime config still take precedence.
-    default_batched_greedy_block_size = 2
-    requires_uniform_batch_acceptance = True
-    requires_batch_lookahead = True
+    requires_uniform_batch_acceptance = False
     supports_left_padded_prefill = True
 
     def __init__(self, config: GraniteDoclingMTPConfig):
@@ -124,7 +74,6 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
             for _ in range(text_config.num_mtp_layers)
         ]
         self._sequences: List[_Sequence] = []
-        self._head_limit = len(self.layers)
 
     def validate_target_compatibility(self, target_model) -> None:
         lm = getattr(target_model, "language_model", target_model)
@@ -145,15 +94,6 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
         self._lm_head_fn = lm.output_projection
         return self
 
-    def prepare_target_cache(self, caches):
-        # Verification may retain a different prefix in each request. Preserve
-        # those append positions instead of moving the whole attention history.
-        for index, cache in enumerate(caches):
-            if type(cache) is BatchKVCache:
-                replacement = RaggedBatchKVCache([])
-                replacement.__dict__.update(cache.__dict__)
-                caches[index] = replacement
-
     def make_cache(self) -> List[KVCache]:
         return [KVCache() for _ in self.layers]
 
@@ -167,18 +107,8 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
 
     def reset(self, target_model) -> list:
         super().reset(target_model)
-        self._head_limit = len(self.layers)
         self._sequences = [self._new_sequence()]
         return self._sequences[0].cache
-
-    def limit_draft_heads(self, count):
-        """Permanently cap this request's chain at its decoding ceiling.
-
-        Later heads cannot affect earlier ones. Once the batch fixes its
-        ceiling, their cache updates and projections will never be consumed.
-        Reset restores the full chain for the next request.
-        """
-        self._head_limit = min(self._head_limit, max(1, count))
 
     def draft_eval_state(self):
         return [
@@ -205,7 +135,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
         rows = hidden.astype(token_embed.dtype)
         draft_tokens: List[mx.array] = []
         draft_rows = None  # Rows that the head before wrote on its draft positions
-        for k, head in enumerate(self.layers[: self._head_limit]):
+        for k, head in enumerate(self.layers):
             if k == 0:
                 rows = head.predict(token_embed, rows, seq.cache[k])
                 draft_tokens.append(self._sample(rows[:, -1:], sampler, greedy))
@@ -308,107 +238,6 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
                 seq, tokens, verify_hidden[i : i + 1, : count + 1], sampler, greedy
             )
 
-    def accept_verified_rows(
-        self,
-        drafts,
-        verify_hidden,
-        draft_tokens,
-        accepted,
-        new_tokens,
-        sampler,
-        token_dtype=mx.int32,
-    ):
-        """Greedy commit across request-owned drafters, without merging their caches."""
-        # A short prompt can leave an incomplete head chain. Its ordinary path
-        # owns the pending-row initialization, as does a singleton request.
-        if (
-            len(drafts) < 2
-            or not all(new_tokens)
-            or len({draft._head_limit for draft in drafts}) != 1
-            or any(
-                any(
-                    value is None
-                    for value in draft._sequences[0].pending[1 : draft._head_limit]
-                )
-                for draft in drafts
-            )
-        ):
-            for i, draft in enumerate(drafts):
-                draft.accept_verified_tokens(
-                    verify_hidden[i : i + 1],
-                    draft_tokens[i : i + 1],
-                    accepted[i],
-                    new_tokens[i],
-                    sampler,
-                    token_dtype,
-                    greedy=True,
-                )
-            return
-        sequences = [draft._sequences[0] for draft in drafts]
-        tokens = [mx.array([values], dtype=token_dtype) for values in new_tokens]
-        lengths = [len(values) for values in new_tokens]
-        for sequence in sequences:
-            self._trim_draft(sequence)
-        # The target has already selected the accepted prefix and the bonus.
-        # Embed that exact prefix; rejected candidates never enter a head cache.
-        embed = drafts[0]._input_embed
-        token_embeds = [embed(value) for value in tokens]
-        rows = [
-            verify_hidden[i : i + 1, :length].astype(token_embeds[i].dtype)
-            for i, length in enumerate(lengths)
-        ]
-        proposals = [[] for _ in drafts]
-        draft_rows = [None] * len(drafts)
-        for k, head in enumerate(self.layers[: drafts[0]._head_limit]):
-            inputs, states = [], []
-            drafting = []
-            for i, sequence in enumerate(sequences):
-                if k == 0:
-                    inputs.append(token_embeds[i])
-                    states.append(rows[i])
-                    drafting.append(True)
-                    continue
-                last = rows[i][:, -1:]
-                committed = mx.concatenate(
-                    [sequence.pending[k], rows[i][:, :-1]], axis=1
-                )
-                sequence.pending[k] = last
-                do_draft = k < sequence.draft_depth
-                drafting.append(do_draft)
-                if do_draft:
-                    tail = [last] if draft_rows[i] is None else [last, draft_rows[i]]
-                    states.append(mx.concatenate([committed, *tail], axis=1))
-                    inputs.append(
-                        mx.concatenate(
-                            [
-                                token_embeds[i],
-                                embed(mx.concatenate(proposals[i], axis=1)),
-                            ],
-                            axis=1,
-                        )
-                    )
-                    sequence.draft_appended[k] = k
-                else:
-                    inputs.append(token_embeds[i])
-                    states.append(committed)
-            outputs = head.predict_many(
-                inputs, states, [seq.cache[k] for seq in sequences]
-            )
-            sampled_rows = [i for i, enabled in enumerate(drafting) if enabled]
-            if sampled_rows:
-                sampled = drafts[0]._sample(
-                    mx.concatenate([outputs[i][:, -1:] for i in sampled_rows]),
-                    sampler,
-                    True,
-                )
-                for slot, i in enumerate(sampled_rows):
-                    proposals[i].append(sampled[slot : slot + 1])
-            for i, output in enumerate(outputs):
-                rows[i] = output[:, : lengths[i]]
-                draft_rows[i] = output[:, lengths[i] :] if k else None
-        for sequence, values in zip(sequences, proposals):
-            sequence.draft_tokens = mx.concatenate(values, axis=1)
-
     def filter_batch(self, keep) -> None:
         if isinstance(keep, mx.array):
             keep = keep.tolist()
@@ -437,7 +266,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
 
         # The longest draft that every sequence has. It is shorter than the
         # chain only when a prompt is shorter than the chain.
-        depth = min(max(block_size - 1, 1), self._head_limit)
+        depth = min(max(block_size - 1, 1), len(self.layers))
         rows = []
         for i, seq in enumerate(self._sequences):
             if seq.draft_tokens is None:
@@ -449,7 +278,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
             rows.append(seq.draft_tokens)
             seq.draft_tokens = None
             # A smaller block needs fewer draft tokens from the next commit.
-            seq.draft_depth = min(max(block_size - 1, 1), self._head_limit)
+            seq.draft_depth = min(max(block_size - 1, 1), len(self.layers))
         self._draft_round += 1
         return mx.concatenate([row[:, :depth] for row in rows]).astype(token_dtype)
 

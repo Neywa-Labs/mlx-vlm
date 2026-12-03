@@ -368,32 +368,9 @@ def _input_dims(module) -> int:
 
 def _exact_time_batch(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
     """Run every verifier position with the target's native batch shape."""
-    if (
-        type(linear) in (nn.QuantizedLinear, nn.QuantizedEmbedding)
-        and x.shape[0] <= 8
-        and mx.metal.is_available()
-        and mx.default_device() == mx.gpu
-        and not (hasattr(mx.metal, "is_nax_available") and x.shape[0] >= 3)
-    ):
-        # A leading weight dimension keeps MLX from flattening B and T into
-        # one matrix. Each position uses the same B-row dispatch as decoding.
-        output = mx.quantized_matmul(
-            mx.contiguous(x.transpose(1, 0, 2)),
-            linear.weight[None],
-            linear.scales[None],
-            None if linear.biases is None else linear.biases[None],
-            transpose=True,
-            group_size=linear.group_size,
-            bits=linear.bits,
-            mode=linear.mode,
-        ).transpose(1, 0, 2)
-        return output + linear.bias if "bias" in linear else output
-    # A weight batch axis also disables recent MLX's small-row MMA/NAX routes.
-    # Keep original calls for those runtimes, larger matrices and CPU execution.
-    project = linear.as_linear if type(linear) is nn.QuantizedEmbedding else linear
     return mx.concatenate(
         [
-            project(mx.contiguous(x[:, position : position + 1]))
+            linear(mx.contiguous(x[:, position : position + 1]))
             for position in range(x.shape[1])
         ],
         axis=1,
@@ -401,22 +378,19 @@ def _exact_time_batch(linear: nn.QuantizedLinear, x: mx.array) -> mx.array:
 
 
 def exact_quantized_linear(linear, x: mx.array) -> Optional[mx.array]:
-    """Decode-equivalent BxT projection, including tied quantized embeddings."""
-    embedding = type(linear) is nn.QuantizedEmbedding
+    """General BxT quantized projection with decode-equivalent arithmetic."""
     if (
-        not (embedding or supports_quantization(linear))
-        or not isinstance(linear, (*_QUANTIZED_LINEARS, nn.QuantizedEmbedding))
+        not supports_quantization(linear)
+        or not isinstance(linear, _QUANTIZED_LINEARS)
         or x.ndim != 3
         or x.shape[-1] != _input_dims(linear)
     ):
         return None
     if x.shape[1] <= 1:
-        return linear.as_linear(x) if embedding else linear(x)
-    from .quantized import native_affine_batch_linear, native_nvfp4_block
+        return linear(x)
+    from .quantized import native_affine_batch_linear
 
-    output = native_nvfp4_block(linear, x)
-    if output is None:
-        output = native_affine_batch_linear(linear, x)
+    output = native_affine_batch_linear(linear, x)
     return _exact_time_batch(linear, x) if output is None else output
 
 

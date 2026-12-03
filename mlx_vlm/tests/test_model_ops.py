@@ -22,7 +22,6 @@ from mlx.utils import tree_flatten
 import mlx_vlm.models.rope_utils as rope_utils
 from mlx_vlm.convert import _preserve_existing_deepseek_v4_quantization
 from mlx_vlm.fp8 import _dequantize_fp8_weight, _quantize_fp8_weight
-from mlx_vlm.models import attention_verifier
 from mlx_vlm.models.cache import KVCache
 from mlx_vlm.models.kernels import grid_sample
 from mlx_vlm.models.mla import max_absorbed_queries
@@ -456,9 +455,9 @@ _RAGGED_SDPA_ONLY = pytest.mark.skipif(
 @pytest.fixture
 def clear_launchability_cache():
     """The cache is process-global; keep verdicts from leaking between tests."""
-    attention_verifier.LAUNCHABLE.clear()
+    lang._QWEN3_5_SDPA_LAUNCHABLE.clear()
     yield
-    attention_verifier.LAUNCHABLE.clear()
+    lang._QWEN3_5_SDPA_LAUNCHABLE.clear()
 
 
 def two_pass_kv_len():
@@ -562,7 +561,7 @@ def test_launchable_pipelines_are_untouched(kv_len):
     # Whichever kernel this GPU ends up on -- one-pass, two-pass, or one-pass
     # after a real rejection of the two-pass reduction -- the answer must match.
     assert max_abs_diff(out, reference(queries, keys, values)) < TOLERANCE
-    assert attention_verifier.LAUNCHABLE, "the dispatch should record what it probed"
+    assert lang._QWEN3_5_SDPA_LAUNCHABLE, "the dispatch should record what it probed"
 
 
 def strided_kv_views(batch, kv_len, layout):
@@ -629,136 +628,6 @@ def test_ragged_decode_strided_kv_matches_contiguous(pads, plan, layout):
     # Strided K/V are read in place instead of copied; the kernel must produce
     # exactly what it produces for a row-contiguous copy of the same values.
     assert mx.array_equal(out, expected).item()
-
-
-@_RAGGED_SDPA_ONLY
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("length,heads,dims", [(2, 8, 64), (4, 16, 128), (8, 8, 256)])
-@pytest.mark.parametrize("layout", ["cache_slice", "transposed", "head_dim_strided"])
-@pytest.mark.parametrize("padding", [None, "short", "long"])
-def test_block_matches_independent_decode(dtype, length, heads, dims, layout, padding):
-    mx.random.seed(42)
-    batch, kv_heads, prefix = 2, 4, 4096
-    total = prefix + length
-    q = mx.random.normal((batch, heads, length, dims)).astype(dtype)
-
-    def values():
-        if layout == "cache_slice":
-            return mx.random.normal((batch, kv_heads, total + 11, dims)).astype(dtype)[
-                :, :, :total
-            ]
-        if layout == "transposed":
-            return (
-                mx.random.normal((batch, total, kv_heads, dims))
-                .astype(dtype)
-                .transpose(0, 2, 1, 3)
-            )
-        return (
-            mx.random.normal((batch, kv_heads, dims, total))
-            .astype(dtype)
-            .swapaxes(2, 3)
-        )
-
-    k, v = values(), values()
-    positions = mx.arange(total)
-    # Different left padding in each row, plus causal masking of future drafts.
-    pads = (
-        mx.array([1025, 0, 2**31 - 1, 0], mx.int32)[::2]
-        if padding == "long"
-        else mx.array([-7, 7])
-    )
-    mask = (positions[None, None, None, :] >= pads[:, None, None, None]) & (
-        positions[None, None, None, :]
-        <= (prefix + mx.arange(length))[None, None, :, None]
-    )
-    scale = dims**-0.5
-    if padding == "long":
-        # A non-aligned prefix, additional masked keys and a fully masked row.
-        mask &= positions[None, None, None, :] % 11 != 3
-    actual = attention_verifier.decode_attention_block(
-        q,
-        k,
-        v,
-        scale=scale,
-        mask=mask,
-        left_padding=pads if padding is not None else None,
-    )
-    if actual is None:
-        pytest.skip("this GPU declines the block kernel")
-    expected = mx.concatenate(
-        [
-            mx.fast.scaled_dot_product_attention(
-                mx.contiguous(q[:, :, i : i + 1]),
-                k[:, :, : prefix + i + 1],
-                v[:, :, : prefix + i + 1],
-                scale=scale,
-                mask=mask[..., i : i + 1, : prefix + i + 1],
-            )
-            for i in range(length)
-        ],
-        axis=2,
-    )
-    mx.eval(actual, expected)
-    assert mx.array_equal(actual, expected).item()
-
-
-@_RAGGED_SDPA_ONLY
-@pytest.mark.parametrize("mask", [None, "causal", "broadcast", "per_head"])
-def test_block_mask_broadcasting(mask):
-    mx.random.seed(11)
-    q = mx.random.normal((2, 16, 4, 128)).astype(mx.bfloat16)
-    k = mx.random.normal((2, 4, 4100, 128)).astype(mx.bfloat16)
-    v = mx.random.normal(k.shape).astype(k.dtype)
-    per_head = mask == "per_head"
-    if mask in ("broadcast", "per_head"):
-        mask = mx.arange(4100)[None, :] <= (4096 + mx.arange(4))[:, None]
-        if isinstance(mask, mx.array) and mask.ndim == 2:
-            mask = mask[None, None]
-        if per_head:
-            mask = mx.broadcast_to(mask, (2, 16, 4, 4100))
-    expected = attention_verifier.decode_attention_block(
-        q, k, v, scale=1 / 128, mask="causal"
-    )
-    actual = attention_verifier.decode_attention_block(
-        q, k, v, scale=1 / 128, mask=mask
-    )
-    if actual is None or expected is None:
-        pytest.skip("this GPU declines the block kernel")
-    assert mx.array_equal(actual, expected).item()
-
-
-@_RAGGED_SDPA_ONLY
-def test_block_declines_mixed_plans_and_rejected_pipeline(monkeypatch):
-    q = mx.zeros((1, 16, 4, 128), mx.bfloat16)
-    k = v = mx.zeros((1, 4, 4100, 128), mx.bfloat16)
-    for padding in (mx.array([0, 1]), mx.array([0.0]), mx.array([0], mx.int64)):
-        assert (
-            attention_verifier.decode_attention_block(
-                q, k, v, scale=1, mask=None, left_padding=padding
-            )
-            is None
-        )
-    monkeypatch.setattr(
-        attention_verifier, "vector_plan", lambda n, *_: ("two_pass", 64 + n % 2 * 64)
-    )
-    assert (
-        attention_verifier.decode_attention_block(q, k, v, scale=1, mask=None) is None
-    )
-    monkeypatch.setattr(attention_verifier, "vector_plan", lambda *_: ("two_pass", 64))
-    launches = []
-
-    def reject(**kwargs):
-        launches.append(True)
-        raise ValueError("unsupported threadgroup size")
-
-    monkeypatch.setattr(attention_verifier, "_block_kernel", lambda: reject)
-    monkeypatch.setattr(attention_verifier, "LAUNCHABLE", {})
-    for _ in range(2):
-        assert (
-            attention_verifier.decode_attention_block(q, k, v, scale=1, mask=None)
-            is None
-        )
-    assert len(launches) == 1
 
 
 def _assert_allclose(actual, expected, atol=1e-5, rtol=1e-5):

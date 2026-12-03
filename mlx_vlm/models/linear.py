@@ -7,7 +7,7 @@ from functools import lru_cache
 import mlx.core as mx
 import mlx.nn as nn
 
-from .quantized import _BLOCK_POSITION, _BLOCK_STORE, _nvfp4_kernel, native_nvfp4_block
+from .quantized import _BLOCK_POSITION, _BLOCK_STORE, _nvfp4_kernel
 
 DECODE_BLOCK_SIZE = 8
 
@@ -52,9 +52,6 @@ def _dense_kernel():
 def native_block_linear(layer, x):
     """Share dense/NVFP4 weights across positions without switching to GEMM."""
     from ..quantization.nvfp4 import ScaledQuantizedLinear
-
-    if type(layer) in (nn.QuantizedLinear, nn.QuantizedEmbedding):
-        return native_nvfp4_block(layer, x)
 
     if (
         type(layer) not in (nn.Linear, ScaledQuantizedLinear)
@@ -114,7 +111,7 @@ def native_block_linear(layer, x):
     output = kernel(
         inputs=inputs,
         template=[
-            ("T", inputs[0].dtype),
+            ("T", x.dtype),
             ("O", dtype),
             ("K", k),
             ("N", n),

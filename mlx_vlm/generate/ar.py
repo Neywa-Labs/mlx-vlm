@@ -1695,7 +1695,6 @@ class SpeculativeGenerationBatch:
         """Detach one speculative row without replaying its prompt or tokens."""
         if not self.can_extend:
             raise ValueError("This speculative decoder cannot extract individual rows")
-        self._prepare_batch_change()
         self._ensure_batch_state()
         index = self._all_uids.index(uid)
         row = copy.copy(self)
@@ -1725,7 +1724,6 @@ class SpeculativeGenerationBatch:
             self.__dict__.update(other.__dict__)
             return
         if self.can_extend and other.can_extend:
-            self._prepare_batch_change()
             self._ensure_batch_state()
             other._ensure_batch_state()
             self._batch_state.extend(other._batch_state)
@@ -1772,27 +1770,9 @@ class SpeculativeGenerationBatch:
         )
         self.hidden = self.shared_kv_states = self.prompt_tokens = None
 
-    def _prepare_batch_change(self):
-        if (
-            self.draft_kind != "mtp"
-            or not self.greedy_sampling
-            or self._pending_first
-            or any(self.thinking_budget_criteria)
-        ):
-            return
-        self._ensure_batch_state()
-        tokens = self._batch_state.advance(self._num_tokens)
-        if tokens is not None:
-            # Ordinary decoding computes the next token before merging or
-            # filtering rows. Preserve that arithmetic and emit it next time.
-            self.first_tokens = mx.array([row[0] for row in tokens], self.token_dtype)
-            self._pending_first = list(range(len(self._all_uids)))
-
     def _prune_batch_state(self):
         keep = [i for i, row in enumerate(self._batch_rows) if not self._finished[row]]
         if len(keep) != len(self._batch_rows):
-            if keep:
-                self._prepare_batch_change()
             if self._batch_state is not None:
                 self._batch_state.filter(keep)
             elif keep:
@@ -1843,16 +1823,10 @@ class SpeculativeGenerationBatch:
             self._ensure_batch_state()
             rows = self._batch_rows[:]
             budgets = [self.max_tokens[row] - self._num_tokens[row] for row in rows]
-            options = (
-                {"stop_criteria": self.stop_criteria}
-                if self.draft_kind == "mtp"
-                else {}
-            )
             emitted = self._batch_state.step(
                 budgets,
                 [self._num_tokens[row] for row in rows],
                 self.thinking_budget_criteria,
-                **options,
             )
             for position in range(max(map(len, emitted))):
                 tokens = [None] * len(self._all_uids)
