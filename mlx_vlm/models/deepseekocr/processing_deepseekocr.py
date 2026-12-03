@@ -2,7 +2,6 @@
 From https://github.com/deepseek-ai/DeepSeek-VL2
 """
 
-import json
 import math
 from dataclasses import dataclass
 from typing import Dict, List, Literal, Optional, Tuple
@@ -12,7 +11,6 @@ import numpy as np
 from PIL import Image, ImageOps
 from transformers import LlamaTokenizerFast
 from transformers.processing_utils import ProcessorMixin
-from transformers.utils.hub import cached_file
 
 _LEGACY_CHAT_TEMPLATE = (
     "{% for message in messages %}"
@@ -160,6 +158,9 @@ class ImageTransform:
 class DeepseekOCRProcessor(ProcessorMixin):
     tokenizer_class = ("LlamaTokenizer", "LlamaTokenizerFast")
     attributes = ["tokenizer"]
+    base_size = 1024
+    image_size = 640
+    cropping = True
 
     def __init__(
         self,
@@ -183,10 +184,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         **kwargs,
     ):
         self.candidate_resolutions = candidate_resolutions
-        # Checkpoint defaults for __call__ (e.g. Unlimited-SVG: 2048, no crops).
-        self.base_size = base_size
-        self.image_size = image_size
-        self.cropping = cropping
+        self.base_size, self.image_size, self.cropping = self._resolve_preprocessing(
+            base_size, image_size, cropping
+        )
         self.patch_size = patch_size
         self.image_mean = image_mean
         self.image_std = image_std
@@ -249,41 +249,17 @@ class DeepseekOCRProcessor(ProcessorMixin):
     def default_chat_template(self):
         return "{{ messages | map(attribute='content') | join(' ') }}"
 
-    @classmethod
-    def get_processor_dict(cls, pretrained_model_name_or_path, **kwargs):
-        settings, processor_kwargs = super().get_processor_dict(
-            pretrained_model_name_or_path, **kwargs
-        )
-        # Unlimited-SVG omits its 2048px preprocessing settings from processor_config.json.
-        config_path = cached_file(
-            pretrained_model_name_or_path,
-            "config.json",
-            _raise_exceptions_for_missing_entries=False,
-            **kwargs,
-        )
-        if config_path:
-            with open(config_path, encoding="utf-8") as f:
-                architectures = json.load(f).get("architectures") or ()
-            if "UnlimitedSVGForCausalLM" in architectures:
-                for key, value in (
-                    ("base_size", 2048),
-                    ("image_size", 2048),
-                    ("cropping", False),
-                ):
-                    if settings.get(key) is None:
-                        settings[key] = value
-        return settings, processor_kwargs
-
-    def to_dict(self):
-        output = super().to_dict()
-        # ProcessorMixin filters constructor fields inherited via **kwargs.
-        for key in ("base_size", "image_size", "cropping"):
-            value = getattr(self, key)
-            if value is None:
-                output.pop(key, None)
-            else:
-                output[key] = value
-        return output
+    def _resolve_preprocessing(self, base_size, image_size, cropping):
+        """Apply per-call overrides without changing the saved processor settings."""
+        base_size = self.base_size if base_size is None else base_size
+        image_size = self.image_size if image_size is None else image_size
+        cropping = self.cropping if cropping is None else cropping
+        for name, value in (("base_size", base_size), ("image_size", image_size)):
+            if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+                raise ValueError(f"{name} must be a positive integer, got {value!r}")
+        if not isinstance(cropping, bool):
+            raise ValueError(f"cropping must be a bool, got {cropping!r}")
+        return base_size, image_size, cropping
 
     @property
     def bos_id(self):
@@ -315,9 +291,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
         prompt: str = None,
         images: List[Image.Image] = None,
         inference_mode: bool = True,
-        base_size: int = 1024,
-        image_size: int = 640,
-        cropping: bool = True,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
     ):
 
         sft_format = prompt
@@ -395,21 +371,19 @@ class DeepseekOCRProcessor(ProcessorMixin):
         self,
         conversation: str,
         images: List[Image.Image],
-        base_size: int = 1024,
-        image_size: int = 640,
-        cropping: bool = True,
+        base_size: Optional[int] = None,
+        image_size: Optional[int] = None,
+        cropping: Optional[bool] = None,
     ):
-
-        patch_size = 16
-        downsample_ratio = 4
+        base_size, image_size, cropping = self._resolve_preprocessing(
+            base_size, image_size, cropping
+        )
+        patch_size = self.patch_size
+        downsample_ratio = self.downsample_ratio
+        num_queries = math.ceil((image_size // patch_size) / downsample_ratio)
+        num_queries_base = math.ceil((base_size // patch_size) / downsample_ratio)
+        # Estimate non-padding visual features, excluding row/view separators.
         valid_img_tokens = 0
-        ratio = 1
-
-        image_draw = images[0].copy()
-
-        w, h = image_draw.size
-
-        ratio = 1 - ((max(w, h) - min(w, h)) / (max(w, h)))
 
         """Tokenize text with <image> tags."""
         assert conversation.count(self.image_token) == len(
@@ -421,7 +395,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
         tokenized_str = []
         images_spatial_crop = []
         for text_sep, image in zip(text_splits, images):
-
+            ratio = min(image.size) / max(image.size)
             tokenized_sep = self.encode(text_sep, bos=False, eos=False)
             tokenized_str += tokenized_sep
             images_seq_mask += [False] * len(tokenized_sep)
@@ -441,12 +415,7 @@ class DeepseekOCRProcessor(ProcessorMixin):
                     color=tuple(int(x * 255) for x in self.image_transform.mean),
                 )
 
-                if base_size == 1024:
-                    valid_img_tokens += int(256 * ratio)
-                elif base_size == 1280:
-                    valid_img_tokens += int(400 * ratio)
-                elif base_size == 640:
-                    valid_img_tokens += int(100 * ratio)
+                valid_img_tokens += int(num_queries_base**2 * ratio)
 
                 images_list.append(
                     self.image_transform(global_view).astype(mx.bfloat16)
@@ -458,19 +427,11 @@ class DeepseekOCRProcessor(ProcessorMixin):
 
                 if width_crop_num > 1 or height_crop_num > 1:
                     """process the local views"""
-
+                    valid_img_tokens += len(images_crop_raw) * num_queries**2
                     for i in range(len(images_crop_raw)):
                         images_crop_list.append(
                             self.image_transform(images_crop_raw[i]).astype(mx.bfloat16)
                         )
-
-                if image_size == 640:
-                    valid_img_tokens += len(images_crop_list) * 100
-
-                num_queries = math.ceil((image_size // patch_size) / downsample_ratio)
-                num_queries_base = math.ceil(
-                    (base_size // patch_size) / downsample_ratio
-                )
 
                 """add image tokens"""
 
@@ -502,22 +463,15 @@ class DeepseekOCRProcessor(ProcessorMixin):
                     self.image_transform(global_view).astype(mx.bfloat16)
                 )
 
-                if base_size == 1024:
-                    valid_img_tokens += int(256 * ratio)
-                elif base_size == 1280:
-                    valid_img_tokens += int(400 * ratio)
-                elif base_size == 640:
-                    valid_img_tokens += int(100 * 1)
-                elif base_size == 512:
-                    valid_img_tokens += int(64 * 1)
+                valid_img_tokens += int(
+                    num_queries**2 * (1 if image_size <= 640 else ratio)
+                )
 
                 width_crop_num, height_crop_num = 1, 1
 
                 images_spatial_crop.append([width_crop_num, height_crop_num])
 
                 """add image tokens"""
-                num_queries = math.ceil((image_size // patch_size) / downsample_ratio)
-
                 tokenized_image = (
                     [self.image_token_id] * num_queries + [self.image_token_id]
                 ) * num_queries
@@ -587,16 +541,9 @@ class DeepseekOCRProcessor(ProcessorMixin):
                 - input_ids (mx.array): [batch_size, N + image tokens]
                 - images (mx.array): [n_images, 3, H, W]
                 - image_id (int): the id of the image token
-                - num_image_tokens (List[int]): the number of image tokens
+                - num_image_tokens (int): estimated non-padding visual features,
+                  excluding row and view separators
         """
-        # Explicit arguments win, then processor_config.json, then DeepSeek-OCR.
-        if image_size is None:
-            image_size = getattr(self, "image_size", None) or 640
-        if base_size is None:
-            base_size = getattr(self, "base_size", None) or 1024
-        if cropping is None:
-            cropping = getattr(self, "cropping", None) is not False
-
         # Handle batched inputs (list of prompts with list of images)
         if isinstance(text, list):
             if images is None:

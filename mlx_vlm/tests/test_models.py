@@ -6744,7 +6744,18 @@ def test_deepseek_ocr_clip_norm_default():
                 "model_type": "deepseek_vl_v2",
                 "architectures": ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
             },
-            "deepseekocr",
+            "unlimited_svg",
+        ),
+        (
+            {
+                "model_type": "deepseekocr",
+                "architectures": ["UnlimitedSVGForCausalLM"],
+            },
+            "unlimited_svg",
+        ),
+        (
+            {"model_type": "unlimited_svg"},
+            "unlimited_svg",
         ),
         (
             {
@@ -6766,6 +6777,11 @@ def test_get_model_and_args_routes_deepseekocr_and_unlimited_svg(config, expecte
     model_class, model_type = get_model_and_args(config)
     assert model_type == expected
     assert model_class.__name__ == f"mlx_vlm.models.{expected}"
+    if expected == "unlimited_svg":
+        from mlx_vlm.models import deepseekocr
+
+        assert model_class.Model is deepseekocr.Model
+        assert model_class.ModelConfig is deepseekocr.ModelConfig
 
 
 def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
@@ -6796,6 +6812,8 @@ def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
     proc.image_token_id = 128815
     proc.ignore_id = -100
     proc.image_transform = ImageTransform()
+    proc.patch_size = 16
+    proc.downsample_ratio = 4
 
     img = Image.new("RGB", (64, 64), (127, 127, 127))
     out_plain = proc.process_one(
