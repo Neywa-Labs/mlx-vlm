@@ -4491,6 +4491,106 @@ def test_wide_quantized_verifier(batch, length, bits):
     )
 
 
+@parametrize(
+    "in_features,out_features,length,bits,bias,dtype",
+    [
+        (2560, 1, 4, 8, False, mx.bfloat16),
+        (10240, 4, 2, 8, False, mx.bfloat16),
+        (10240, 4, 6, 4, True, mx.float16),
+        (1024, 7, 8, 5, False, mx.bfloat16),
+        (1024, 8, 4, 8, False, mx.bfloat16),
+        (10240, 320, 4, 8, True, mx.bfloat16),
+        (2560, 320, 9, 4, False, mx.bfloat16),
+        (1024, 1016, 4, 8, False, mx.bfloat16),
+        (1024, 1024, 4, 8, False, mx.bfloat16),
+    ],
+)
+def test_narrow_quantized_verifier_parity(
+    in_features, out_features, length, bits, bias, dtype
+):
+    mx.random.seed(44 + in_features + out_features + length + bits)
+    linear = nn.QuantizedLinear(
+        in_features, out_features, bias=bias, group_size=64, bits=bits
+    )
+    linear.scales = linear.scales.astype(dtype)
+    if linear.biases is not None:
+        linear.biases = linear.biases.astype(dtype)
+    if bias:
+        linear.bias = linear.bias.astype(dtype)
+    # Use non-contiguous inputs to verify contiguous slicing and stride handling.
+    inputs = mx.swapaxes(
+        mx.random.normal((length, 1, in_features)).astype(dtype), 0, 1
+    )
+    expected = mx.concatenate(
+        [linear(mx.contiguous(inputs[:, i : i + 1])) for i in range(length)],
+        axis=1,
+    )
+    actual = verifier_linear._target_verify_linear(linear, inputs)
+    equal(actual, expected)
+
+
+def test_narrow_quantized_verifier_dispatch(monkeypatch):
+    calls = []
+    orig_opt = verifier_linear._target_verify_optimized_affine_linear
+    orig_sg = verifier_linear._target_verify_singleton_quantized_linear
+
+    def spy_opt(linear, x):
+        calls.append("opt")
+        return orig_opt(linear, x)
+
+    def spy_sg(linear, x):
+        calls.append("sg")
+        return orig_sg(linear, x)
+
+    monkeypatch.setattr(
+        verifier_linear, "_target_verify_optimized_affine_linear", spy_opt
+    )
+    monkeypatch.setattr(
+        verifier_linear, "_target_verify_singleton_quantized_linear", spy_sg
+    )
+
+    # N < 8 on B=1, T<=8 skips both opt and sg -> timewise native qmv.
+    lin_n4 = bf16_parameters(
+        nn.QuantizedLinear(2560, 4, bias=False, group_size=64, bits=8)
+    )
+    verifier_linear._target_verify_linear(
+        lin_n4, mx.zeros((1, 4, 2560), dtype=mx.bfloat16)
+    )
+    assert calls == []
+
+    # 8 <= N < 1024 and weight <= 4 MiB on B=1, T<=8 skips opt -> sg.
+    lin_n320 = bf16_parameters(
+        nn.QuantizedLinear(10240, 320, bias=False, group_size=64, bits=8)
+    )
+    verifier_linear._target_verify_linear(
+        lin_n320, mx.zeros((1, 4, 10240), dtype=mx.bfloat16)
+    )
+    assert calls == ["sg"]
+
+    # B > 1 and T > 8 keep existing optimized_affine_linear dispatch.
+    calls.clear()
+    verifier_linear._target_verify_linear(
+        lin_n320, mx.zeros((2, 4, 10240), dtype=mx.bfloat16)
+    )
+    assert calls == ["opt"]
+
+    calls.clear()
+    verifier_linear._target_verify_linear(
+        lin_n320, mx.zeros((1, 9, 10240), dtype=mx.bfloat16)
+    )
+    assert calls == ["opt"]
+
+    # Weight > 4 MiB keeps optimized_affine_linear even when N < 1024.
+    calls.clear()
+    lin_heavy = bf16_parameters(
+        nn.QuantizedLinear(10240, 640, bias=False, group_size=64, bits=8)
+    )
+    verifier_linear._target_verify_linear(
+        lin_heavy, mx.zeros((1, 4, 10240), dtype=mx.bfloat16)
+    )
+    assert calls == ["opt"]
+
+
 @parametrize("batch,length", [(1, 1), (1, 3), (2, 3)])
 @parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
 def test_scaled_quantized_verifier(batch, length, dtype):
