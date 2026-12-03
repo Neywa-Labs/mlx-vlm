@@ -49,6 +49,7 @@ from mlx_vlm.utils import (
     load_config,
     load_model,
     sharded_load,
+    update_module_configs,
 )
 
 
@@ -6782,6 +6783,22 @@ def test_get_model_and_args_routes_deepseekocr_and_unlimited_svg(config, expecte
 
         assert model_class.Model is deepseekocr.Model
         assert model_class.ModelConfig is deepseekocr.ModelConfig
+        assert model_class.LanguageModel is deepseekocr.LanguageModel
+        assert model_class.VisionModel is deepseekocr.VisionModel
+        config.update(
+            text_config={"vocab_size": 256},
+            vision_config={"model_type": "vision"},
+            projector_config={"n_embed": 128},
+        )
+        model_config = update_module_configs(
+            model_class.ModelConfig.from_dict(config),
+            model_class,
+            config,
+            ["text", "vision", "perceiver", "projector", "audio"],
+        )
+        assert model_config.text_config.vocab_size == 256
+        assert model_config.vision_config.model_type == "vision"
+        assert model_config.projector_config.n_embed == 128
 
 
 def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
