@@ -658,6 +658,16 @@ class MTPBatch:
         self.configured_block_size = int(
             getattr(draft.config, "block_size", self.block_size)
         )
+        if (
+            len(bonus) > 1
+            and greedy
+            and block_size is None
+            and getattr(draft.config, "runtime_block_size", None) is None
+        ):
+            self.block_size = min(
+                self.block_size,
+                getattr(draft, "default_batched_greedy_block_size", self.block_size),
+            )
         self.positioned = _sampler_supports_positioned_target(sampler)
         self.rope_deltas = rope_deltas
         _, positions = _mtp_cache_positions(cache, len(bonus))
@@ -672,6 +682,9 @@ class MTPBatch:
             # replaces the request's mutable caches, seeds and counters.
             row_draft = copy(draft)
             row_draft.reset(model)
+            limit_heads = getattr(row_draft, "limit_draft_heads", None)
+            if greedy and callable(limit_heads):
+                limit_heads(self.block_size - 1)
             rng = _SpeculativeSamplerRNG(
                 row_draft, enabled=not greedy and not self.positioned
             )
@@ -830,6 +843,11 @@ class MTPBatch:
                 # Keep the batched ceiling as requests finish. Growing the
                 # block again can spend more work than the accepted tail saves.
                 self.block_size = ceiling
+        if self.greedy:
+            for row in self.rows:
+                limit_heads = getattr(row.draft, "limit_draft_heads", None)
+                if callable(limit_heads):
+                    limit_heads(ceiling - 1)
         block_size = min(
             _mtp_next_block_size(
                 row.draft, ceiling, self.configured_block_size, min(budgets) + 1

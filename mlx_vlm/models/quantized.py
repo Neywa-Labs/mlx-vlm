@@ -103,6 +103,57 @@ def _nvfp4_kernel():
 
 
 @lru_cache(maxsize=1)
+def _nvfp4_batch_kernel():
+    # Decode one four-weight group at a time. Keeping the whole 16-weight
+    # group live for several output rows and vectors increases register use.
+    # The dot, scaled accumulation, and final lane reduction are unchanged.
+    return mx.fast.metal_kernel(
+        name="nvfp4_verify_interleaved_qmv",
+        input_names=["x", "weight", "scales"],
+        output_names=["out"],
+        source=_BLOCK_POSITION + r"""
+        for (int g = kl; g < K / 16; g += L) {
+            float acc[R * V] = {0};
+            #pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float4 decoded[R];
+                #pragma unroll
+                for (int rr = 0; rr < R; ++rr) {
+                    int wr = min(row + rr, N - 1);
+                    ushort packed = ((const device ushort*)weight)[
+                        wr * (K / 4) + g * 4 + j];
+                    ushort4 codes = (ushort4(packed) >> ushort4(0, 4, 8, 12)) &
+                        ushort(15);
+                    ushort4 bits = ((codes & ushort(8)) << 12) |
+                        ((codes & ushort(7)) << 9);
+                    decoded[rr] = float4(as_type<half4>(bits) * half(16384));
+                }
+                #pragma unroll
+                for (int v = 0; v < V; ++v) {
+                    float4 a = float4(((const device vec<T, 4>*)x)[
+                        min(first + v, M - 1) * (K / 4) + g * 4 + j]);
+                    #pragma unroll
+                    for (int rr = 0; rr < R; ++rr)
+                        acc[rr * V + v] += dot(decoded[rr], a);
+                }
+            }
+            #pragma unroll
+            for (int rr = 0; rr < R; ++rr) {
+                uchar bits = scales[min(row + rr, N - 1) * (K / 16) + g];
+                // E4M3 scales are exact in FP16, including subnormals.
+                ushort encoded = ushort(((bits & 128) << 8) | ((bits & 127) << 7));
+                float scale = float(as_type<half>(encoded) * half(256));
+                if ((bits & 127) == 127) scale = NAN;
+                #pragma unroll
+                for (int v = 0; v < V; ++v)
+                    result[rr * V + v] += scale * acc[rr * V + v];
+            }
+        }
+        """ + _BLOCK_STORE,
+    )
+
+
+@lru_cache(maxsize=1)
 def _affine_kernel():
     # The reduction follows MLX's qmv_wide_impl. As in
     # Mistral Large 4's verifier, vector tiles revisit the same output rows.
@@ -190,8 +241,13 @@ def native_nvfp4_block(layer, x):
     # Keep the native five-vector tile for B=5; other batches use up to four.
     vectors = min(batch * length, 5 if batch == 5 else 4)
     groups, lanes = 2, 32 if batch == 1 else 16
-    rows = groups * (32 // lanes)
-    result = _nvfp4_kernel()(
+    row_tile = 1
+    kernel = _nvfp4_kernel()
+    if batch > 1 and outputs >= 2048:
+        vectors, groups, row_tile = min(batch * length, 8), 4, 2
+        kernel = _nvfp4_batch_kernel()
+    rows = groups * (32 // lanes) * row_tile
+    result = kernel(
         inputs=[x, layer.weight, layer.scales],
         template=[
             ("T", x.dtype),
@@ -202,7 +258,7 @@ def native_nvfp4_block(layer, x):
             ("V", vectors),
             ("SG", groups),
             ("L", lanes),
-            ("R", 1),
+            ("R", row_tile),
             ("SINGLE", batch == 1),
             ("QUANTIZED", True),
         ],

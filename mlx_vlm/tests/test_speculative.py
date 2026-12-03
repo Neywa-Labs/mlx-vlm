@@ -2311,7 +2311,10 @@ def test_native_block_projection(dtype, batch, length, kind):
     "batch,length",
     [(1, 3), (2, 4), (3, 3), (4, 4), (5, 5), (6, 4), (7, 3), (8, 4), (8, 8)],
 )
-@parametrize("dims,outputs", [(512, 640), (2048, 512), (2048, 8192), (8192, 2048)])
+@parametrize(
+    "dims,outputs",
+    [(512, 640), (512, 2049), (2048, 512), (2048, 8192), (8192, 2048)],
+)
 def test_native_nvfp4_block(dtype, batch, length, dims, outputs):
     from mlx_vlm.models.quantized import native_nvfp4_block
 
@@ -6142,6 +6145,56 @@ def test_granite_docling_mtp_shared_commit_preserves_request_caches(
                         atol=0.03 if dtype == mx.bfloat16 else 1e-5,
                     ).item()
         assert drafts[0]._sequences[0].cache[0] is not drafts[1]._sequences[0].cache[0]
+
+
+@parametrize("depth", [1, 2])
+@parametrize("prefill", [False, True])
+def test_granite_docling_mtp_head_limit_preserves_proposals(depth, prefill):
+    from copy import copy
+
+    target, shared = granite_docling_target_and_drafter()
+    drafts = [copy(shared), copy(shared)]
+    greedy = lambda logits: mx.argmax(logits, axis=-1)
+    for draft in drafts:
+        draft.reset(target)
+    drafts[1].limit_draft_heads(depth)
+    hidden = mx.random.normal((1, 8, 32))
+    tokens = mx.array([[1, 2, 3, 4, 5, 6, 7, 8]])
+    if prefill:
+        for draft in drafts:
+            draft.prefill_from_target_hidden(tokens, hidden, 9, greedy, greedy=True)
+    for step in range(3):
+        proposals = [
+            draft.draft_block(
+                9 + step,
+                hidden[:, -1:],
+                None,
+                4 if draft is drafts[0] else depth + 1,
+                greedy,
+                greedy=True,
+            )
+            for draft in drafts
+        ]
+        equal(proposals[0][:, :depth], proposals[1], atol=0, rtol=0)
+        accepted = step % (depth + 1)
+        values = proposals[0][0, :accepted].tolist() + [10 + step]
+        verified = mx.random.normal((1, depth + 1, 32))
+        for draft, proposed in zip(drafts, proposals):
+            draft.accept_verified_tokens(
+                verified, proposed, accepted, values, greedy, greedy=True
+            )
+        limited = drafts[1]._sequences[0]
+        reference = drafts[0]._sequences[0]
+        equal(limited.draft_tokens, reference.draft_tokens[:, :depth], atol=0, rtol=0)
+        for actual, expected in zip(limited.cache[:depth], reference.cache[:depth]):
+            assert actual.offset == expected.offset
+            equal(actual.state, expected.state, atol=0, rtol=0)
+        assert all(cache.offset == 0 for cache in limited.cache[depth:])
+    # A ceiling can shrink but cannot grow without rebuilding omitted history.
+    drafts[1].limit_draft_heads(3)
+    assert drafts[1]._head_limit == depth
+    drafts[1].reset(target)
+    assert drafts[1]._head_limit == 3
 
 
 def test_granite_docling_mtp_load_and_split(tmp_path):

@@ -124,6 +124,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
             for _ in range(text_config.num_mtp_layers)
         ]
         self._sequences: List[_Sequence] = []
+        self._head_limit = len(self.layers)
 
     def validate_target_compatibility(self, target_model) -> None:
         lm = getattr(target_model, "language_model", target_model)
@@ -166,8 +167,18 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
 
     def reset(self, target_model) -> list:
         super().reset(target_model)
+        self._head_limit = len(self.layers)
         self._sequences = [self._new_sequence()]
         return self._sequences[0].cache
+
+    def limit_draft_heads(self, count):
+        """Permanently cap this request's chain at its decoding ceiling.
+
+        Later heads cannot affect earlier ones. Once the batch fixes its
+        ceiling, their cache updates and projections will never be consumed.
+        Reset restores the full chain for the next request.
+        """
+        self._head_limit = min(self._head_limit, max(1, count))
 
     def draft_eval_state(self):
         return [
@@ -194,7 +205,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
         rows = hidden.astype(token_embed.dtype)
         draft_tokens: List[mx.array] = []
         draft_rows = None  # Rows that the head before wrote on its draft positions
-        for k, head in enumerate(self.layers):
+        for k, head in enumerate(self.layers[: self._head_limit]):
             if k == 0:
                 rows = head.predict(token_embed, rows, seq.cache[k])
                 draft_tokens.append(self._sample(rows[:, -1:], sampler, greedy))
@@ -313,8 +324,12 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
         if (
             len(drafts) < 2
             or not all(new_tokens)
+            or len({draft._head_limit for draft in drafts}) != 1
             or any(
-                any(value is None for value in draft._sequences[0].pending[1:])
+                any(
+                    value is None
+                    for value in draft._sequences[0].pending[1 : draft._head_limit]
+                )
                 for draft in drafts
             )
         ):
@@ -344,7 +359,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
         ]
         proposals = [[] for _ in drafts]
         draft_rows = [None] * len(drafts)
-        for k, head in enumerate(self.layers):
+        for k, head in enumerate(self.layers[: drafts[0]._head_limit]):
             inputs, states = [], []
             drafting = []
             for i, sequence in enumerate(sequences):
@@ -422,7 +437,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
 
         # The longest draft that every sequence has. It is shorter than the
         # chain only when a prompt is shorter than the chain.
-        depth = min(max(block_size - 1, 1), len(self.layers))
+        depth = min(max(block_size - 1, 1), self._head_limit)
         rows = []
         for i, seq in enumerate(self._sequences):
             if seq.draft_tokens is None:
@@ -434,7 +449,7 @@ class GraniteDoclingMTPDraftModel(AutoregressiveMTPDraftModel):
             rows.append(seq.draft_tokens)
             seq.draft_tokens = None
             # A smaller block needs fewer draft tokens from the next commit.
-            seq.draft_depth = min(max(block_size - 1, 1), len(self.layers))
+            seq.draft_depth = min(max(block_size - 1, 1), self._head_limit)
         self._draft_round += 1
         return mx.concatenate([row[:, :depth] for row in rows]).astype(token_dtype)
 
