@@ -91,6 +91,10 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
     def make_cache(self) -> List[QSAKVCache]:
         return [QSAKVCache() for _ in self.layers]
 
+    def prefill_chunk(self, shifted_tokens: mx.array, hidden: mx.array):
+        self._forward_tokens(shifted_tokens, hidden, shifted_tokens.dtype)
+        return self.draft_eval_state()
+
     def _target_hidden(self, hidden: mx.array) -> mx.array:
         expected = self.args.hc_count * self.args.hidden_size
         if hidden.ndim == 4:
