@@ -3315,6 +3315,8 @@ def test_bundled_qwen_mtp_kind_and_standalone_loading(tmp_path, type_key, model_
         ("glm_moe_dsa", "glm_moe_dsa"),
         ("qwen4_exp", "qwen4_exp"),
         ("qwen4_exp", "qwen4_exp_text"),
+        ("qwen4_exp", "qwen4_moe"),
+        ("qwen4_exp", "qwen4_moe_text"),
         ("inkling", "inkling"),
         ("inkling", "inkling_mm_model"),
     ],
@@ -3445,6 +3447,36 @@ def test_load_registered_native_drafter(
     standalone, standalone_kind = load_drafter(str(output))
     assert standalone_kind == kind
     equal(actual, dict(tree_flatten(standalone.parameters())))
+
+
+def test_qwen4_moe_native_mtp_matches_greedy_generation(tmp_path):
+    mx.random.seed(7)
+    config = deepcopy(model_case("qwen4_moe_text")["config"])
+    target_arch = module("models.qwen4_moe_text")
+    target = target_arch.Model(target_arch.ModelConfig.from_dict(config))
+    draft_arch = module("speculative.drafters.qwen4_exp_mtp")
+    reference = draft_arch.Model(
+        draft_arch.ModelConfig.from_dict({"text_config": config})
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        {f"mtp.{key}": value for key, value in tree_flatten(reference.parameters())},
+    )
+    draft, kind = load_drafter(str(tmp_path))
+    target.eval()
+    draft.eval()
+    ids = mx.array([[1, 3, 4, 5, 6, 7]])
+    options = dict(max_tokens=16, temperature=0, prefill_step_size=None)
+    expected = [token for token, _ in generate_step(ids, target, None, None, **options)]
+    actual = [
+        token
+        for token, _ in generate_step(
+            ids, target, None, None, draft_model=draft, draft_kind=kind, **options
+        )
+    ]
+    assert actual == expected
+    assert draft.draft_lens
 
 
 @parametrize("prefix", ["mtp.", "language_model.mtp.", "model.mtp."])
