@@ -46,6 +46,11 @@ class Model(nn.Module):
         self.config = config
 
         # Text
+        if not getattr(config, "tie_word_embeddings", True) or not getattr(
+            config.text_config, "tie_word_embeddings", True
+        ):
+            config.tie_word_embeddings = False
+            config.text_config.tie_word_embeddings = False
         self.language_model = LanguageModel(config.text_config)
         self.vocab_size = config.text_config.vocab_size
 
@@ -274,7 +279,14 @@ class Model(nn.Module):
             else:
                 new_key = k
 
-            if new_key.startswith("language_model.") and not new_key.startswith(
+            if new_key.startswith("lm_head.") or new_key.startswith(
+                "language_model.lm_head."
+            ):
+                if self.language_model.tie_word_embeddings:
+                    continue
+                if new_key.startswith("lm_head."):
+                    new_key = "language_model." + new_key
+            elif new_key.startswith("language_model.") and not new_key.startswith(
                 "language_model.model."
             ):
                 rest = new_key[len("language_model.") :]
