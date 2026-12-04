@@ -165,6 +165,10 @@ def _has_non_empty_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def _has_non_empty_media_reference(value: Any) -> bool:
+    return bool(value.strip()) if isinstance(value, str) else bool(value)
+
+
 def _content_has_effective_input(content: Any) -> bool:
     if _has_non_empty_text(content):
         return True
@@ -190,6 +194,9 @@ def _content_has_effective_input(content: Any) -> bool:
                 input_audio = item.get("input_audio")
                 if isinstance(input_audio, dict) and input_audio.get("data"):
                     return True
+            elif item_type in ("input_video", "video_url", "video"):
+                if _has_non_empty_media_reference(_extract_video_reference(item)):
+                    return True
             elif _content_has_effective_input(item.get("content")):
                 return True
         return False
@@ -211,8 +218,12 @@ def _message_has_effective_input(message: Any) -> bool:
     )
 
 
-def _ensure_effective_input(messages, *, images=None, audio=None):
-    if any(image for image in (images or [])) or any(item for item in (audio or [])):
+def _ensure_effective_input(messages, *, images=None, audio=None, videos=None):
+    if (
+        any(image for image in (images or []))
+        or any(item for item in (audio or []))
+        or any(_has_non_empty_media_reference(video) for video in (videos or []))
+    ):
         return
     if any(_message_has_effective_input(message) for message in messages or []):
         return
@@ -2167,7 +2178,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             audio.append(_decode_input_audio_data(item["input_audio"]))
                         elif item_type in ("input_video", "video_url", "video"):
                             video = _extract_video_reference(item)
-                            if video:
+                            if _has_non_empty_media_reference(video):
                                 videos.append(video)
             processed_messages.append(
                 _chat_message_to_prompt(message.model_dump(exclude_none=True))
@@ -2181,7 +2192,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         )
 
         _normalize_instruction_messages(processed_messages)
-        _ensure_effective_input(processed_messages, images=images, audio=audio)
+        _ensure_effective_input(
+            processed_messages, images=images, audio=audio, videos=videos
+        )
 
         processed_messages, tools, tool_choice = _prepare_chat_tool_choice(
             processed_messages,
