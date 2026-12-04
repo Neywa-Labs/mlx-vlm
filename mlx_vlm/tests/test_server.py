@@ -12126,6 +12126,22 @@ def test_responses_emit_real_prefill_progress_before_first_token(client):
     assert events[-1]["response"]["usage"]["output_tokens"] == 1
 
 
+def test_chat_stream_failure_reports_an_openai_error_object(client):
+    def failing_tokens():
+        yield _token("Hel")
+        raise RuntimeError("generation exploded")
+
+    events = _data(_stream_response(client, failing_tokens()))
+
+    assert events[-1] == {
+        "error": {
+            "message": "generation exploded",
+            "type": "server_error",
+            "code": "server_error",
+        }
+    }
+
+
 @pytest.mark.parametrize("dual_encoder", [False, True])
 @pytest.mark.parametrize("output_kind", ["image", "text", "both"])
 def test_image_embedding_forward(monkeypatch, tmp_path, dual_encoder, output_kind):
