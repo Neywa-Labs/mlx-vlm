@@ -18,7 +18,12 @@ import pytest
 from mlx.utils import tree_flatten
 
 import mlx_vlm.speculative.utils as speculative
-from mlx_vlm.generate.ar import BatchGenerator, _make_cache, generate_step
+from mlx_vlm.generate.ar import (
+    BatchGenerator,
+    PromptProcessingBatch,
+    _make_cache,
+    generate_step,
+)
 from mlx_vlm.models import fast_ops
 from mlx_vlm.models import quantized_verifier as quantized
 from mlx_vlm.models.base import InputEmbeddingsFeatures, LanguageModelOutput
@@ -4084,6 +4089,170 @@ def test_qwen3_5_cancelled_prefill_row_preserves_survivor_output(chunk_size):
     actual = model(mx.array([[5]]), cache=cache)
     expected = model(mx.array([[5]]), cache=singleton_cache)
     assert mx.array_equal(actual, expected).item()
+
+
+def test_qwen3_5_cancelling_last_right_padded_row_finalizes_survivor():
+    lm, _ = language("qwen")
+    prompts = [[1, 2, 3], [5, 6, 7, 8, 9]]
+    batch = PromptProcessingBatch(
+        model=lm,
+        uids=[0, 1],
+        input_ids=prompts,
+        max_tokens=[4, 4],
+        inputs_embeds=lm.model.embed_tokens(mx.array([[1, 2, 3, 0, 0], prompts[1]])),
+        prompt_kwargs={},
+        warm_cache=_make_cache(lm, [0, 0]),
+        right_pad_per_row=[2, 0],
+        prefill_step_size=1,
+    )
+    batch.prompt_step()
+    batch.remove(0)
+    while batch.needs_processing():
+        batch.prompt_step()
+    survivor_cache = batch.generate(greedy, lambda _: False).prompt_cache
+
+    cache = lm.make_cache()
+    expected = lm(mx.array([prompts[1]]), cache=cache).logits[:, -1:]
+    for _ in range(3):
+        token = greedy(expected)
+        actual = lm(token, cache=survivor_cache).logits
+        expected = lm(token, cache=cache).logits
+        equal(actual, expected, atol=1e-4, rtol=1e-4)
+
+
+@parametrize("chunk_size", [1, 2])
+def test_qwen3_5_right_padded_survivor_decodes_at_its_offset(chunk_size):
+    lm, _ = language("qwen")
+    prompts = [[1, 2, 3], [5, 6, 7, 8, 9]]
+
+    def survivor_cache():
+        batch = PromptProcessingBatch(
+            model=lm,
+            uids=[0, 1],
+            input_ids=prompts,
+            max_tokens=[4, 4],
+            inputs_embeds=lm.model.embed_tokens(
+                mx.array([[1, 2, 3, 0, 0], prompts[1]])
+            ),
+            prompt_kwargs={},
+            warm_cache=_make_cache(lm, [0, 0]),
+            right_pad_per_row=[2, 0],
+            prefill_step_size=chunk_size,
+        )
+        batch.prompt_step()
+        batch.remove(1)
+        while batch.needs_processing():
+            batch.prompt_step()
+        return batch.generate(greedy, lambda _: False).prompt_cache
+
+    token = mx.array([[4]])
+    position_ids = mx.full((3, 1, 1), len(prompts[0]))
+    actual = lm(token, cache=survivor_cache()).logits
+    expected = lm(token, cache=survivor_cache(), position_ids=position_ids).logits
+    assert mx.array_equal(actual, expected).item()
+
+
+def qwen4_exp_ple_language():
+    mx.random.seed(17)
+    arch = module("models.qwen4_exp")
+    config = model_case("qwen4_exp")["config"]
+    config["text_config"].update(
+        ple_layer_ids=[1],
+        heads_per_ngram=2,
+        ngram_vocab_size_base=17,
+        make_ngram_vocab_size_divisible_by=4,
+        split_ngram_parts=4,
+        eos_token_id=1,
+    )
+    lm = arch.Model(build_config(arch, config)).language_model
+    lm.eval()
+    return lm
+
+
+def qwen4_exp_prompt_kwargs(lm, ids, start=0):
+    return {
+        "inputs_embeds": lm.model.embed_tokens(mx.array([ids])),
+        "position_ids": mx.broadcast_to(
+            mx.arange(start, start + len(ids))[None, None], (3, 1, len(ids))
+        ),
+        "rope_deltas": mx.zeros((1, 1), dtype=mx.int32),
+    }
+
+
+@parametrize("cancel_row", [0, 1])
+@parametrize("row_chunk", [1, 3])
+def test_qwen4_exp_cancelled_prefill_row_matches_standalone(row_chunk, cancel_row):
+    lm = qwen4_exp_ple_language()
+    prompts = [[1, 2, 3, 4], list(range(1, 14))]
+    survivor = prompts[1 - cancel_row]
+    vocab_size = lm.args.vocab_size
+    generator = BatchGenerator(
+        lm,
+        NS(stopping_criteria=StoppingCriteria([])),
+        max_tokens=4,
+        sampler=greedy,
+        prefill_batch_size=2,
+        prefill_step_size=2 * row_chunk,
+        top_logprobs_k=vocab_size,
+    )
+    tokens, logprobs = [], []
+    try:
+        uids = generator.insert(
+            prompts,
+            prompt_kwargs=[qwen4_exp_prompt_kwargs(lm, ids) for ids in prompts],
+        )
+        generator.next()
+        assert generator.remove(uids[cancel_row])
+        assert generator._prompt_batch.uids == [uids[1 - cancel_row]]
+        while len(tokens) < 4:
+            for response in generator.next()[1]:
+                assert response.uid == uids[1 - cancel_row]
+                tokens.append(response.token)
+                row = [0.0] * vocab_size
+                for token, logprob in response.top_logprobs:
+                    row[token] = logprob
+                logprobs.append(row)
+    finally:
+        generator.close()
+
+    cache = lm.make_cache()
+    for start in range(0, len(survivor), row_chunk):
+        chunk = survivor[start : start + row_chunk]
+        logits = lm(
+            mx.array([chunk]),
+            cache=cache,
+            position_ids=qwen4_exp_prompt_kwargs(lm, chunk, start)["position_ids"],
+        ).logits[0, -1]
+    expected_tokens, expected_logprobs = [], []
+    for _ in range(4):
+        expected_logprobs.append(logits - mx.logsumexp(logits))
+        token = greedy(expected_logprobs[-1])
+        expected_tokens.append(token.item())
+        logits = lm(token[None, None], cache=cache).logits[0, -1]
+    assert tokens == expected_tokens
+    equal(mx.array(logprobs), mx.stack(expected_logprobs), atol=1e-4, rtol=1e-4)
+
+
+@parametrize("step_size, cancel", [(1, False), (2, True)])
+def test_qwen4_exp_padded_prefill_keeps_padding_out_of_ngram_history(step_size, cancel):
+    lm = qwen4_exp_ple_language()
+    batch = PromptProcessingBatch(
+        model=lm,
+        uids=[0, 1],
+        input_ids=[[1, 2, 3, 4], list(range(1, 14))],
+        max_tokens=[1, 1],
+        inputs_embeds=mx.zeros((2, 13, lm.args.hidden_size)),
+        prompt_kwargs={
+            "position_ids": mx.broadcast_to(mx.arange(13)[None, None], (3, 2, 13))
+        },
+        prefill_step_size=step_size,
+    )
+    eos_history = [[lm.args.eos_token_id] * (lm.args.ngram_size - 1)]
+    for _ in range(2):
+        batch.prompt_step()
+        assert batch.prompt_cache[0][3][:1].tolist() == eos_history
+        if cancel and len(batch.uids) == 2:
+            batch.remove(1)
 
 
 def test_mtp_batch_filter_keeps_survivor_rope_deltas():
