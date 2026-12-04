@@ -2585,6 +2585,38 @@ class TestDiffusionGemma4Processor:
         assert pixels.shape == (3, 3, 4, 4)
         assert mx.all(pixels[:2] == 0).item() and mx.all(pixels[2] == 1).item()
 
+    def test_patchified_video_preserves_pixel_position_ids(self):
+        from mlx_vlm.models.gemma4.processing_gemma4 import (
+            Gemma4ImageProcessor,
+            Gemma4VideoProcessor,
+        )
+
+        p = c.diffusion(
+            image_processor=Gemma4ImageProcessor(
+                patch_size=2, pooling_kernel_size=2, max_soft_tokens=70
+            ),
+            tokenizer=TinyDiffusionGemma4Tokenizer(PROFILES["diffusion_tokenizer"]),
+            video_processor=Gemma4VideoProcessor(
+                patch_size=2, pooling_kernel_size=2, max_soft_tokens=70, num_frames=4
+            ),
+        )
+        v1 = np.zeros((2, 3, 8, 8), dtype=np.uint8)
+        v2 = np.ones((3, 3, 8, 8), dtype=np.uint8)
+        multi = p(text="<video> and <video>", videos=[v1, v2])
+        assert "pixel_values_videos" not in multi
+        assert "video_position_ids" not in multi
+        assert multi["pixel_values"].shape == (5, 280, 12)
+        assert multi["pixel_position_ids"].shape == (5, 280, 2)
+
+        image = np.ones((8, 8, 3), dtype=np.uint8)
+        mixed = p(text="<image> then <video>", images=[image], videos=[v1])
+        assert isinstance(mixed["pixel_values"], list)
+        assert isinstance(mixed["pixel_position_ids"], list)
+        assert len(mixed["pixel_values"]) == 3
+        assert mixed["pixel_position_ids"][0] is None
+        assert mixed["pixel_position_ids"][1].shape == (280, 2)
+        assert mixed["pixel_position_ids"][2].shape == (280, 2)
+
 
 @pytest.mark.parametrize("name", DATA["checkpoints"])
 def test_checkpoint_loading(tmp_path, name):

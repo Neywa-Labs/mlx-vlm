@@ -620,15 +620,21 @@ class EncoderModel(nn.Module):
 
         return True
 
-    def get_image_features(self, pixel_values):
+    def get_image_features(self, pixel_values, pixel_position_ids=None):
         if self.vision_tower is None or self.embed_vision is None:
             raise ValueError(
                 "This checkpoint does not include a vision tower; "
                 "image inputs are not supported."
             )
-        return self.embed_vision(self.vision_tower(pixel_values))
+        return self.embed_vision(self.vision_tower(pixel_values, pixel_position_ids))
 
-    def _embed_inputs(self, input_ids, pixel_values=None, mm_token_type_ids=None):
+    def _embed_inputs(
+        self,
+        input_ids,
+        pixel_values=None,
+        mm_token_type_ids=None,
+        pixel_position_ids=None,
+    ):
         image_token_id = getattr(self.config, "image_token_id", None)
         image_mask = (
             input_ids == image_token_id
@@ -655,7 +661,9 @@ class EncoderModel(nn.Module):
             self.decoder.embed_tokens(llm_input_ids) * self.decoder.embed_scale
         )
         if pixel_values is not None:
-            features = self.get_image_features(pixel_values).astype(inputs_embeds.dtype)
+            features = self.get_image_features(
+                pixel_values, pixel_position_ids=pixel_position_ids
+            ).astype(inputs_embeds.dtype)
             mask_expanded = mx.broadcast_to(
                 mx.expand_dims(vision_mask, -1), inputs_embeds.shape
             )
@@ -748,11 +756,13 @@ class EncoderModel(nn.Module):
         cache=None,
         pixel_values: Optional[mx.array] = None,
         mm_token_type_ids: Optional[mx.array] = None,
+        pixel_position_ids: Optional[Any] = None,
     ):
         h = self._embed_inputs(
             input_ids,
             pixel_values=pixel_values,
             mm_token_type_ids=mm_token_type_ids,
+            pixel_position_ids=pixel_position_ids,
         )
         if cache is None:
             cache = self.make_cache()
@@ -788,6 +798,7 @@ class DiffusionGemma4Backbone(nn.Module):
         mm_token_type_ids: Optional[mx.array],
         prefill_step_size: Optional[int],
         chunk_prefill: bool,
+        pixel_position_ids: Optional[Any] = None,
     ):
         if not chunk_prefill:
             _, cache = self.encoder(
@@ -796,6 +807,7 @@ class DiffusionGemma4Backbone(nn.Module):
                 cache=cache,
                 pixel_values=pixel_values,
                 mm_token_type_ids=mm_token_type_ids,
+                pixel_position_ids=pixel_position_ids,
             )
             return cache
 
@@ -841,6 +853,7 @@ class DiffusionGemma4Backbone(nn.Module):
         decoder_attention_mask: Optional[mx.array] = None,
         pixel_values: Optional[mx.array] = None,
         mm_token_type_ids: Optional[mx.array] = None,
+        pixel_position_ids: Optional[Any] = None,
     ):
         if input_ids is not None:
             _, cache = self.encoder(
@@ -849,6 +862,7 @@ class DiffusionGemma4Backbone(nn.Module):
                 cache=cache,
                 pixel_values=pixel_values,
                 mm_token_type_ids=mm_token_type_ids,
+                pixel_position_ids=pixel_position_ids,
             )
         elif cache is None:
             raise ValueError("Either input_ids or cache must be provided.")
@@ -927,6 +941,7 @@ class LanguageModel(nn.Module):
         mm_token_type_ids: Optional[mx.array],
         prefill_step_size: Optional[int],
         chunk_prefill: bool,
+        pixel_position_ids: Optional[Any] = None,
     ):
         return self.model.diffusion_prefill_cache(
             input_ids,
@@ -936,6 +951,7 @@ class LanguageModel(nn.Module):
             mm_token_type_ids=mm_token_type_ids,
             prefill_step_size=prefill_step_size,
             chunk_prefill=chunk_prefill,
+            pixel_position_ids=pixel_position_ids,
         )
 
     def diffusion_update_cache(self, input_ids: mx.array, *, cache):

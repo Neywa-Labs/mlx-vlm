@@ -2683,6 +2683,25 @@ def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
         _apc_semantic_hash=73,
     )
 
+    calls.clear()
+    list(
+        gen._generate_diffusion(
+            uid=2,
+            rqueue=Queue(),
+            raw_inputs=dict(
+                input_ids=mx.array([[11, 12]]),
+                pixel_values="pixels",
+                pixel_position_ids="positions",
+                attention_mask="mask",
+                mm_token_type_ids="types",
+            ),
+            args=Args(**options),
+            cancelled=set(),
+            apc_semantic_hash=73,
+        )
+    )
+    assert calls[0][0][7]["pixel_position_ids"] == "positions"
+
 
 @pytest.mark.parametrize(
     ("method", "path"),
