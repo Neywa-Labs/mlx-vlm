@@ -43,7 +43,7 @@ source (which still carries `mtp.*`).
 |---|---|---|
 | `qwen3_5`, `qwen3_5_moe` | `qwen3_5_mtp` | Yes |
 | `qwen3_next` | `qwen3_5_mtp` (reuses the runtime) | Yes |
-| `qwen4_exp`, `qwen4_exp_text` | `qwen4_exp_mtp` | Yes |
+| `qwen4_exp`, `qwen4_exp_text`, `qwen4_moe`, `qwen4_moe_text` | `qwen4_exp_mtp` | Yes |
 | `deepseek_v4` | `deepseek_v4_mtp` or `deepseek_v4_dspark` | Yes |
 | `hy_v4` | `hy_v4_mtp` | Yes |
 | `glm5_next`, `glm5_next_text` | `glm5_next_mtp` | Yes |

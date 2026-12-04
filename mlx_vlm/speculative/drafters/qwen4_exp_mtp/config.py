@@ -4,6 +4,7 @@ from typing import Optional
 
 from ....models.base import BaseModelConfig
 from ....models.qwen4_exp.config import TextConfig
+from ....models.qwen4_moe.config import TextConfig as MoETextConfig
 
 
 @dataclass
@@ -15,7 +16,13 @@ class Qwen4ExpMTPConfig(BaseModelConfig):
 
     def __post_init__(self):
         if isinstance(self.text_config, dict):
-            self.text_config = TextConfig.from_dict(self.text_config)
+            model_type = self.text_config.get("model_type")
+            config_class = (
+                MoETextConfig
+                if model_type in {"qwen4_moe", "qwen4_moe_text"}
+                else TextConfig
+            )
+            self.text_config = config_class.from_dict(self.text_config)
         if self.text_config is not None:
             self.tie_word_embeddings = bool(self.text_config.tie_word_embeddings)
 
