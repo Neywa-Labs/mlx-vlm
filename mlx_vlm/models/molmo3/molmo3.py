@@ -25,55 +25,29 @@ from .vision import Connector, SinusoidalPosEmbed, VisionModel
 class Molmo3InputEmbeddings(InputEmbeddingsFeatures):
     image_context: object = None
     padding_mask: object = None
-    prefill_context: object = None
 
     def to_dict(self):
         return {
             **super().to_dict(),
             "image_context": self.image_context,
             "padding_mask": self.padding_mask,
-            "prefill_context": self.prefill_context,
         }
 
 
-class PrefillContext:
-    """Immutable prompt metadata, shared by successive chunks of one request."""
-
-    def __init__(self, input_ids, config, image_context=None):
-        ids = np.array(input_ids)
-        vision = np.isin(ids, config.vision_token_ids)
-        spans = np.cumsum(~vision | (ids == config.frame_start_token_id), axis=-1)
-        spans = np.where(vision, spans, -1)
-        self.spans = mx.array(spans)
-        self.length = ids.shape[1]
-        blocked = ((spans[:, :-1] >= 0) & (spans[:, :-1] == spans[:, 1:])).any(0)
-        self.boundaries = np.flatnonzero(np.r_[False, ~blocked, True]).tolist()
-        self.image_slots = np.full(ids.shape, -1, dtype=np.int32)
-        if image_context is not None:
-            image = (ids == config.image_patch_id) | (ids == config.image_low_res_id)
-            valid = np.array((image_context.token_pooling >= 0).any(-1))
-            self.image_slots[image] = np.nonzero(valid)[1]
-
-    def mask(self, start, end, padding_mask=None):
-        query = self.spans[:, start:end, None]
-        key = self.spans[:, None, :end]
-        same_image = (query >= 0) & (query == key)
-        causal = mx.arange(end)[None, :] <= mx.arange(start, end)[:, None]
-        allowed = causal | same_image
-        if padding_mask is not None:
-            allowed &= padding_mask[:, None, :end].astype(mx.bool_)
-        return allowed[:, None]
-
-
-@dataclass
-class PrefillState:
-    context: PrefillContext
-    image_hidden: object = None
-
-
 def bidirectional_mask(input_ids, config, padding_mask=None):
-    context = PrefillContext(input_ids, config)
-    return context.mask(0, context.length, padding_mask)
+    ids = np.array(input_ids)
+    vision = np.isin(ids, config.vision_token_ids)
+    spans = np.cumsum(~vision | (ids == config.frame_start_token_id), axis=-1)
+    same_image = (
+        vision[:, :, None]
+        & vision[:, None, :]
+        & (spans[:, :, None] == spans[:, None, :])
+    )
+    n = ids.shape[1]
+    allowed = np.tri(n, dtype=bool)[None] | same_image
+    if padding_mask is not None:
+        allowed &= np.array(padding_mask, dtype=bool)[:, None, :]
+    return mx.array(allowed[:, None])
 
 
 class Molmo3Core(nn.Module, GroundingMixin):
@@ -128,6 +102,8 @@ class Molmo3Core(nn.Module, GroundingMixin):
 
 
 class Model(nn.Module):
+    # All tokens in an image span must be available to its first query.
+    no_chunked_prefill = True
     # Cache replacement drops the per-request grounding feedback.
     supports_kv_quantization = False
 
@@ -191,14 +167,12 @@ class Model(nn.Module):
             else mx.ones(ids.shape, dtype=mx.int32)
         )
         positions = mx.maximum(mx.cumsum(padding, -1) - 1, 0)
-        prefill = PrefillContext(ids, c, context)
         return Molmo3InputEmbeddings(
             inputs_embeds=x,
+            attention_mask_4d=bidirectional_mask(ids, c, padding),
             position_ids=positions,
             image_context=context,
             padding_mask=padding,
-            prefill_context=prefill,
-            prefill_chunk_boundaries=prefill.boundaries,
         )
 
     def __call__(
@@ -212,7 +186,6 @@ class Model(nn.Module):
         position_ids=None,
         image_context=None,
         padding_mask=None,
-        prefill_context=None,
         logits_to_keep=0,
         **kwargs,
     ):
@@ -223,8 +196,11 @@ class Model(nn.Module):
             raise ValueError(
                 "Molmo3 grounding requires an individual request cache; continuous batching is not supported"
             )
+        if offset and inputs_embeds is not None:
+            raise ValueError(
+                "Molmo3 prefix-cache reuse is not supported; start a fresh prompt cache"
+            )
         state = getattr(cache[0], "_molmo3_grounding", None) if cache else None
-        prefilling = offset == 0 or inputs_embeds is not None
         if offset == 0 and inputs_embeds is None:
             embeddings = self.get_input_embeddings(
                 input_ids, pixel_values, mask=mask, **kwargs
@@ -234,7 +210,6 @@ class Model(nn.Module):
             position_ids = embeddings.position_ids
             image_context = embeddings.image_context
             padding_mask = embeddings.padding_mask
-            prefill_context = embeddings.prefill_context
         elif inputs_embeds is None:
             ids = mx.where(
                 input_ids == self.config.image_low_res_id,
@@ -246,74 +221,27 @@ class Model(nn.Module):
                 if input_ids.shape[1] != 1:
                     raise ValueError("Grounded decoding requires one token per step")
                 inputs_embeds = self.model.add_grounding_feedback(inputs_embeds, state)
+        if offset == 0 and cache:
+            cache[0]._molmo3_grounding = None
+            cache[0]._molmo3_padding = padding_mask
+            state = None
         b, n, _ = inputs_embeds.shape
-        end = offset + n
-        if prefilling:
-            progress = getattr(cache[0], "_molmo3_prefill", None) if cache else None
-            if offset and (progress is None or progress.context is not prefill_context):
-                raise ValueError(
-                    "Molmo3 prefix-cache reuse is not supported; start a fresh prompt cache"
-                )
-            if prefill_context is None:
-                ids = input_ids if input_ids is not None else mx.zeros((b, n), mx.int32)
-                prefill_context = PrefillContext(ids, self.config, image_context)
-            if end > prefill_context.length or end not in prefill_context.boundaries:
-                raise ValueError(
-                    "Molmo3 prefill must end outside a bidirectional visual span"
-                )
-            finished = end == prefill_context.length
-            if not finished and not cache:
-                raise ValueError("Chunked Molmo3 prefill requires a prompt cache")
-            if offset == 0:
-                progress = PrefillState(prefill_context)
-                if image_context is not None:
-                    progress.image_hidden = mx.zeros(
-                        (
-                            *image_context.token_pooling.shape[:2],
-                            self.config.hidden_size,
-                        ),
-                        dtype=inputs_embeds.dtype,
-                    )
-                state = None
-                if cache:
-                    cache[0]._molmo3_grounding = None
-                    cache[0]._molmo3_padding = padding_mask
-                    cache[0]._molmo3_prefill = progress
-            if (
-                position_ids is not None
-                and position_ids.shape[-1] == prefill_context.length
-            ):
-                position_ids = position_ids[:, offset:end]
-            elif position_ids is None and padding_mask is not None:
-                position_ids = mx.maximum(mx.cumsum(padding_mask, -1) - 1, 0)[
-                    :, offset:end
-                ]
-            if attention_mask_4d is None:
-                attention_mask_4d = prefill_context.mask(offset, end, padding_mask)
-            elif attention_mask_4d.shape[-2] == prefill_context.length:
-                attention_mask_4d = attention_mask_4d[..., offset:end, :end]
-        elif cache and getattr(cache[0], "_molmo3_prefill", None) is not None:
-            raise ValueError("Finish the current Molmo3 prefill before decoding")
         if position_ids is None:
             padding = getattr(cache[0], "_molmo3_padding", None) if cache else None
             pad_count = (padding == 0).sum(-1)[:, None] if padding is not None else 0
             position_ids = (
-                mx.broadcast_to(mx.arange(offset, end)[None], (b, n)) - pad_count
+                mx.broadcast_to(mx.arange(offset, offset + n)[None], (b, n)) - pad_count
             )
         if attention_mask_4d is None and n > 1:
             attention_mask_4d = (
-                mx.arange(end)[None, :] <= mx.arange(offset, end)[:, None]
+                mx.arange(offset + n)[None, :] <= mx.arange(offset, offset + n)[:, None]
             )
-        if (
-            not prefilling
-            and cache
-            and getattr(cache[0], "_molmo3_padding", None) is not None
-        ):
+        if offset and cache and getattr(cache[0], "_molmo3_padding", None) is not None:
             padding = cache[0]._molmo3_padding
             keys = mx.concatenate(
                 [
                     padding.astype(mx.bool_),
-                    mx.ones((b, end - padding.shape[1]), dtype=mx.bool_),
+                    mx.ones((b, offset + n - padding.shape[1]), dtype=mx.bool_),
                 ],
                 -1,
             )[:, None, None]
@@ -323,28 +251,13 @@ class Model(nn.Module):
         hidden = self.model.transformer(
             inputs_embeds, position_ids, attention_mask_4d, cache
         )
-        if prefilling:
-            if image_context is not None:
-                slots = prefill_context.image_slots[:, offset:end]
-                rows = np.nonzero(slots >= 0)
-                if len(rows[0]):
-                    target = (mx.array(rows[0]), mx.array(slots[rows]))
-                    progress.image_hidden[target] = hidden[
-                        tuple(mx.array(x) for x in rows)
-                    ]
-                    if not finished:
-                        # Keep only visual rows alive across chunk evaluations.
-                        mx.eval(progress.image_hidden)
-            if finished:
-                if image_context is not None:
-                    state = GroundingState(b)
-                    state.image = self.model.build_image_cache(
-                        progress.image_hidden, image_context
-                    )
-                    if cache:
-                        cache[0]._molmo3_grounding = state
-                if cache:
-                    cache[0]._molmo3_prefill = None
+        if image_context is not None:
+            if offset:
+                raise ValueError("Start a fresh prompt cache when supplying images")
+            state = GroundingState(b)
+            state.image = self.model.build_image_cache(hidden, image_context)
+            if cache:
+                cache[0]._molmo3_grounding = state
         keep = hidden[:, -logits_to_keep:] if logits_to_keep else hidden
         logits = self.lm_head(self.model.transformer.ln_f(keep))
         if state is not None:

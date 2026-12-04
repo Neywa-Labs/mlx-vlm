@@ -1635,10 +1635,8 @@ def test_model_contract(case):
         getattr(checks, kind)(*args, **kwargs)
 
 
-def molmo3_visual_inputs(c, scenario="image"):
-    if scenario == "text":
-        return {"input_ids": mx.array([[1, 5, 6, 7, 8, 2]])}
-    inputs = dict(
+def molmo3_visual_inputs(c):
+    return dict(
         input_ids=mx.array(
             [
                 [
@@ -1660,53 +1658,6 @@ def molmo3_visual_inputs(c, scenario="image"):
         token_pooling=mx.array([[[0, 1, 2, 3], [0, 1, 2, 3]]]),
         patch_pos_ids=mx.array(np.stack(np.indices((1, 2, 2)), -1).reshape(1, 1, 4, 3)),
     )
-
-    if scenario == "left_padding":
-        inputs["input_ids"] = mx.concatenate(
-            [mx.zeros((1, 2), mx.int32), inputs["input_ids"]], axis=1
-        )
-        inputs["mask"] = mx.array([[0, 0, 1, 1, 1, 1, 1, 1, 1]])
-    elif scenario == "grounded_prompt":
-        inputs["input_ids"] = mx.concatenate(
-            [
-                inputs["input_ids"],
-                mx.array([[c.point_patch_id, c.point_subpatch_id, c.point_loc_id, 2]]),
-            ],
-            axis=1,
-        )
-        inputs["input_point_ids"] = mx.array([[[1, 0, 0]]])
-    elif scenario in ("two_images", "adjacent_images", "video"):
-        inputs = {
-            key: mx.concatenate(
-                [value, value + 4 if key == "token_pooling" else value], axis=1
-            )
-            for key, value in inputs.items()
-        }
-        if scenario == "adjacent_images":
-            inputs["input_ids"] = mx.concatenate(
-                [inputs["input_ids"][:, :6], inputs["input_ids"][:, 8:]], axis=1
-            )
-        elif scenario == "video":
-            inputs["input_ids"] = mx.array(
-                [
-                    [
-                        1,
-                        c.frame_start_token_id,
-                        c.image_patch_id,
-                        c.frame_end_token_id,
-                        2,
-                        c.frame_start_token_id,
-                        c.image_patch_id,
-                        c.frame_end_token_id,
-                        2,
-                    ]
-                ]
-            )
-            inputs["token_pooling"] = mx.array([[[0, 1, 2, 3], [4, 5, 6, 7]]])
-            inputs["patch_pos_ids"][:, 1, :, 0] = 1
-    elif scenario in ("terminal_span", "only_span"):
-        inputs["input_ids"] = inputs["input_ids"][:, int(scenario == "only_span") : -1]
-    return inputs
 
 
 def test_molmo3_image_attention_does_not_cross_text_or_frame_boundaries():

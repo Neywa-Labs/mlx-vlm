@@ -105,9 +105,6 @@ class InputEmbeddingsFeatures:
     position_ids: Optional[mx.array] = None
     pos_hw: Optional[mx.array] = None
     rope_deltas: Optional[mx.array] = None
-    # Sorted legal ends (including the full length) for single-request prefill.
-    # Visual spans may exceed the chunk size; None keeps fixed-size chunking.
-    prefill_chunk_boundaries: Optional[List[int]] = None
 
     def to_dict(self):
         return {
@@ -124,7 +121,6 @@ class InputEmbeddingsFeatures:
             "position_ids": self.position_ids,
             "pos_hw": self.pos_hw,
             "rope_deltas": self.rope_deltas,
-            "prefill_chunk_boundaries": self.prefill_chunk_boundaries,
         }
 
 
