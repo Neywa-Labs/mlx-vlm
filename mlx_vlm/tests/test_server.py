@@ -1978,6 +1978,84 @@ def test_get_cached_model_omitted_adapter_inherits_loaded_adapter(monkeypatch):
     assert cache["adapter_path"] == "adapter-a"
 
 
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+def test_model_switch_while_request_uses_text_model(client, monkeypatch, api, stream):
+    selected = Event()
+    resume = Event()
+    first_model = "checkpoints/第一 model"
+    second_model = "checkpoints/second model"
+    stopped = []
+    first_model_ref = None
+
+    def make_generator(model_path, **kwargs):
+        nonlocal first_model_ref
+        resources = Mock(), NS(), NS(model_type="qwen2_vl")
+        if model_path == first_model:
+            first_model_ref = weakref.ref(resources[0])
+            answer = "first answer"
+        else:
+            assert first_model_ref() is None, "first model is still retained"
+            answer = "second answer"
+
+        def generate(*args, **kwargs):
+            assert model_path not in stopped
+            if model_path == first_model and stream and not selected.is_set():
+                selected.set()
+                assert resume.wait(10), "test did not resume stream"
+            ctx = server.GenerationContext(uid=1, prompt_tokens=3)
+            return ctx, iter([_token(answer, finish_reason="stop")])
+
+        worker = _streaming([])
+        worker.generate.side_effect = generate
+        worker.wait_until_ready = lambda: resources
+        worker.stop_and_join = lambda: stopped.append(model_path)
+        return worker
+
+    load = server.get_cached_model
+
+    def load_then_pause(model_path, *args, **kwargs):
+        resources = load(model_path, *args, **kwargs)
+        if model_path == first_model and not stream and not selected.is_set():
+            selected.set()
+            assert resume.wait(10), "test did not resume model handoff"
+        return resources
+
+    _reset_runtime(monkeypatch)
+    monkeypatch.setattr(server._app_module, "ResponseGenerator", make_generator)
+    monkeypatch.setattr(
+        server._app_module, "is_image_generation_model", lambda _: False
+    )
+    monkeypatch.setattr(server._app_module._apc, "from_env", lambda **_: None)
+    monkeypatch.setattr(server, "get_cached_model", load_then_pause)
+    monkeypatch.setattr(server, "apply_chat_template", lambda *a, **kw: "prompt")
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(_post, client, api, model=first_model, stream=stream)
+        try:
+            assert selected.wait(10), "first request did not reach the rendezvous"
+            competing = _post(client, api, model=second_model)
+            same_model = _post(client, api, model=first_model)
+            unload = client.post("/unload")
+            stopped_during_request = stopped.copy()
+        finally:
+            resume.set()
+        original = first.result(timeout=10)
+
+    assert competing.status_code == 409, competing.text
+    assert same_model.status_code == 200, same_model.text
+    assert "first answer" in same_model.text
+    assert unload.status_code == 409, unload.text
+    assert stopped_during_request == []
+    assert original.status_code == 200, original.text
+    assert "first answer" in original.text
+
+    retry = _post(client, "chat", model=second_model)
+    assert retry.status_code == 200, retry.text
+    assert "second answer" in retry.text
+    assert stopped == [first_model]
+
+
 def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypatch):
     events = []
 
