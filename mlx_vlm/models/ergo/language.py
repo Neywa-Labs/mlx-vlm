@@ -129,6 +129,7 @@ class Router(nn.Module):
         indices = mx.argpartition(
             scores + self.e_score_correction_bias, -self.top_k, axis=-1
         )[..., -self.top_k :]
+        indices = mx.stop_gradient(indices)
         weights = mx.take_along_axis(scores, indices, axis=-1)
         weights = (
             weights / (mx.sum(weights, axis=-1, keepdims=True) + 1e-20) * self.scale

@@ -6925,6 +6925,15 @@ class TestMoERouterStopGradient:
                 {"shared_expert_intermediate_size": 8, "norm_topk_prob": True},
             ),
             ("qwen3_moe", "Qwen3MoeSparseMoeBlock", {"norm_topk_prob": True}),
+            (
+                "ergo",
+                "MoE",
+                {
+                    "shared_intermediate_size": 16,
+                    "moe_routed_scaling_factor": 2.0,
+                    "rms_norm_eps": 1e-5,
+                },
+            ),
         ],
     )
     def test_moe_router_backpropagates_through_dispatch(self, module, cls, extra):
@@ -6944,7 +6953,7 @@ class TestMoERouterStopGradient:
         block = block_cls(args)
         x = mx.random.normal((1, 3, 16))
         _, grads = nn.value_and_grad(block, lambda m, inp: m(inp).sum())(block, x)
-        total = sum(float(mx.sum(mx.abs(g))) for _, g in tree_flatten(grads))
+        total = sum(float(mx.sum(mx.abs(g))) for _, g in tree_flatten(grads["gate"]))
         assert total > 0 and bool(mx.isfinite(mx.array(total)))
 
 
