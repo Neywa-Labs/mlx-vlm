@@ -743,6 +743,28 @@ class TestContinuation:
         expected_ttl = 120 if ttl is None else ttl
         assert all(c["idle_timeout_seconds"] == expected_ttl for c in checkpoints)
 
+    def test_minicpm5_resumed_items_keep_text_after_call(self, client):
+        first = "<think>plan</think>Before"
+        second = '<function name="get_weather"></function><think>more</think>After'
+        worker = _resumable_streaming(
+            [_token(first), _token(second, finish_reason="stop")]
+        )
+        with _endpoint(generator=worker, parser=load_tool_module("minicpm5")):
+            response = _post(
+                client, "responses", tools=[_tool()], stream=True, resumable=True
+            )
+            checkpoint = next(
+                e["continuation"]
+                for e in _data(response)
+                if e.get("continuation", {}).get("content") == len("Before")
+            )
+            resumed = _post(client, "responses", stream=True, continuation=checkpoint)
+        final = _completed_response(resumed)
+        assert final["output_text"] == "After"
+        assert [
+            i["summary"][0]["text"] for i in final["output"] if i["type"] == "reasoning"
+        ] == ["", "more"]
+
     def test_client_timeout_metadata_does_not_change_server_retention(self):
         record = continuation.Generation(
             {},
@@ -9467,6 +9489,195 @@ def fallback_processor(request):
     tokenizer.parse_response = Mock(side_effect=ValueError("invalid template"))
     tokenizer.get_response_parser = Mock(side_effect=ValueError("invalid template"))
     return NS(tokenizer=tokenizer)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("continuous", [False, True])
+def test_minicpm5_chat_xml_boundaries(client, stream, continuous):
+    tool = _tool()
+    tool["function"]["parameters"].update(
+        properties={
+            "city": {"type": "string"},
+            "days": {"anyOf": [{"type": "integer"}, {"type": "null"}]},
+        },
+        required=["city"],
+    )
+    missing = '<function name="get_weather"><param name="days">5</param></function>'
+
+    def weather(value):
+        return (
+            '<function name="get_weather"><param name="city"><![CDATA['
+            + value
+            + ']]>\n</param><param name="days">5</param></function>'
+        )
+
+    example = weather("example")
+    value = "a</function><think>b</think> &amp;"
+    text = (
+        "<think>"
+        + example
+        + "</think>use <function> "
+        + weather(value)
+        + " between "
+        + missing
+        + weather("Tokyo").replace("<![CDATA[Tokyo]]>", "Tokyo &amp; <![CDATA[雪]]>")
+        + " tail <func"
+    )
+    tokens = [_token(char) for char in text] + [_token("", finish_reason="stop")]
+    with _endpoint(
+        result=_result(text, finish_reason="stop"),
+        chunks=[_result(char) for char in text],
+        generator=_streaming(tokens) if continuous else None,
+        processor=NS(chat_template='<function name="x"><param name="a">'),
+    ):
+        response = _post(client, stream=stream, tools=[tool])
+    parsed = _chat_tool_result(response, stream)
+    assert parsed.reasoning_content == example
+    assert parsed.content == "use <function>  between " + missing + " tail <func"
+    assert parsed.calls == [
+        ("get_weather", {"city": value, "days": 5}),
+        ("get_weather", {"city": "Tokyo & 雪", "days": 5}),
+    ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("api", ["responses", "messages"])
+def test_minicpm5_tool_call_with_literal_markers(client, api, stream):
+    body = '<function name="get_weather"><param name="city"><![CDATA[a</function><think>b]]></param></function>'
+    # An Anthropic stop sequence can share a generation chunk with the next call.
+    output = "Checking." + body + ("STOP" + body if api == "messages" else "")
+    result = _result(output, finish_reason="stop")
+    payload = dict(tools=[_tool(api=api)], stream=stream)
+    if api == "messages":
+        payload["stop_sequences"] = ["STOP"]
+    with _endpoint(result=result, chunks=[result], parser=load_tool_module("minicpm5")):
+        response = _post(client, api, **payload)
+    assert response.status_code == 200, response.text
+    if api == "responses":
+        data = _completed_response(response) if stream else response.json()
+        calls = [item for item in data["output"] if item["type"] == "function_call"]
+        assert data["output_text"] == "Checking."
+        assert [json.loads(c["arguments"]) for c in calls] == [
+            {"city": "a</function><think>b"}
+        ]
+    elif stream:
+        assert _thinking_text(response, api) == ("", "Checking.")
+        inputs = [
+            d["partial_json"]
+            for d in _deltas(response, api)
+            if d["type"] == "input_json_delta"
+        ]
+        assert [json.loads(value) for value in inputs] == [
+            {"city": "a</function><think>b"}
+        ]
+    else:
+        blocks = response.json()["content"]
+        assert _joined(blocks, "text") == "Checking."
+        assert [b["input"] for b in blocks if b["type"] == "tool_use"] == [
+            {"city": "a</function><think>b"}
+        ]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+def test_minicpm5_token_limit_in_cdata(client, api, stream):
+    # Keep a preceding complete call, even if the partial argument contains a
+    # literal closing tag. Clients must never receive a second executable call.
+    valid = '<function name="get_weather"><param name="city">Paris</param></function>'
+    partial = '<function name="get_weather"><param name="city"><![CDATA[a</function>b'
+    result = _result(valid + partial, finish_reason="length")
+    with _endpoint(result=result, chunks=[result], parser=load_tool_module("minicpm5")):
+        response = _post(client, api, tools=[_tool(api=api)], stream=stream)
+    assert response.status_code == 200, response.text
+    if api == "chat":
+        parsed = _chat_tool_result(response, stream, finish_reason="length")
+        assert parsed.calls == [("get_weather", {"city": "Paris"})]
+        assert parsed.content == partial
+    elif api == "responses":
+        data = _completed_response(response) if stream else response.json()
+        assert data["status"] == "incomplete"
+        assert data["output_text"] == partial
+        calls = [item for item in data["output"] if item["type"] == "function_call"]
+        assert [json.loads(c["arguments"]) for c in calls] == [{"city": "Paris"}]
+    elif stream:
+        deltas = _deltas(response, "messages")
+        assert [
+            json.loads(d["partial_json"]) for d in deltas if "partial_json" in d
+        ] == [{"city": "Paris"}]
+        assert _joined(deltas, "text") == partial
+    else:
+        blocks = response.json()["content"]
+        assert [b["input"] for b in blocks if b["type"] == "tool_use"] == [
+            {"city": "Paris"}
+        ]
+        assert _joined(blocks, "text") == partial
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize("chunking", ["whole", "by_region", "by_character"])
+def test_minicpm5_responses_output_order_and_whitespace(client, continuous, chunking):
+    call = '<function name="get_weather"></function>'
+    regions = [
+        "<think>  plan  </think>",
+        "\n  before ",
+        call,
+        " between ",
+        call,
+        " after  ",
+    ]
+    text = "".join(regions)
+    parts = {"whole": [text], "by_region": regions, "by_character": list(text)}[
+        chunking
+    ]
+    expected = [
+        ("reasoning", "  plan  "),
+        ("message", "\n  before "),
+        ("function_call", "get_weather"),
+        ("message", " between "),
+        ("function_call", "get_weather"),
+        ("message", " after  "),
+    ]
+    for stream in (False, True):
+        tokens = [_token(part) for part in parts] + [_token("", finish_reason="stop")]
+        with _endpoint(
+            result=_result(text, finish_reason="stop"),
+            chunks=[_result(part) for part in parts],
+            generator=_streaming(tokens) if continuous else None,
+            parser=load_tool_module("minicpm5"),
+        ):
+            data = _response(client, tools=[_tool()], stream=stream)
+        output = []
+        for item in data["output"]:
+            if item["type"] == "reasoning":
+                value = item["summary"][0]["text"]
+            elif item["type"] == "message":
+                value = item["content"][0]["text"]
+            else:
+                value = item["name"]
+            output.append((item["type"], value))
+        assert output == expected
+        assert data["output_text"] == "\n  before  between  after  "
+
+
+def test_minicpm5_anthropic_thinking_blocks(client):
+    chunks = ["<think>Plan</think>", "Good", " morning", "."]
+    with _endpoint(
+        chunks=[_result(part) for part in chunks], parser=load_tool_module("minicpm5")
+    ):
+        response = _post(
+            client,
+            "messages",
+            tools=[_tool(api="messages")],
+            stream=True,
+            thinking={"type": "enabled", "budget_tokens": 4},
+            max_tokens=8,
+        )
+    events = _data(response)
+    blocks = [
+        e["content_block"]["type"] for e in events if e["type"] == "content_block_start"
+    ]
+    assert blocks == ["thinking", "text"]
+    assert _thinking_text(response, "messages") == ("Plan", "Good morning.")
 
 
 @pytest.mark.parametrize("stream", [False, True])

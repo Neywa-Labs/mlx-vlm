@@ -194,6 +194,15 @@ class ToolCallDeltaState:
         self.calls = {}
         self.incomplete_call = None
 
+    def feed_response(self, delta, raw_text, thinking_state, *, last):
+        """Use calls decoded with content, or parse the reasoning-free text."""
+        completed = getattr(delta, "calls", None)
+        if completed is not None:
+            for call in completed:
+                self.calls[call["index"]] = call
+            return completed
+        return self.feed(thinking_state.feed(raw_text, last=last).content)
+
     def feed(self, text):
         if not self.tools or self.parser_name not in (
             "json_tools",

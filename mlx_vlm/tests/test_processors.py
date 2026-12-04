@@ -4100,7 +4100,14 @@ def test_minicpm5_cdata_and_argument_types():
         dict(
             function=dict(
                 name="write_file",
-                parameters={"properties": {"version": {"type": "string"}}},
+                parameters={
+                    "properties": {
+                        "version": {"type": "string"},
+                        "content": {"type": "string"},
+                        "count": {"type": "integer"},
+                        "enabled": {"type": "boolean"},
+                    }
+                },
             )
         )
     ]
@@ -4118,6 +4125,88 @@ def test_minicpm5_cdata_and_argument_types():
         "get_time",
     ]
     assert json.loads(result.calls[1]["function"]["arguments"]) == {}
+
+
+@pytest.mark.parametrize(
+    "schema,params,expected",
+    [
+        (
+            {
+                "properties": {"city": {"type": "string"}},
+                "additionalProperties": {"type": "integer"},
+            },
+            '<param name="city">Paris</param><param name="days">5</param>',
+            {"city": "Paris", "days": 5},
+        ),
+        (
+            {"properties": {"city": {"type": "string"}}},
+            '<param name="city">Paris</param><param name="days">5</param>',
+            {"city": "Paris", "days": 5},
+        ),
+        (
+            {"properties": {"city": {"type": "string"}}, "additionalProperties": False},
+            '<param name="city">Paris</param><param name="days">5</param>',
+            {"city": "Paris"},
+        ),
+        (
+            {"properties": {"a": {"type": "string"}, "b": {"type": "string"}}},
+            '<param name="a">  padded &amp;  </param><param name="b"> </param>',
+            {"a": "  padded &  ", "b": " "},
+        ),
+        (
+            {"properties": {"city": {"type": "string"}}, "required": ["city"]},
+            "<param name = 'city'>Paris</param>",
+            {"city": "Paris"},
+        ),
+        (
+            {
+                "properties": {
+                    "obj": {"anyOf": [{"type": "object"}, {"type": "null"}]},
+                    "arr": {"type": ["array", "null"]},
+                }
+            },
+            """<param name="obj">{'a': True}</param><param name="arr">['one']</param>""",
+            {"obj": {"a": True}, "arr": ["one"]},
+        ),
+        (
+            {
+                "properties": {"city": {"type": "string"}},
+                "allOf": [
+                    {
+                        "allOf": [
+                            {
+                                "properties": {"code": {"type": "string"}},
+                                "required": ["code"],
+                            }
+                        ]
+                    }
+                ],
+            },
+            '<param name="city">Paris</param>',
+            None,
+        ),
+        (
+            {
+                "properties": {"city": {"type": "string"}},
+                "allOf": [
+                    {"properties": {"code": {"type": "string"}}, "required": ["code"]}
+                ],
+            },
+            '<param name="city">Paris</param><param name="code">123</param>',
+            {"city": "Paris", "code": "123"},
+        ),
+    ],
+)
+def test_minicpm5_xml_argument_schema(schema, params, expected):
+    tools = [dict(function=dict(name="lookup", parameters=schema))]
+    text = f'<function name="lookup">{params}</function>'
+    result = process_tool_calls(text, load_tool_module("minicpm5"), tools)
+    if expected is None:
+        assert result.calls == [] and result.remaining_text == text
+    else:
+        assert [json.loads(c["function"]["arguments"]) for c in result.calls] == [
+            expected
+        ]
 
 
 HARMONY_ANALYSIS_THEN_CALL = (
