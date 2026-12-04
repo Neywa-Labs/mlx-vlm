@@ -57,4 +57,6 @@ The shared video loader supplies sampled frames and timestamps. The processor al
 
 Molmo3-4B was checked with real text, image, point, and mask generation in all eight formats above. BF16 reproduced the reference coffee-image caption and spoon point; its spoon mask had 0.996 IoU against the upstream Transformers BF16 result. The 4-bit model was also checked with multiple images, video, and a grounded follow-up. These are functional checks, not a quality benchmark. The 8B configuration is covered by the same architecture; full 8B inference has not been validated.
 
-Image attention is bidirectional within each image span, so chunked prefill is disabled. Grounding state belongs to the individual prompt cache. Continuous batching, saved/shared prefix caches, speculative decoding, and KV-cache quantization are not supported for this port. Use a fresh cache for each complete multimodal prompt.
+Single-request chunked prefill preserves complete bidirectional visual spans. The requested `prefill_step_size` is a target: a chunk can be larger when needed to include an entire visual span. Text and separate video frames can be processed in successive chunks, with attention masks built per chunk and grounding state retained in the individual prompt cache.
+
+Continuous batching, saved/shared prefix caches, speculative decoding, and KV-cache quantization are not supported for this port. Use a fresh cache for each complete multimodal prompt.

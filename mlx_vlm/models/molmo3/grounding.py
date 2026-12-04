@@ -125,7 +125,7 @@ class GroundingMixin:
             result[b, : len(pos)] = pos
         return mx.array(result)
 
-    def build_image_cache(self, hidden, context):
+    def build_image_cache(self, image_hidden, context):
         c = self.config
         pooling = context.token_pooling
         b, p, s = pooling.shape
@@ -135,10 +135,7 @@ class GroundingMixin:
         ids = np.array(context.input_ids)
         is_high = ids == c.image_patch_id
         is_image = is_high | (ids == c.image_low_res_id)
-        token_rows = tuple(mx.array(x) for x in np.nonzero(valid))
-        image_rows = tuple(mx.array(x) for x in np.nonzero(is_image))
-        x_image = mx.zeros((b, p, hidden.shape[-1]), dtype=hidden.dtype)
-        x_image[token_rows] = self.x_norm(hidden)[image_rows]
+        x_image = self.x_norm(image_hidden)
         positions = self.image_pos_ids(context.input_ids, p)
         patch_k = (
             rope(self.patch_k(x_image), positions, c.pointer_rope_theta)

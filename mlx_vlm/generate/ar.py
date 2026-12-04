@@ -8,6 +8,7 @@ import os
 import sys
 import time
 import warnings
+from bisect import bisect_left
 from collections.abc import Generator
 from dataclasses import dataclass
 from typing import Any, Callable, Dict, List, Optional, Tuple, Union
@@ -452,6 +453,7 @@ def generate_step(
             }
         )
         kwargs.update(explicit_prompt_metadata)
+        chunk_boundaries = kwargs.pop("prefill_chunk_boundaries", None)
         policy_kwargs = kwargs
         if speculative_prefill_capture_kwargs:
             policy_kwargs = {**kwargs, **speculative_prefill_capture_kwargs}
@@ -476,6 +478,10 @@ def generate_step(
             for n in checkpoint_lengths
             if prompt_cache_checkpoint is not None and 0 < n < inputs_embeds.shape[1]
         )
+        if chunk_boundaries is not None:
+            # A cache snapshot cannot end inside an indivisible visual span.
+            safe_ends = set(chunk_boundaries)
+            checkpoint_lengths = [n for n in checkpoint_lengths if n in safe_ends]
         # Chunk whenever there is more than one prompt token left to process.
         # The chunk loop discards its output, so the [B, N, vocab] logits are
         # never evaluated; the unchunked path feeds the whole prompt to _step,
@@ -498,6 +504,18 @@ def generate_step(
                         and processed_tokens + n_to_process > checkpoint_lengths[0]
                     ):
                         n_to_process = checkpoint_lengths[0] - processed_tokens
+                    if chunk_boundaries is not None:
+                        index = bisect_left(
+                            chunk_boundaries, processed_tokens + n_to_process
+                        )
+                        end = chunk_boundaries[index]
+                        if end == total_tokens:
+                            # Leave the final span for the call that samples the
+                            # first token, even when it contains multiple tokens.
+                            end = chunk_boundaries[index - 1] if index else 0
+                        n_to_process = end - processed_tokens
+                        if n_to_process <= 0:
+                            break
                     chunk_kwargs = {
                         **kwargs,
                         **speculative_prefill.kwargs,
@@ -526,7 +544,8 @@ def generate_step(
                     mx.clear_cache()
                     pbar.update(n_to_process)
 
-            input_ids = input_ids[:, -1:]
+            if chunk_boundaries is None:
+                input_ids = input_ids[:, -1:]
 
         if padding_mask is not None:
             kwargs["mask"] = padding_mask

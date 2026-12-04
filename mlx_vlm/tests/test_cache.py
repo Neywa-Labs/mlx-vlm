@@ -166,6 +166,127 @@ def test_molmo3_reused_prefix_cache_is_rejected():
         model(mx.array([[3, 4]]), inputs_embeds=embeddings.inputs_embeds, cache=cache)
 
 
+@pytest.mark.parametrize("step", [1, 3, 64])
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "text",
+        "image",
+        "left_padding",
+        "grounded_prompt",
+        "two_images",
+        "adjacent_images",
+        "video",
+        "terminal_span",
+        "only_span",
+    ],
+)
+def test_molmo3_chunked_prefill_matches_full_generation(scenario, step):
+    mx.random.seed(17)
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    model.eval()
+    inputs = molmo3_visual_inputs(config, scenario)
+    features = model.get_input_embeddings(**inputs)
+    assert features.attention_mask_4d is None
+    prefill_ends = []
+    original = type(model).__call__
+
+    def record(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        if kwargs.get("inputs_embeds") is not None:
+            prefill_ends.append(kwargs["cache"][0].offset)
+        return result
+
+    def run(size):
+        cache = model.make_cache()
+        prefill_ends.clear()
+        with patch.object(type(model), "__call__", record):
+            output = list(
+                generate_step(
+                    inputs["input_ids"],
+                    model,
+                    inputs.get("pixel_values"),
+                    inputs.get("mask"),
+                    **{
+                        k: v
+                        for k, v in inputs.items()
+                        if k not in ("input_ids", "pixel_values", "mask")
+                    },
+                    prompt_cache=cache,
+                    prefill_step_size=size,
+                    max_tokens=3,
+                    temperature=0,
+                )
+            )
+        assert cache[0]._molmo3_prefill is None
+        return output, cache
+
+    expected, full_cache = run(None)
+    actual, chunk_cache = run(step)
+    assert prefill_ends[-1] == inputs["input_ids"].shape[1]
+    assert set(prefill_ends) <= set(features.prefill_chunk_boundaries)
+    if scenario != "only_span":
+        assert len(prefill_ends) > 1
+    assert [int(t) for t, _ in actual] == [int(t) for t, _ in expected]
+    for (_, logits), (_, reference) in zip(actual, expected):
+        np.testing.assert_allclose(
+            np.array(logits), np.array(reference), atol=2e-5, rtol=2e-5
+        )
+    if "pixel_values" in inputs:
+        for key in ("patch_k", "subpatch_k", "loc_k"):
+            np.testing.assert_allclose(
+                np.array(chunk_cache[0]._molmo3_grounding.image[key]),
+                np.array(full_cache[0]._molmo3_grounding.image[key]),
+                atol=2e-5,
+                rtol=2e-5,
+            )
+
+
+def test_molmo3_prefill_rejects_split_spans_and_foreign_context():
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    inputs = molmo3_visual_inputs(config)
+    features = model.get_input_embeddings(**inputs)
+    metadata = features.to_dict()
+    metadata.pop("inputs_embeds")
+    cache = model.make_cache()
+    with pytest.raises(ValueError, match="bidirectional visual span"):
+        model(
+            inputs["input_ids"][:, :3],
+            inputs_embeds=features.inputs_embeds[:, :3],
+            cache=cache,
+            **metadata,
+        )
+    assert cache[0].offset == 0
+    model(
+        inputs["input_ids"][:, :1],
+        inputs_embeds=features.inputs_embeds[:, :1],
+        cache=cache,
+        **metadata,
+    )
+    with pytest.raises(ValueError, match="before decoding"):
+        model(mx.array([[7]]), cache=cache)
+    foreign = model.get_input_embeddings(**inputs).to_dict()
+    foreign.pop("inputs_embeds")
+    with pytest.raises(ValueError, match="prefix-cache reuse"):
+        model(
+            inputs["input_ids"][:, 1:],
+            inputs_embeds=features.inputs_embeds[:, 1:],
+            cache=cache,
+            **foreign,
+        )
+    assert cache[0].offset == 1
+    model(
+        inputs["input_ids"][:, 1:],
+        inputs_embeds=features.inputs_embeds[:, 1:],
+        cache=cache,
+        **metadata,
+    )
+    assert cache[0].offset == inputs["input_ids"].shape[1]
+    assert cache[0]._molmo3_prefill is None
+
+
 def _make_kv_cache(batch_size=1, length=3, factory=KVCache):
     cache = factory()
     keys = mx.arange(batch_size * 2 * length * 4).reshape(batch_size, 2, length, 4)

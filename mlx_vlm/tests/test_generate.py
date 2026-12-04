@@ -2991,6 +2991,71 @@ def test_generate_step_preserves_history_across_prefill(
         assert history == prompt[0].tolist() + tokens[:i]
 
 
+@pytest.mark.parametrize(
+    "boundaries",
+    [[1, 6, 7], [1, 6], [6]],
+    ids=["trailing-text", "terminal-span", "only-span"],
+)
+@pytest.mark.parametrize("step", [1, 3, 2048])
+@pytest.mark.parametrize("checkpoints", [False, True])
+def test_generate_step_respects_indivisible_prefill_spans(
+    boundaries, step, checkpoints
+):
+    length = boundaries[-1]
+    ids = mx.arange(1, length + 1)[None]
+    ends, snapshots = [], []
+
+    def forward(inputs, inputs_embeds=None, cache=None, **kwargs):
+        if inputs_embeds is not None:
+            assert mx.array_equal(inputs_embeds[..., 0], inputs).item()
+        values = inputs[:, None, :, None].astype(mx.float32)
+        keys, _ = cache[0].update_and_fetch(values, values)
+        if inputs_embeds is not None:
+            ends.append(cache[0].offset)
+        scores = -mx.abs(mx.arange(32) - (keys.sum() % 32))
+        return LanguageModelOutput(logits=scores[None, None])
+
+    model = SimpleNamespace(
+        config=SimpleNamespace(),
+        language_model=forward,
+        get_input_embeddings=lambda *args, **kwargs: InputEmbeddingsFeatures(
+            inputs_embeds=ids[..., None].astype(mx.float32),
+            prefill_chunk_boundaries=boundaries,
+        ),
+    )
+
+    def run(size):
+        return list(
+            generate_module.generate_step(
+                ids,
+                model,
+                None,
+                None,
+                prompt_cache=[KVCache()],
+                prefill_step_size=size,
+                max_tokens=3,
+                temperature=0,
+                prompt_cache_checkpoint_lengths=(
+                    list(range(1, length)) if checkpoints else None
+                ),
+                prompt_cache_checkpoint=lambda n, cache: snapshots.append(
+                    (n, cache[0].offset)
+                ),
+            )
+        )
+
+    expected = run(None)
+    ends.clear()
+    actual = run(step)
+    assert ends[-1] == length and set(ends) <= set(boundaries)
+    assert len(ends) > 1 if len(boundaries) > 1 else len(ends) == 1
+    assert [int(t) for t, _ in actual] == [int(t) for t, _ in expected]
+    for (_, scores), (_, reference) in zip(actual, expected):
+        np.testing.assert_array_equal(np.array(scores), np.array(reference))
+    if checkpoints:
+        assert snapshots == [(n, n) for n in boundaries[:-1]]
+
+
 @pytest.mark.parametrize("batch", [False, True])
 @pytest.mark.parametrize("prefill_step_size", [1, 2, 4, 2048])
 def test_nemotron_visual_prefix_chunked_generation(
