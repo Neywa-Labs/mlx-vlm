@@ -20,6 +20,7 @@ class MessageFormat(Enum):
     START_IMAGE_TOKEN = "start_image_token"
     IMAGE_TOKEN_SPACE = "image_token_space"
     IMAGE_TOKEN_NEWLINE = "image_token_newline"
+    IMAGE_TOKEN_NEWLINE_INLINE = "image_token_newline_inline"
     SINGLE_IMAGE_TOKEN = "single_image_token"
     IMAGE_TOKEN_WRAPPED = "image_token_wrapped"
     NUMBERED_IMAGE_TOKENS = "numbered_image_tokens"
@@ -61,6 +62,8 @@ MODEL_CONFIG = {
     "prism_hadamard_qwen35": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen4_exp": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_omni_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpmo": MessageFormat.IMAGE_TOKEN,
     "minicpmv4_6": MessageFormat.IMAGE_TOKEN_WRAPPED,
@@ -100,6 +103,7 @@ MODEL_CONFIG = {
     "mllama": MessageFormat.LIST_WITH_IMAGE,
     "pixtral": MessageFormat.LIST_WITH_IMAGE_TYPE_TEXT,
     "molmo2": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "molmo3": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "molmo_point": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "step3p7": MessageFormat.IMAGE_PATCH_TOKEN,
     "minimax_m3_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -115,7 +119,7 @@ MODEL_CONFIG = {
     "multi_modality": MessageFormat.IMAGE_TOKEN,
     "deepseek_vl_v2": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "deepseekocr_2": MessageFormat.IMAGE_TOKEN_NEWLINE,
-    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE,
+    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE,
     "unlimited_svg": MessageFormat.IMAGE_TOKEN_SPACE,
     "unlimited-ocr": MessageFormat.SINGLE_IMAGE_TOKEN,
     "phi4-siglip": MessageFormat.IMAGE_TOKEN_NEWLINE,
@@ -141,6 +145,8 @@ MODEL_CONFIG = {
     "hrm_text": MessageFormat.TEXT_ONLY,
     "minimax_m3": MessageFormat.TEXT_ONLY,
     "qwen3_5_text": MessageFormat.TEXT_ONLY,
+    "qwen4_text": MessageFormat.TEXT_ONLY,
+    "qwen4_moe_text": MessageFormat.TEXT_ONLY,
     "limite": MessageFormat.TEXT_ONLY,
 }
 
@@ -349,6 +355,7 @@ class MessageFormatter:
 
         # Handle video format for specific models
         if self.model_name in [
+            "molmo3",
             "qwen2_vl",
             "qwen2_5_vl",
             "mimo_v2",
@@ -360,6 +367,8 @@ class MessageFormatter:
             "prism_hadamard_qwen35",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4",
+            "qwen4_moe",
             "qwen3_omni_moe",
             "gemma4",
             "gemma4_unified",
@@ -422,6 +431,9 @@ class MessageFormatter:
             ),
             MessageFormat.IMAGE_TOKEN_NEWLINE: partial(
                 self._format_with_token, token="<image>\n"
+            ),
+            MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE: partial(
+                self._format_with_token, token="<image>\n", preserve_inline_images=True
             ),
             MessageFormat.SINGLE_IMAGE_TOKEN: partial(
                 self._format_with_token, token="<image>", repeat_image_token=False
@@ -1045,6 +1057,10 @@ def apply_chat_template(
     model_type = config["model_type"]
     if "UnlimitedSVGForCausalLM" in (config.get("architectures") or ()):
         model_type = "unlimited_svg"
+    elif model_type.lower() == "deepseek_vl_v2":
+        from .utils import get_model_type
+
+        model_type = get_model_type(config)
 
     # Use standard formatting for text-only models.
     if model_type.lower() not in MODEL_CONFIG:

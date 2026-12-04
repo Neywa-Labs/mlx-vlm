@@ -49,6 +49,7 @@ from mlx_vlm.utils import (
     load_config,
     load_model,
     sharded_load,
+    update_module_configs,
 )
 
 
@@ -1334,6 +1335,7 @@ class ModelChecks:
         batch = kwargs.pop("batch_size", 1)
         flat = (
             "qwen2_5_vl qwen3_5 qwen3_5_moe qwen4_exp "
+            "qwen4_vision qwen4_moe_vision "
             "glm4v_moe glm4v hunyuan_vl siglip2_vision_model mimovl siglip2_navit"
         ).split()
         shape = (
@@ -1633,6 +1635,137 @@ def test_model_contract(case):
         getattr(checks, kind)(*args, **kwargs)
 
 
+def molmo3_visual_inputs(c):
+    return dict(
+        input_ids=mx.array(
+            [
+                [
+                    1,
+                    c.low_res_image_start_token_id,
+                    c.image_low_res_id,
+                    c.image_start_token_id,
+                    c.image_patch_id,
+                    c.image_end_token_id,
+                    2,
+                ]
+            ]
+        ),
+        pixel_values=mx.full(
+            (1, 1, 4, c.vision_config.patch_size**2 * c.vision_config.num_channels),
+            128,
+            dtype=mx.uint8,
+        ),
+        token_pooling=mx.array([[[0, 1, 2, 3], [0, 1, 2, 3]]]),
+        patch_pos_ids=mx.array(np.stack(np.indices((1, 2, 2)), -1).reshape(1, 1, 4, 3)),
+    )
+
+
+def test_molmo3_image_attention_does_not_cross_text_or_frame_boundaries():
+    module, c = regression_config(model_case("molmo3"))
+    ids = mx.array(
+        [
+            [
+                1,
+                c.image_start_token_id,
+                c.image_patch_id,
+                c.image_end_token_id,
+                2,
+                c.frame_start_token_id,
+                c.image_patch_id,
+                c.frame_start_token_id,
+                c.image_patch_id,
+                3,
+            ]
+        ]
+    )
+    mask = np.array(module.molmo3.bidirectional_mask(ids, c))[0, 0]
+    assert mask[1, 3] and mask[2, 3]
+    assert not mask[0, 1] and not mask[1, 6]
+    assert mask[5, 6] and not mask[6, 8]
+    assert mask[7, 8] and not mask[8, 9]
+
+
+def test_molmo3_grounding_requires_image_and_matching_ids():
+    module, c = regression_config(model_case("molmo3"))
+    model = module.Model(c)
+    with pytest.raises(ValueError, match="requires images"):
+        model(mx.array([[1, c.point_patch_id, c.point_subpatch_id, c.point_loc_id]]))
+    inputs = molmo3_visual_inputs(c)
+    inputs["input_ids"] = mx.concatenate(
+        [
+            inputs["input_ids"],
+            mx.array([[c.point_patch_id, c.point_subpatch_id, c.point_loc_id, 1]]),
+        ],
+        -1,
+    )
+    with pytest.raises(ValueError, match="matching input_point_ids"):
+        model(**inputs)
+    inputs["input_point_ids"] = mx.array([[[1, 0, 0]]])
+    assert np.isfinite(np.array(model(**inputs).logits)).all()
+
+
+def test_molmo3_source_convolution_layout_is_idempotent():
+    module, _ = regression_config(model_case("molmo3"))
+    weights = {
+        "model.subpatch_conv.proj.weight": mx.arange(16 * 24)
+        .reshape(16, 24, 1, 1)
+        .astype(mx.float32),
+        "model.vit.transformer.resblocks.0.attention.wq.weight": mx.ones((12, 12)),
+    }
+    mapped = module.Model.sanitize(weights)
+    assert mapped["model.subpatch_conv.proj.weight"].shape == (16, 1, 1, 24)
+    assert "model.vit.resblocks.0.attention.wq.weight" in mapped
+    for k, v in module.Model.sanitize(mapped).items():
+        np.testing.assert_array_equal(np.array(v), np.array(mapped[k]))
+
+
+@pytest.mark.parametrize(
+    "bits,group,mode",
+    [
+        (4, 64, "affine"),
+        (5, 64, "affine"),
+        (6, 64, "affine"),
+        (8, 64, "affine"),
+        (4, 32, "mxfp4"),
+        (4, 16, "nvfp4"),
+        (8, 32, "mxfp8"),
+    ],
+)
+def test_molmo3_quantization_preserves_spatial_heads_and_reloads(bits, group, mode):
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    predicate = lambda path, module: hasattr(
+        module, "to_quantized"
+    ) and model.quant_predicate(path, module)
+    nn.quantize(
+        model, group_size=group, bits=bits, mode=mode, class_predicate=predicate
+    )
+    assert isinstance(model.lm_head, nn.QuantizedLinear)
+    assert isinstance(model.model.transformer.blocks[0].att_proj, nn.QuantizedLinear)
+    assert isinstance(model.model.patch_q, nn.Linear)
+    assert isinstance(model.model.vit.patch_embedding, nn.Linear)
+    assert model.model.transformer.wte.embedding.dtype == mx.float32
+    restored = module.Model(build_config(module, model_case("molmo3")["config"]))
+    nn.quantize(
+        restored, group_size=group, bits=bits, mode=mode, class_predicate=predicate
+    )
+    restored.load_weights(tree_flatten(model.parameters()), strict=True)
+    output = model(mx.array([[1, 2, 3]])).logits
+    np.testing.assert_array_equal(
+        np.array(restored(mx.array([[1, 2, 3]])).logits), np.array(output)
+    )
+    assert output.shape == (1, 3, 256) and np.isfinite(np.array(output)).all()
+
+
+def test_molmo3_mask_diffusion_preserves_constant_field():
+    module = importlib.import_module("mlx_vlm.models.molmo3.grounding")
+    mask = mx.full((2, 1, 5, 6), 0.25)
+    weights = mx.random.normal((2, 8, 5, 6))
+    np.testing.assert_array_equal(
+        np.array(module.diffuse_mask(mask, weights, 3)), np.array(mask)
+    )
+
+
 def regression_cases(check):
     return [
         case
@@ -1641,8 +1774,8 @@ def regression_cases(check):
     ]
 
 
-def regression_config(case, overrides=None):
-    """Reuse a model case with ordinary constructor-value overrides."""
+def regression_fields(case, overrides=None):
+    """Return fresh constructor values for a model case and its regressions."""
     fields = copy.deepcopy(case["config"])
     for updates in (case.get("regression", {}).get("config", {}), overrides or {}):
         for name, value in updates.items():
@@ -1650,8 +1783,13 @@ def regression_config(case, overrides=None):
                 fields[name].update(copy.deepcopy(value))
             else:
                 fields[name] = copy.deepcopy(value)
+    return fields
+
+
+def regression_config(case, overrides=None):
+    """Reuse a model case with ordinary constructor-value overrides."""
     module = importlib.import_module("mlx_vlm.models." + case["module"])
-    return module, build_config(module, fields)
+    return module, build_config(module, regression_fields(case, overrides))
 
 
 def regression_model(case):
@@ -7092,7 +7230,18 @@ def test_deepseek_ocr_clip_norm_default():
                 "model_type": "deepseek_vl_v2",
                 "architectures": ["UnlimitedSVGForCausalLM", "DeepseekOCRForCausalLM"],
             },
-            "deepseekocr",
+            "unlimited_svg",
+        ),
+        (
+            {
+                "model_type": "deepseekocr",
+                "architectures": ["UnlimitedSVGForCausalLM"],
+            },
+            "unlimited_svg",
+        ),
+        (
+            {"model_type": "unlimited_svg"},
+            "unlimited_svg",
         ),
         (
             {
@@ -7114,6 +7263,27 @@ def test_get_model_and_args_routes_deepseekocr_and_unlimited_svg(config, expecte
     model_class, model_type = get_model_and_args(config)
     assert model_type == expected
     assert model_class.__name__ == f"mlx_vlm.models.{expected}"
+    if expected == "unlimited_svg":
+        from mlx_vlm.models import deepseekocr
+
+        assert model_class.Model is deepseekocr.Model
+        assert model_class.ModelConfig is deepseekocr.ModelConfig
+        assert model_class.LanguageModel is deepseekocr.LanguageModel
+        assert model_class.VisionModel is deepseekocr.VisionModel
+        config.update(
+            text_config={"vocab_size": 256},
+            vision_config={"model_type": "vision"},
+            projector_config={"n_embed": 128},
+        )
+        model_config = update_module_configs(
+            model_class.ModelConfig.from_dict(config),
+            model_class,
+            config,
+            ["text", "vision", "perceiver", "projector", "audio"],
+        )
+        assert model_config.text_config.vocab_size == 256
+        assert model_config.vision_config.model_type == "vision"
+        assert model_config.projector_config.n_embed == 128
 
 
 def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
@@ -7144,6 +7314,8 @@ def test_deepseek_ocr_processor_inference_mode_only_strips_eos():
     proc.image_token_id = 128815
     proc.ignore_id = -100
     proc.image_transform = ImageTransform()
+    proc.patch_size = 16
+    proc.downsample_ratio = 4
 
     img = Image.new("RGB", (64, 64), (127, 127, 127))
     out_plain = proc.process_one(
@@ -9637,3 +9809,274 @@ def test_mistral_contrastive_checkpoint_roundtrip(
     np.testing.assert_array_equal(
         restored.get_image_features(pixels), model.get_image_features(pixels)
     )
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+def test_qwen4_config_and_loader(case):
+    family = case["module"]
+    values = regression_fields(case)
+    module, kind = get_model_and_args(values)
+    config = module.ModelConfig.from_dict(values)
+    assert kind == family
+    assert asdict(module.ModelConfig.from_dict(asdict(config))) == asdict(config)
+    model = module.Model(config)
+    text = getattr(config, "text_config", config)
+    assert text.output_gate_type == "silu"
+    assert model.language_model.layers[1].self_attn.indexer.head_dim == 16
+    if "moe" not in family:
+        assert all(
+            "ple" not in layer and "switch_mlp" not in layer.mlp
+            for layer in model.language_model.layers
+        )
+        assert "num_experts" not in asdict(text)
+    weights = dict(tree_flatten(model.parameters()))
+    sanitized = model.sanitize(weights)
+    assert sanitized.keys() == weights.keys()
+    for key in weights:
+        assert mx.array_equal(sanitized[key], weights[key])
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("tied", [False, True])
+def test_qwen4_quantized_roundtrip(tmp_path, case, tied):
+    mx.random.seed(7)
+    values = regression_fields(case)
+    values.get("text_config", values)["tie_word_embeddings"] = tied
+    module, _ = get_model_and_args(values)
+    model = module.Model(module.ModelConfig.from_dict(values))
+    # Small matrices need group 32; PLE rows and narrower indexer projections
+    # remain floating point. The loader must infer this from saved tensors.
+    nn.quantize(
+        model,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda _, m: (
+            isinstance(m, (nn.Linear, nn.Embedding))
+            and m.weight.shape[-1] % 32 == 0
+            and m.weight.size % 64 == 0
+        ),
+    )
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"),
+        dict(tree_flatten(model.parameters())),
+        metadata={"format": "mlx"},
+    )
+    values["quantization"] = {"group_size": 32, "bits": 4}
+    (tmp_path / "config.json").write_text(json.dumps(values))
+    loaded = load_model(tmp_path)
+    ids = mx.array([[3, 5, 7, 9, 11]])
+    expected = model.language_model(ids).logits
+    actual = loaded.language_model(ids).logits
+    assert mx.allclose(actual, expected, atol=1e-5)
+    cache = loaded.language_model.make_cache()
+    loaded.language_model(ids[:, :-1], cache=cache)
+    decoded = loaded.language_model(ids[:, -1:], cache=cache).logits
+    assert mx.allclose(decoded, actual[:, -1:], atol=2e-3)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [case for case in regression_cases("qwen4") if "moe" in case["module"]],
+    ids=lambda c: c["id"],
+)
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("layout", ["mlx", "original", "flat", "indexed"])
+def test_qwen4_ngram_offloading(tmp_path, case, dtype, layout):
+    from mlx_vlm.load_progress import evaluate_model
+    from mlx_vlm.models.qwen4_exp.ple_storage import OffloadedNGramEmbedding
+
+    mx.random.seed(7)
+    values = regression_fields(case)
+    module, _ = get_model_and_args(values)
+    model = module.Model(module.ModelConfig.from_dict(values))
+    model.eval()
+    table = model.language_model.layers[0].ple.ple_embedding.ngram_embedding
+    for shard in table.shards:
+        shard.weight = shard.weight.astype(dtype)
+    ids = mx.array([[0, table.shard_offsets[1], table.shard_offsets[-1] - 1, 0]])
+    expected_rows = table(ids)
+    tokens = mx.array([[3, 5, 2, 9, 11]])  # Include an EOS n-gram boundary.
+    expected_logits = model.language_model(tokens).logits
+    mx.eval(expected_rows, expected_logits)
+    weights = dict(tree_flatten(model.parameters()))
+    prefix = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding."
+    table_keys = {key for key in weights if key.startswith(prefix)}
+    if layout in {"original", "flat"}:
+        native_prefix = prefix.replace(
+            "language_model.model.",
+            "model." if case["module"].endswith("_text") else "model.language_model.",
+        )
+        if layout == "flat":
+            weights[native_prefix + "weight"] = mx.concatenate(
+                [
+                    weights.pop(prefix + f"shards.{i}.weight")
+                    for i in range(len(table.shards))
+                ]
+            )
+        else:
+            for i in range(len(table.shards)):
+                weights[native_prefix + f"shard_{i}.weight"] = weights.pop(
+                    prefix + f"shards.{i}.weight"
+                )
+    if layout == "indexed":
+        tables = {key: weights.pop(key) for key in table_keys}
+        mx.save_safetensors(str(tmp_path / "tables.safetensors"), tables)
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps(
+                {
+                    "weight_map": {
+                        **dict.fromkeys(weights, "model.safetensors"),
+                        **dict.fromkeys(tables, "tables.safetensors"),
+                    }
+                }
+            )
+        )
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(values))
+
+    def evaluate_resident(model, *args, **kwargs):
+        # This is the regression: no PLE table may reach eager evaluation,
+        # including the loader's layer-by-layer progress callback path.
+        assert table_keys.isdisjoint(dict(tree_flatten(model.parameters())))
+        return evaluate_model(model, *args, **kwargs)
+
+    with patch(
+        "mlx_vlm.utils.evaluate_model", side_effect=evaluate_resident
+    ) as evaluate:
+        loaded = load_model(
+            tmp_path,
+            progress_callback=(lambda event: None) if layout == "indexed" else None,
+        )
+    evaluate.assert_called_once()
+    loaded_table = loaded.language_model.layers[0].ple.ple_embedding.ngram_embedding
+    assert all(
+        isinstance(shard, OffloadedNGramEmbedding) for shard in loaded_table.shards
+    )
+    assert loaded_table(ids).dtype == dtype
+    assert mx.array_equal(loaded_table(ids), expected_rows)
+    assert loaded_table(mx.array([], dtype=mx.int32)).shape == (0, table.dims)
+    assert mx.array_equal(loaded.language_model(tokens).logits, expected_logits)
+    assert table_keys <= dict(tree_flatten(loaded.parameters())).keys()
+    cache = loaded.language_model.make_cache()
+    loaded.language_model(tokens[:, :3], cache=cache)
+    decoded = loaded.language_model(tokens[:, 3:], cache=cache).logits
+    assert mx.allclose(decoded, expected_logits[:, 3:], atol=2e-3)
+
+    lazy = load_model(tmp_path, lazy=True)
+    exported = tmp_path / "exported"
+    exported.mkdir()
+    lazy.save_weights(str(exported / "model.safetensors"))
+    (exported / "config.json").write_text(json.dumps(values))
+    exported_weights = mx.load(str(exported / "model.safetensors"))
+    for i, shard in enumerate(table.shards):
+        assert mx.array_equal(
+            exported_weights[prefix + f"shards.{i}.weight"], shard.weight
+        )
+    reloaded = load_model(exported)
+    assert mx.array_equal(reloaded.language_model(tokens).logits, expected_logits)
+
+
+def test_qwen4_ngram_offloading_validates_shape(tmp_path):
+    values = regression_fields(model_case("qwen4_moe"))
+    module, _ = get_model_and_args(values)
+    model = module.Model(module.ModelConfig.from_dict(values))
+    weights = dict(tree_flatten(model.parameters()))
+    key = "language_model.model.layers.0.ple.ple_embedding.ngram_embedding.shards.0.weight"
+    weights[key] = weights[key][:-1]
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    (tmp_path / "config.json").write_text(json.dumps(values))
+    with pytest.raises(ValueError, match="Expected shape"):
+        load_model(tmp_path)
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+def test_qwen4_rope_and_gate_defaults(case):
+    module = importlib.import_module("mlx_vlm.models." + case["module"])
+    values = regression_fields(case)
+    text_values = values.get("text_config", values)
+    text_values["rope_parameters"] = {"rope_type": "default"}
+    config = module.ModelConfig.from_dict(values)
+    text = getattr(config, "text_config", config)
+    assert text.rope_parameters["rope_theta"] == 10000.0
+    assert text.rope_parameters["partial_rotary_factor"] == 1.0
+    assert text.output_gate_type == "silu"
+    text_values["output_gate_type"] = "sigmoid"
+    config = module.ModelConfig.from_dict(values)
+    assert getattr(config, "text_config", config).output_gate_type == "sigmoid"
+
+
+@pytest.fixture
+def qwen4_reference_checkpoint(tmp_path, case, original_format):
+    family = case["module"]
+    torch = pytest.importorskip("torch")
+    transformers = pytest.importorskip("transformers")
+    if not hasattr(transformers, "Qwen4Config"):
+        pytest.skip("Requires Transformers with Qwen4 support")
+    prefix = "Qwen4Moe" if "moe" in family else "Qwen4"
+    text_only = family.endswith("_text")
+    config_cls = getattr(
+        transformers, prefix + ("TextConfig" if text_only else "Config")
+    )
+    model_cls = getattr(
+        transformers,
+        prefix + ("ForCausalLM" if text_only else "ForConditionalGeneration"),
+    )
+    values = regression_fields(case)
+    values.get("text_config", values)["tie_word_embeddings"] = not original_format
+    if "moe" in family:
+        values.get("text_config", values)["norm_topk_prob"] = original_format
+    if not text_only:
+        values["tie_word_embeddings"] = not original_format
+    config = config_cls(**values)
+    torch.manual_seed(7)
+    reference = model_cls(config).eval()
+    with torch.no_grad():
+        for name, parameter in reference.named_parameters():
+            if ".ple." in name and "conv" in name and parameter.ndim > 1:
+                parameter.normal_(std=0.02)
+    reference.save_pretrained(tmp_path, save_original_format=original_format)
+
+    # CPU float32 is the strict mathematical comparator. Metal float32 matmul
+    # can use reduced-precision multiplication on some Apple GPUs.
+    previous_device = mx.default_device()
+    try:
+        mx.set_default_device(mx.cpu)
+        model = load_model(tmp_path)
+        yield model, reference, torch
+    finally:
+        mx.set_default_device(previous_device)
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("original_format", [False, True])
+def test_qwen4_transformers_forward_parity(qwen4_reference_checkpoint, case):
+    model, reference, torch = qwen4_reference_checkpoint
+    text_only = case["module"].endswith("_text")
+    ids = np.array([[3 + (i * 7) % 50 for i in range(48)]])
+    with torch.no_grad():
+        expected = reference(torch.tensor(ids), use_cache=False).logits.numpy()
+    actual = np.array(model.language_model(mx.array(ids)).logits)
+    np.testing.assert_allclose(actual, expected, atol=2e-6, rtol=2e-5)
+    if not text_only:
+        for modality, token in (("image", 60), ("video", 61)):
+            image_ids = np.array([[3, 59, token, 4, 5]])
+            pixels = np.random.default_rng(42).normal(size=(4, 24)).astype(np.float32)
+            grid = np.array([[1, 2, 2]])
+            torch_kwargs = {
+                (
+                    "pixel_values" if modality == "image" else "pixel_values_videos"
+                ): torch.tensor(pixels),
+                f"{modality}_grid_thw": torch.tensor(grid),
+                "mm_token_type_ids": torch.tensor(
+                    [[0, 0, 1 if modality == "image" else 2, 0, 0]]
+                ),
+            }
+            with torch.no_grad():
+                expected = reference(
+                    torch.tensor(image_ids), use_cache=False, **torch_kwargs
+                ).logits.numpy()
+            mlx_kwargs = {
+                key: mx.array(value.numpy()) for key, value in torch_kwargs.items()
+            }
+            actual = np.array(model(mx.array(image_ids), **mlx_kwargs).logits)
+            np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-4)

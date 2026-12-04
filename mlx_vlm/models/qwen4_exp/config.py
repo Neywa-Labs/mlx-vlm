@@ -127,7 +127,9 @@ class TextConfig(BaseModelConfig):
                 "indexer_budget must be divisible by indexer_compress_ratio"
             )
         ngram_heads = (self.ngram_size - 1) * self.heads_per_ngram
-        if ngram_heads <= 0 or self.ple_embed_dim % ngram_heads:
+        if self.ple_layer_ids and (
+            ngram_heads <= 0 or self.ple_embed_dim % ngram_heads
+        ):
             raise ValueError(
                 "ple_embed_dim must be divisible by the total number of n-gram heads"
             )
@@ -183,6 +185,7 @@ class ModelConfig(BaseModelConfig):
     eos_token_id: Optional[Union[int, List[int]]] = None
     quantization: Optional[Dict] = None
     quantization_config: Optional[Dict] = None
+    model_path: Optional[str] = None
 
     def __post_init__(self):
         if self.image_token_index is None:

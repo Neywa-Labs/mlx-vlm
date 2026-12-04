@@ -93,6 +93,14 @@ from mlx_vlm.tests.test_models import (
     make_ernie55_model,
     make_inkling2_model,
     model_case,
+    molmo3_visual_inputs,
+)
+from mlx_vlm.tests.test_models import (
+    qwen4_reference_checkpoint as qwen4_reference_checkpoint,
+)
+from mlx_vlm.tests.test_models import (
+    regression_cases,
+    regression_config,
     tiny_language_model,
 )
 from mlx_vlm.turboquant import (
@@ -106,6 +114,56 @@ from mlx_vlm.turboquant import (
 from mlx_vlm.vision_cache import VisionFeatureCache, processed_image_key
 
 # Cache lifecycle
+
+
+def test_molmo3_cached_decode_and_left_padding():
+    mx.random.seed(7)
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    model.eval()
+    ids = mx.array([[1, 5, 6, 7]])
+    full = model(ids).logits
+    cache = model.make_cache()
+    model(ids[:, :3], cache=cache)
+    decoded = model(ids[:, 3:], cache=cache).logits
+    np.testing.assert_allclose(
+        np.array(decoded[:, -1]), np.array(full[:, -1]), atol=2e-5, rtol=2e-5
+    )
+    padded = mx.array([[0, 0, 1, 5, 6]])
+    cache = model.make_cache()
+    model(padded, mask=mx.array([[0, 0, 1, 1, 1]]), cache=cache)
+    decoded = model(mx.array([[7]]), cache=cache).logits
+    np.testing.assert_allclose(
+        np.array(decoded[:, -1]), np.array(full[:, -1]), atol=2e-5, rtol=2e-5
+    )
+
+
+def test_molmo3_grounding_is_per_cache_and_reset_for_text():
+    module, c = regression_config(model_case("molmo3"))
+    model = module.Model(c)
+    a, b = model.make_cache(), model.make_cache()
+    first = model(**molmo3_visual_inputs(c), cache=a)
+    assert np.isfinite(np.array(first.logits)).all()
+    assert len(model.grounding(a)) == 1 and model.grounding(b) == []
+    state = a[0]._molmo3_grounding
+    state.patch_resolved[0] = True
+    state.prev_token[0] = c.point_patch_id
+    model(mx.array([[c.point_subpatch_id]]), cache=a)
+    model(mx.array([[c.point_loc_id]]), cache=a)
+    assert len(model.grounding(a)[0].point_ids) == 1
+    assert model.grounding(b) == []
+    model(mx.array([[1, 2, 3]]), cache=b)
+    assert model.grounding(b) == []
+
+
+def test_molmo3_reused_prefix_cache_is_rejected():
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    cache = model.make_cache()
+    model(mx.array([[1, 2]]), cache=cache)
+    embeddings = model.get_input_embeddings(mx.array([[3, 4]]))
+    with pytest.raises(ValueError, match="prefix-cache reuse"):
+        model(mx.array([[3, 4]]), inputs_embeds=embeddings.inputs_embeds, cache=cache)
 
 
 def _make_kv_cache(batch_size=1, length=3, factory=KVCache):
@@ -4883,3 +4941,37 @@ def test_ernie55_cache_merge_extract_filter_and_reset():
         atol=2e-5,
         rtol=2e-5,
     )
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("original_format", [False, True])
+def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoint):
+    model, reference, torch = qwen4_reference_checkpoint
+    ids = np.array([[3 + (i * 7) % 50 for i in range(48)]])
+    with torch.no_grad():
+        expected = reference(torch.tensor(ids), use_cache=False).logits.numpy()
+    cache = model.language_model.make_cache()
+    chunks = [
+        np.array(model.language_model(mx.array(ids[:, start:end]), cache=cache).logits)
+        for start, end in [(0, 3), (3, 13), (13, 29), (29, 47), (47, 48)]
+    ]
+    np.testing.assert_allclose(
+        np.concatenate(chunks, axis=1), expected, atol=2e-6, rtol=2e-5
+    )
+
+    # Compare actual autoregressive token selection, not just one forward.
+    reference_ids = torch.tensor(ids)
+    mlx_logits = mx.array(chunks[-1][:, -1:])
+    for _ in range(16):
+        with torch.no_grad():
+            next_id = (
+                reference(reference_ids, use_cache=False)
+                .logits[:, -1]
+                .argmax(-1, keepdim=True)
+            )
+        np.testing.assert_array_equal(
+            np.array(mx.argmax(mlx_logits[:, -1], -1, keepdims=True)),
+            next_id.numpy(),
+        )
+        reference_ids = torch.cat([reference_ids, next_id], dim=1)
+        mlx_logits = model.language_model(mx.array(next_id.numpy()), cache=cache).logits
