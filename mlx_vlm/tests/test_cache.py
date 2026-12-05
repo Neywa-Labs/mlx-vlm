@@ -4975,3 +4975,264 @@ def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoin
         )
         reference_ids = torch.cat([reference_ids, next_id], dim=1)
         mlx_logits = model.language_model(mx.array(next_id.numpy()), cache=cache).logits
+
+
+@pytest.mark.parametrize("bits,prefix_len", [(4, 32), (8, 48)])
+def test_qsa_quantized_decode_gathers_selected_blocks_and_matches_dense(
+    bits, prefix_len, monkeypatch
+):
+    from mlx_vlm.models.qwen4_exp import qsa_kernel
+    from mlx_vlm.models.qwen4_exp.qsa_kernel import (
+        QSAExecutionPlan,
+        dispatch_qsa_attention,
+        qsa_gathered_quantized_decode,
+        select_qsa_execution_plan,
+    )
+
+    _, text_cfg = apc_config("qwen4_exp", text_only=True)
+    # Match head_dim and indexer_head_dim to 32 so QuantizedKVCache(group_size=32) and RoPE dims align
+    text_cfg.head_dim = 32
+    text_cfg.indexer_head_dim = 32
+    text_cfg.indexer_budget = 8
+    text_cfg.indexer_compress_ratio = 2
+    attn = Qwen4ExpAttention(text_cfg)
+    mx.eval(attn.parameters())
+
+    # Exercise the real generate() path: prefill into float QSAKVCache, then to_quantized().
+    float_sparse = QSAKVCache()
+    float_dense = QSAKVCache()
+
+    mx.random.seed(42 + bits)
+    prefix = (
+        mx.random.normal((1, prefix_len, text_cfg.hidden_size), dtype=mx.float16) + 1.5
+    )
+    attn(prefix, mask="causal", cache=float_sparse)
+    attn(prefix, mask="causal", cache=float_dense)
+    mx.eval(float_sparse.state[:2], float_dense.state[:2])
+
+    cache_sparse = float_sparse.to_quantized(group_size=32, bits=bits)
+    cache_dense = float_dense.to_quantized(group_size=32, bits=bits)
+    assert isinstance(cache_sparse.keys, tuple)
+    assert isinstance(cache_sparse.values, tuple)
+    assert cache_sparse.memory_profile(prefix_len) is not None
+
+    gather_calls = 0
+    orig_gather = qsa_kernel.qsa_gathered_quantized_decode
+
+    def _spy_gather(*args, **kwargs):
+        nonlocal gather_calls
+        gather_calls += 1
+        return orig_gather(*args, **kwargs)
+
+    monkeypatch.setattr(qsa_kernel, "qsa_gathered_quantized_decode", _spy_gather)
+
+    for step in range(4):
+        tok = mx.random.normal((1, 1, text_cfg.hidden_size), dtype=mx.float16) + 1.5
+        out_sparse = attn(tok, mask="causal", cache=cache_sparse)
+
+        sel = attn.indexer.select(tok, cache_dense, None)
+        assert sel is not None
+        dense_mask = attn.indexer.build_mask(sel)
+        q_proj, k_new, v_new = attn.q_proj(tok), attn.k_proj(tok), attn.v_proj(tok)
+        queries, keys, values, gate, _ = attn._prepare_projected_qkv(
+            q_proj, k_new, v_new, cache_dense, None, None, dense_mask
+        )
+        plan = select_qsa_execution_plan(
+            queries,
+            keys,
+            values,
+            sel.selected_blocks,
+            sel.query_ends,
+            block_size=attn.indexer.compress_ratio,
+            causal=True,
+            kv_bits=bits,
+        )
+        assert plan is QSAExecutionPlan.GATHERED_QUANTIZED_DECODE
+        sparse_direct = dispatch_qsa_attention(
+            mx.array(queries),
+            keys,
+            values,
+            sel.selected_blocks,
+            sel.query_ends,
+            cache=cache_dense,
+            scale=attn.scale,
+            block_size=attn.indexer.compress_ratio,
+            causal=True,
+            mask=None,
+            mask_factory=lambda: pytest.fail(
+                "expected gathered_quantized_decode, not dense mask fallback"
+            ),
+        )
+        dense_direct = dispatch_qsa_attention(
+            mx.array(queries),
+            keys,
+            values,
+            sel.selected_blocks,
+            sel.query_ends,
+            cache=cache_dense,
+            scale=attn.scale,
+            block_size=attn.indexer.compress_ratio,
+            causal=True,
+            mask=dense_mask,
+            mask_factory=lambda: dense_mask,
+        )
+        mx.eval(sparse_direct, dense_direct)
+        np.testing.assert_allclose(
+            np.array(sparse_direct.astype(mx.float32)),
+            np.array(dense_direct.astype(mx.float32)),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        dense_attn = dense_direct.transpose(0, 2, 1, 3).reshape(1, 1, -1)
+        out_dense = attn.o_proj(dense_attn * mx.sigmoid(gate))
+        mx.eval(out_sparse, out_dense)
+
+        assert cache_sparse.offset == cache_dense.offset == prefix_len + 1 + step
+        np.testing.assert_allclose(
+            np.array(out_sparse.astype(mx.float32)),
+            np.array(out_dense.astype(mx.float32)),
+            atol=1e-3,
+            rtol=1e-3,
+        )
+
+    # 4 steps in attn() + 4 direct sparse_direct calls = 8 gathered calls.
+    assert gather_calls == 8
+
+    # Direct list-backed quantized KV (as returned by raw mx.quantize / KVCache.to_quantized)
+    # must also dispatch to GATHERED_QUANTIZED_DECODE without falling back to dense.
+    list_sparse = dispatch_qsa_attention(
+        mx.array(queries),
+        list(keys),
+        list(values),
+        sel.selected_blocks,
+        sel.query_ends,
+        cache=cache_dense,
+        scale=attn.scale,
+        block_size=attn.indexer.compress_ratio,
+        causal=True,
+        mask=None,
+        mask_factory=lambda: pytest.fail(
+            "list-backed quantized KV fell back to dense mask"
+        ),
+    )
+    mx.eval(list_sparse)
+    np.testing.assert_allclose(
+        np.array(list_sparse.astype(mx.float32)),
+        np.array(dense_direct.astype(mx.float32)),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # Duplicate block indices must be deduplicated to match idempotent dense masking.
+    dup_blocks = mx.array([[[0, 0, 2, 999]]], dtype=mx.int32)
+    dup_sel = sel.__class__(**{**vars(sel), "selected_blocks": dup_blocks})
+    dup_mask = attn.indexer.build_mask(dup_sel)
+    dup_sparse = dispatch_qsa_attention(
+        mx.array(queries),
+        keys,
+        values,
+        dup_blocks,
+        sel.query_ends,
+        cache=cache_dense,
+        scale=attn.scale,
+        block_size=attn.indexer.compress_ratio,
+        causal=True,
+        mask=None,
+        mask_factory=lambda: pytest.fail(
+            "expected gathered_quantized_decode on duplicate blocks"
+        ),
+    )
+    dup_dense = dispatch_qsa_attention(
+        mx.array(queries),
+        keys,
+        values,
+        dup_blocks,
+        sel.query_ends,
+        cache=cache_dense,
+        scale=attn.scale,
+        block_size=attn.indexer.compress_ratio,
+        causal=True,
+        mask=dup_mask,
+        mask_factory=lambda: dup_mask,
+    )
+    mx.eval(dup_sparse, dup_dense)
+    np.testing.assert_allclose(
+        np.array(dup_sparse.astype(mx.float32)),
+        np.array(dup_dense.astype(mx.float32)),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+    # Direct pre-allocated QSAQuantizedKVCache also exercises the gathered decode path.
+    direct_cache = QSAQuantizedKVCache(group_size=32, bits=bits)
+    attn(prefix, mask="causal", cache=direct_cache)
+    before_direct = gather_calls
+    attn(tok, mask="causal", cache=direct_cache)
+    assert gather_calls == before_direct + 1
+
+    # Below the 8-bit break-even (key_length < 6 * selected_length), keep dense quantized SDPA.
+    short_cache = QSAQuantizedKVCache(group_size=32, bits=8)
+    short_k = mx.zeros((1, 1, 24, 32), dtype=mx.float16)
+    sk, sv = short_cache.update_and_fetch(short_k, short_k)
+    short_plan = select_qsa_execution_plan(
+        mx.zeros((1, 2, 1, 32), dtype=mx.float16),
+        sk,
+        sv,
+        mx.zeros((1, 1, 4), dtype=mx.int32),
+        mx.array([[24]], dtype=mx.int32),
+        block_size=2,
+        causal=True,
+        kv_bits=8,
+    )
+    assert short_plan is QSAExecutionPlan.DENSE_UNSUPPORTED
+    assert (
+        select_qsa_execution_plan(
+            queries,
+            keys,
+            values,
+            sel.selected_blocks,
+            sel.query_ends,
+            block_size=attn.indexer.compress_ratio,
+            causal=True,
+            kv_bits=None,
+        )
+        is QSAExecutionPlan.DENSE_UNSUPPORTED
+    )
+    # Reject 2-tuples (missing biases) and head-dim / bit mismatches.
+    assert (
+        select_qsa_execution_plan(
+            queries,
+            keys[:2],
+            values[:2],
+            sel.selected_blocks,
+            sel.query_ends,
+            block_size=attn.indexer.compress_ratio,
+            causal=True,
+            kv_bits=bits,
+        )
+        is QSAExecutionPlan.DENSE_UNSUPPORTED
+    )
+    assert (
+        select_qsa_execution_plan(
+            mx.zeros((1, queries.shape[1], 1, 64), dtype=mx.float16),
+            keys,
+            values,
+            sel.selected_blocks,
+            sel.query_ends,
+            block_size=attn.indexer.compress_ratio,
+            causal=True,
+            kv_bits=bits,
+        )
+        is QSAExecutionPlan.DENSE_UNSUPPORTED
+    )
+    with pytest.raises(ValueError, match="incompatible execution plan"):
+        qsa_gathered_quantized_decode(
+            mx.zeros((1, 2, 1, 32), dtype=mx.float16),
+            sk,
+            sv,
+            mx.zeros((1, 1, 4), dtype=mx.int32),
+            mx.array([[24]], dtype=mx.int32),
+            cache=short_cache,
+            scale=attn.scale,
+            block_size=2,
+        )
