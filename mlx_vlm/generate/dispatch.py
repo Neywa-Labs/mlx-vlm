@@ -928,7 +928,18 @@ def stream_generate(
         )
 
     if apc_manager is not None:
-        apc_coordinator = _apc.APCCoordinator(apc_manager, model.language_model)
+        cache_factory = None
+        if kwargs.get("draft_model") is not None:
+            from functools import partial
+
+            from ..speculative.cache_state import SpeculativeCache
+
+            cache_factory = partial(
+                SpeculativeCache.for_model, model.language_model, kwargs["draft_model"]
+            )
+        apc_coordinator = _apc.APCCoordinator(
+            apc_manager, model.language_model, cache_factory=cache_factory
+        )
         if not apc_coordinator.enabled:
             apc_coordinator = None
             apc_manager = None
@@ -957,7 +968,13 @@ def stream_generate(
         kwargs["speculative_cache_callback"] = lambda state: speculative_holder.update(
             state=state
         )
-    if prompt_cache_state is not None and prompt_cache_state.cache is not None:
+    # MTP needs a matching draft prefix too; target-only per-turn caches remain
+    # usable by AR. The normal APC coordinator restores both groups for MTP.
+    if (
+        kwargs.get("draft_model") is None
+        and prompt_cache_state is not None
+        and prompt_cache_state.cache is not None
+    ):
         prefix_len = prompt_cache_state.find_prefix_length(full_input_ids_list)
         kv_cache = prompt_cache_state.cache
         # None => a cache can't be trimmed back to the shared prefix (wrapped
@@ -1069,8 +1086,9 @@ def stream_generate(
 
             def exact_checkpoint(prefix_len: int, prompt_cache: List[Any]) -> None:
                 apc_coordinator.store_checkpoint(
-                    full_input_ids_list[: reused_prefix_len + prefix_len],
-                    list(prompt_cache),
+                    full_input_ids_list,
+                    prompt_cache,
+                    prefix_len=reused_prefix_len + prefix_len,
                     extra_hash=apc_extra_hash,
                 )
 
@@ -1153,8 +1171,8 @@ def stream_generate(
                 )
             if apc_coordinator is not None and "state" in speculative_holder:
                 apc_coordinator.commit(
-                    completed_cache,
-                    cache_ids,
+                    speculative_holder["state"],
+                    all_ids,
                     extra_hash=apc_extra_hash,
                     blocks_in_use=apc_blocks_in_use,
                 )

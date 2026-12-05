@@ -61,6 +61,44 @@ def test_target_logprobs_match_ar_with_processors(pair, temperature, enabled):
             assert observed is None
 
 
+@pytest.mark.parametrize("temperature", [0, 0.8])
+def test_warm_target_and_draft_prefix_preserves_logprobs(
+    pair, temperature, monkeypatch
+):
+    from mlx_vlm.apc import APCManager
+
+    target, draft = pair
+    monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
+    prompt = [1, 2, 3, 4, 2]
+    manager = APCManager(num_blocks=1)
+    prefix = serving.coordinator(manager, target, draft)
+    serving.generate(target, draft, prompt, prefix=prefix, max_tokens=1)
+    warm, position = serving.lookup(prefix, prompt)
+    assert position == len(prompt) - 1
+    kwargs = dict(
+        temperature=temperature,
+        seed=17,
+        top_p=0.9,
+        repetition_penalty=1.1,
+        presence_penalty=0.1,
+        frequency_penalty=0.05,
+        logprobs=True,
+    )
+    expected, _ = collect(target, None, prompt, **kwargs)
+    actual, _ = collect(
+        target,
+        draft,
+        prompt[position:],
+        prompt_cache=warm,
+        full_prompt_tokens=mx.array([prompt]),
+        **kwargs,
+    )
+    assert [x[0] for x in actual] == [x[0] for x in expected]
+    for (_, observed), (_, reference) in zip(actual, expected):
+        assert mx.allclose(observed, reference, atol=2e-5).item()
+    manager.close()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_ragged_server_reports_probabilities_and_row_metrics(pair, enabled):
     target, draft = pair
@@ -224,17 +262,11 @@ def test_server_thinking_budget_uses_same_sampling_policy(pair, draft_enabled):
     assert rows[ids[1]] == [5] * 3 + [29, 30] + [5] * 3
 
 
-def test_fresh_mtp_cache_starts_new_request_counters(pair):
+def test_prefix_restore_starts_new_request_counters(pair):
     target, draft = pair
     _, first = collect(target, draft, [1, 2, 3])
     assert first.stats[0].rounds > 0
-    from mlx_vlm.speculative.cache_state import SpeculativeCache
-
-    restored = SpeculativeCache.create(
-        first.target, draft, 1, prefix_lengths=[int(first.position.item())]
-    )
-    assert restored.seed is None
-    assert all(c.empty() for c in restored.draft)
+    restored = first.restore(first.checkpoint())
     assert restored.stats[0].snapshot() == (0, 0, 0)
     assert first.stats[0].rounds > 0
 

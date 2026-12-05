@@ -44,9 +44,9 @@ can use the same model with independent `SpeculativeCache` objects.
    output tokens paired with the verified *target* features, then retain only
    the last prediction and hidden state for the next round.
 
-The request tracks the target's absolute position. Draft caches contain the
-current request's prefill suffix and committed decode context; they can be shorter
-than the target caches after prefix reuse. The last emitted token remains pending for the target's next forward, matching
+The request tracks the absolute position shared by target and draft caches,
+including any restored prefix. The draft uses shifted tokens, so its last cache
+entry already depends on the token pending for the target's next forward, matching
 ordinary autoregressive generation. Ragged batches commit per-row lengths;
 finished rows retain no further input positions. The last output of a round
 is yielded only after commit. Closing a generator partway through a round
@@ -132,36 +132,40 @@ probability payload.
 ## Prefix reuse
 
 Prefix reuse belongs to ordinary prefill. AR and MTP use the same
-`APCCoordinator`, prefix keys, cache plan, storage budget, LRU, and disk format.
-APC stores only ordinary target caches. It has no MTP cache, seed, hidden features,
-rollback state, drafter identity, or separate schema. A prefix produced by AR can
-be reused by MTP, and a target prefix produced with MTP can be reused by AR or
-another drafter. Existing tenant/media isolation still applies.
+`APCCoordinator`, cache adapters, storage budget, LRU, and disk format. For MTP,
+the request cache exposes target and draft components as one committed
+checkpoint. Existing `CacheList` and `ArraysCache` serialization handles these
+components; the APC schema is unchanged.
 
-A prefix hit restores the target cache and leaves the normal uncached suffix for
-prefill. The live request creates an empty MTP cache and streams only the suffix's
-target features into it. The last suffix token's feature and the first sampled
-target token produce the seed for drafting. Even a one-token suffix is enough;
-no cached prefix is replayed and no MTP state is reconstructed from APC.
+A hit restores both caches at the same logical boundary. It restores only the
+position, pending token, and positional offset alongside those caches. It does
+not restore a prediction, hidden-state seed, token history, acceptance counters,
+or rollback transactions. Ordinary suffix prefill extends both caches and
+regenerates the seed from the final target feature and first sampled token.
+Even a one-token suffix is sufficient because the draft's earlier KV is already
+present. The cached prefix is never replayed through the target.
 
-The fresh drafter has less attention history than a drafter prefilled on the full
-prompt. This can change its proposals and acceptance rate. Output correctness
-still comes from target verification and sampling against the complete target
-context. Prefix reuse therefore saves target prefill work without requiring
-persistent draft state. Draft caches grow with committed tokens during decode.
+MTP consumes shifted tokens: at target boundary `N`, target KV covers
+`tokens[:N]`, while draft KV depends on `tokens[1:N+1]`. Consequently the key
+includes `tokens[N]`, but only `N` target positions count as cached. Changing
+that lookahead token invalidates this checkpoint; an earlier compatible
+checkpoint can still match. Model/drafter identity and the existing tenant/media
+hash isolate compatible cache groups. An AR-only entry, an entry made with a
+different drafter, or an old target-only entry is a miss for MTP and follows
+normal cold prefill.
 
-The server processes mixed warm/cold rows through the normal prompt batch,
-including unequal suffix lengths and chunk boundaries. Target positions include
-each row's cached prefix; draft padding describes only the new suffix. When a
+The server merges both cache groups for mixed warm/cold rows through the normal
+prompt batch, including unequal suffix lengths and chunk boundaries. When a
 shorter row finishes, the request retains its final target feature until the first
 output is sampled. Proposal and verification begin after prefill finishes.
 
-Prompt boundaries and completed generations can save target checkpoints. Closing
-a stream first commits only delivered tokens, then saves the target prefix up to
-its actual cursor; the last emitted token is still pending for the target.
-`PromptCacheState` also retains only target caches and does not create an APC
-manager implicitly. Changing the next input token does not invalidate an otherwise
-matching target prefix.
+Prompt boundaries and completed generations can save committed checkpoints.
+Closing a stream first commits only delivered tokens, then saves both caches.
+The last emitted token is the key's lookahead token and remains pending for the
+target. Snapshotting an active speculative round is rejected; all rollback stays
+in the live request cache. `PromptCacheState` retains ordinary target state for
+AR and does not create an APC manager implicitly. MTP prefix reuse requires an
+explicit APC manager with a compatible target/draft checkpoint.
 
 Qwen's ordinary forward uses the existing shared short-block projection helpers
 and its existing convolution/attention operations with single-token reductions.
@@ -175,20 +179,28 @@ No new Metal kernel is introduced for the second adapter.
 
 ## Validation and performance
 
-The unified-prefill check uses the real GLM-5.3-Flash FP8 target and native
-MXFP8 MTP head with 64 outputs per row. Ten comparisons cover a cold single
-request and mixed warm/cold batches in both row orders, at temperatures 0 and
-0.8. The cached prompt has 143 tokens and reuses 142; cold prompts have 10 and
-187 tokens. AR and MTP use matching prefix/batch layouts. All output tokens and
-selected target logprobs match exactly. Settings are chunk size 32, one draft
-plus bonus, top-P 0.9, seed 123, repetition penalty 1.1, and presence/frequency
-penalties 0.1 with the default 20-token penalty context. Eight APC entries keep
-the prompt checkpoint resident across cases. The warm row starts a fresh MTP
-cache from its one-token suffix; APC contains only target state. This is a
-correctness check, not a new throughput measurement.
-Two additional comparisons reuse AR-created prefixes with MTP through the same
-APC manager, at temperatures 0 and 0.8. All 64 tokens and selected logprobs match
-in both cases, for twelve comparisons in total.
+Current cache validation compares restored and cold target/draft tensors and
+regenerated seeds exactly on the tiny GLM, Qwen3.5 dense, and Qwen3.5 MoE models.
+It checks that a hit runs only the suffix, restores no decode seed or counters,
+and keeps changed continuation tokens and incompatible drafters isolated. The
+shared serving tests cover disk roundtrips, mixed warm/cold rows, and cancellation.
+These are synthetic-weight checks, separate from the released-weight results below.
+
+The current implementation also passes eight 64-output comparisons with the
+released Qwen3.5-0.8B BF16 target and its native MTP weights (revision
+`2fc06364715b967f1860aea9cf38778875588b17`, MLX 0.32.3). The matrix covers cold
+and warm batch-one requests, temperatures 0/0.8, and block sizes 2/4. The 22-token
+prompt reuses 21 positions; suffix prefill uses the normal serving position
+preparation. Every output token and selected target logprob matches AR exactly.
+Warm and cold MTP also have identical tokens, logprobs, and acceptance counts.
+These are correctness checks, not throughput measurements. The GLM FP8 checkpoint
+was not rerun for this cache-policy change.
+
+The earlier target-only APC revision was checked with the real GLM-5.3-Flash FP8
+target and native MXFP8 MTP head: twelve comparisons of 64 outputs matched AR
+tokens and selected target logprobs at temperatures 0 and 0.8. Those runs included
+AR-created prefixes and fresh suffix-only draft caches. They document the previous
+policy, not validation or performance of the restored target/draft checkpoints.
 
 The earlier controlled optimization comparison
 uses an M3 Ultra with 512 GB RAM and MLX 0.32.2. It measures 256 output tokens
@@ -265,8 +277,8 @@ is slower with MTP (151.1–200.1 versus 294.0–320.9 aggregate tok/s). This ad
 validates the shared cache contract; it is not a recommendation to enable MTP
 for every Qwen workload. Dense and MoE variants also share the serving unit tests.
 
-Tests cover AR/MTP prefix interoperability, warm/cold batches, target-only disk
-checkpoint restore, changed continuation tokens,
+Tests cover compatible target/draft prefix reuse, warm/cold batches, disk
+checkpoint restore without a seed, changed continuation tokens,
 processor histories, external per-token processor updates, cancellation, and
 per-request positional state. Native caches reject model forwards that replace
 cache objects during an active transaction. These tests supplement the original
@@ -276,22 +288,21 @@ short FP8 runs.
 
 Prefix caching follows the normal prefill ownership used by both upstreams:
 
-- [vLLM's KV cache manager](https://github.com/vllm-project/vllm/blob/dc36fcce902a63eab06c1b93a5c4a5ee178a0c56/vllm/v1/core/kv_cache_manager.py#L265)
-  finds reusable prefixes through its regular cache coordinator. Its
-  [cache-group lookup](https://github.com/vllm-project/vllm/blob/dc36fcce902a63eab06c1b93a5c4a5ee178a0c56/vllm/v1/core/single_type_kv_cache_manager.py#L608)
-  reserves a matched tail block for EAGLE/MTP hidden-state recomputation.
-- [SGLang's request preparation](https://github.com/sgl-project/sglang/blob/2f5cc8e33e9717f8284ed48ffc7f012e7b4a4197/python/sglang/srt/managers/schedule_batch.py#L1530)
-  performs normal radix-cache prefix matching. Its
-  [speculative worker](https://github.com/sgl-project/sglang/blob/2f5cc8e33e9717f8284ed48ffc7f012e7b4a4197/python/sglang/srt/speculative/eagle_worker_v2.py#L1263)
-  runs target prefill and extends the draft with those target features before decode.
+- [vLLM's cache coordinator](https://github.com/vllm-project/vllm/blob/46fe9678f0a82334c167aae9eba6fad133ae6257/vllm/v1/core/kv_cache_coordinator.py#L781)
+  reconciles reusable target and draft KV groups at a common boundary. Its
+  [prefix hashing](https://github.com/vllm-project/vllm/blob/46fe9678f0a82334c167aae9eba6fad133ae6257/vllm/v1/core/kv_cache_utils.py#L1016)
+  supports lookahead tokens for shifted draft-cache dependencies.
+- [SGLang's draft pool](https://github.com/sgl-project/sglang/blob/f72f263f775cbef953853f7aa722913785c928f0/python/sglang/srt/mem_cache/unified_draft_pool.py#L1)
+  binds draft storage to the target's slot allocation. Its
+  [prefill path](https://github.com/sgl-project/sglang/blob/f72f263f775cbef953853f7aa722913785c928f0/python/sglang/srt/speculative/eagle_worker_v2.py#L1266)
+  extends draft KV with target features and constructs fresh drafting inputs.
 
-Here, MLX uses target-only APC and initializes a fresh draft cache from the
-uncached suffix. This shares the normal lookup/prefill lifecycle, but does not
-reuse upstream-style draft cache groups. Reduced draft context may affect
-acceptance rates; target verification still governs every emitted token.
+MLX uses the same ownership principle: preserve committed target/draft context,
+regenerate the seed during suffix prefill, and keep speculative rollback local
+to the live request. Contiguous cache checkpoints replace upstream paged storage.
 
 The organization follows the proposal/verification/acceptance split visible
-in [vLLM's proposer](https://github.com/vllm-project/vllm/blob/main/vllm/v1/spec_decode/llm_base_proposer.py)
+in [vLLM's proposer](https://github.com/vllm-project/vllm/blob/dc36fcce902a63eab06c1b93a5c4a5ee178a0c56/vllm/v1/spec_decode/llm_base_proposer.py)
 and [SGLang's speculative state](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/speculative/eagle_info.py).
 This implementation adapts that split to MLX's caches and lazy execution;
 it does not copy CUDA scheduling or paged allocation.
