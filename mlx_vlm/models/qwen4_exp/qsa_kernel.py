@@ -13,6 +13,7 @@ class QSAExecutionPlan(str, Enum):
     """Concrete attention implementation selected for one QSA invocation."""
 
     INDEXED_SPARSE_PREFILL = "indexed_sparse_prefill"
+    GATHERED_QUANTIZED_DECODE = "gathered_quantized_decode"
     DENSE_DECODE = "dense_decode"
     DENSE_MASKED = "dense_masked"
     DENSE_SHORT_CONTEXT = "dense_short_context"
@@ -206,16 +207,37 @@ def _qsa_sparse_attention_scalars(scale: float, key_length: int):
     )
 
 
+def _is_quantized_kv_tuple(value) -> bool:
+    if type(value) not in (tuple, list) or len(value) != 3:
+        return False
+    packed, scales, biases = value
+    if (
+        not isinstance(packed, mx.array)
+        or packed.ndim != 4
+        or packed.dtype != mx.uint32
+    ):
+        return False
+    return (
+        isinstance(scales, mx.array)
+        and isinstance(biases, mx.array)
+        and scales.ndim == 4
+        and biases.shape == scales.shape
+        and biases.dtype == scales.dtype
+        and scales.shape[:3] == packed.shape[:3]
+    )
+
+
 def select_qsa_execution_plan(
     queries: mx.array,
-    keys: mx.array,
-    values: mx.array,
+    keys: mx.array | tuple | list,
+    values: mx.array | tuple | list,
     block_indices: mx.array,
     query_ends: mx.array,
     *,
     block_size: int,
     causal: bool,
     allow_sparse_decode: bool = False,
+    kv_bits: Optional[int] = None,
 ) -> QSAExecutionPlan:
     """Select one explicit QSA implementation without evaluating MLX arrays."""
 
@@ -223,15 +245,51 @@ def select_qsa_execution_plan(
         return QSAExecutionPlan.DENSE_MASKED
     if (
         not isinstance(queries, mx.array)
-        or not isinstance(keys, mx.array)
-        or not isinstance(values, mx.array)
         or not isinstance(block_indices, mx.array)
         or not isinstance(query_ends, mx.array)
         or queries.ndim != 4
-        or keys.ndim != 4
-        or values.ndim != 4
         or block_indices.ndim != 3
         or query_ends.ndim != 2
+    ):
+        return QSAExecutionPlan.DENSE_UNSUPPORTED
+
+    if _is_quantized_kv_tuple(keys) and _is_quantized_kv_tuple(values):
+        if kv_bits not in (2, 3, 4, 6, 8):
+            return QSAExecutionPlan.DENSE_UNSUPPORTED
+        batch, q_heads, query_length, d_size = queries.shape
+        k_batch, kv_heads, key_length, packed_d = map(int, keys[0].shape)
+        n_groups = int(keys[1].shape[3])
+        topk_blocks = int(block_indices.shape[-1])
+        selected_length = topk_blocks * block_size
+        # Gathering quantized rows beats dense masked quantized SDPA once key_length
+        # exceeds ~4x selected_length at 4-bit (~8K at the default 2048-token budget)
+        # and ~6x at 8-bit (~12K).
+        min_factor = 6 if kv_bits >= 8 else 4
+        if (
+            batch == 1
+            and k_batch == 1
+            and query_length == 1
+            and kv_heads > 0
+            and q_heads % kv_heads == 0
+            and tuple(map(int, values[0].shape)) == (1, kv_heads, key_length, packed_d)
+            and d_size * kv_bits == packed_d * 32
+            and n_groups > 0
+            and int(values[1].shape[3]) == n_groups
+            and d_size % n_groups == 0
+            and block_size > 0
+            and topk_blocks > 0
+            and block_indices.shape[:2] == (1, 1)
+            and query_ends.shape == (1, 1)
+            and key_length >= selected_length * min_factor
+        ):
+            return QSAExecutionPlan.GATHERED_QUANTIZED_DECODE
+        return QSAExecutionPlan.DENSE_UNSUPPORTED
+
+    if (
+        not isinstance(keys, mx.array)
+        or not isinstance(values, mx.array)
+        or keys.ndim != 4
+        or values.ndim != 4
     ):
         return QSAExecutionPlan.DENSE_UNSUPPORTED
 
@@ -346,10 +404,106 @@ def qsa_sparse_attention(
     )[0]
 
 
+@lru_cache(maxsize=32)
+def _qsa_gather_indices_fn(block_size: int, topk_blocks: int):
+    @mx.compile
+    def _build_indices(
+        block_indices: mx.array, query_ends: mx.array, key_length: mx.array
+    ):
+        q_end = mx.minimum(query_ends[0, 0].astype(mx.int32), key_length)
+        complete_blocks = q_end // block_size
+        raw_blocks = block_indices[0, 0].astype(mx.int32)
+        valid_b = (raw_blocks >= 0) & (raw_blocks < complete_blocks)
+        safe_b = mx.where(valid_b, raw_blocks, complete_blocks)
+        sorted_b = mx.sort(safe_b, axis=-1)
+        b_valid = sorted_b < complete_blocks
+        if topk_blocks > 1:
+            is_dup = mx.concatenate(
+                [mx.zeros((1,), dtype=mx.bool_), sorted_b[1:] == sorted_b[:-1]],
+                axis=0,
+            )
+            b_valid = b_valid & ~is_dup
+
+        block_pos = (
+            sorted_b[:, None] * block_size
+            + mx.arange(block_size, dtype=mx.int32)[None, :]
+        ).reshape(-1)
+        block_valid = mx.broadcast_to(
+            b_valid[:, None], (topk_blocks, block_size)
+        ).reshape(-1)
+
+        if block_size > 1:
+            tail_pos = complete_blocks * block_size + mx.arange(
+                block_size - 1, dtype=mx.int32
+            )
+            tail_valid = tail_pos < q_end
+            gather_pos = mx.concatenate([block_pos, tail_pos], axis=0)
+            gather_valid = mx.concatenate([block_valid, tail_valid], axis=0)
+        else:
+            gather_pos = block_pos
+            gather_valid = block_valid
+
+        safe_pos = mx.where(gather_valid, gather_pos, 0)
+        tiny_mask = gather_valid[None, None, None, :]
+        return safe_pos, tiny_mask
+
+    return _build_indices
+
+
+def qsa_gathered_quantized_decode(
+    queries: mx.array,
+    keys: tuple | list,
+    values: tuple | list,
+    block_indices: mx.array,
+    query_ends: mx.array,
+    *,
+    cache,
+    scale: float,
+    block_size: int,
+    _plan: Optional[QSAExecutionPlan] = None,
+) -> mx.array:
+    """Gather only QSA-selected quantized K/V blocks plus incomplete tail for singleton decode.
+
+    Assumes at least one valid selected block or incomplete tail token.
+    """
+
+    plan = _plan or select_qsa_execution_plan(
+        queries,
+        keys,
+        values,
+        block_indices,
+        query_ends,
+        block_size=block_size,
+        causal=True,
+        kv_bits=getattr(cache, "bits", None),
+    )
+    if plan is not QSAExecutionPlan.GATHERED_QUANTIZED_DECODE:
+        raise ValueError(
+            "Gathered quantized QSA decode was called for an incompatible execution "
+            f"plan: {plan.value}."
+        )
+
+    key_length = int(keys[0].shape[2])
+    topk_blocks = int(block_indices.shape[-1])
+    safe_pos, tiny_mask = _qsa_gather_indices_fn(block_size, topk_blocks)(
+        block_indices, query_ends, mx.array(key_length, dtype=mx.int32)
+    )
+    gathered_k = tuple(mx.take(arr, safe_pos, axis=2) for arr in keys)
+    gathered_v = tuple(mx.take(arr, safe_pos, axis=2) for arr in values)
+    return scaled_dot_product_attention(
+        queries,
+        gathered_k,
+        gathered_v,
+        cache=cache,
+        scale=scale,
+        mask=tiny_mask,
+    )
+
+
 def dispatch_qsa_attention(
     queries: mx.array,
-    keys: mx.array,
-    values: mx.array,
+    keys: mx.array | tuple | list,
+    values: mx.array | tuple | list,
     block_indices: mx.array,
     query_ends: mx.array,
     *,
@@ -361,8 +515,19 @@ def dispatch_qsa_attention(
     mask_factory: Callable[[], mx.array],
     allow_sparse_decode: bool = False,
 ) -> mx.array:
-    """Dispatch one QSA invocation to indexed or masked dense attention."""
+    """Dispatch one QSA invocation to indexed, gathered-quantized, or masked dense attention."""
 
+    kv_bits = (
+        getattr(cache, "bits", None)
+        if (
+            cache is not None
+            and hasattr(cache, "bits")
+            and hasattr(cache, "group_size")
+            and not hasattr(cache, "decode_attention")
+            and getattr(cache, "left_padding", None) is None
+        )
+        else None
+    )
     plan = select_qsa_execution_plan(
         queries,
         keys,
@@ -372,6 +537,7 @@ def dispatch_qsa_attention(
         block_size=block_size,
         causal=causal,
         allow_sparse_decode=allow_sparse_decode,
+        kv_bits=kv_bits,
     )
     if plan is QSAExecutionPlan.INDEXED_SPARSE_PREFILL:
         return qsa_sparse_attention(
@@ -380,6 +546,18 @@ def dispatch_qsa_attention(
             values,
             block_indices,
             query_ends,
+            scale=scale,
+            block_size=block_size,
+            _plan=plan,
+        )
+    if plan is QSAExecutionPlan.GATHERED_QUANTIZED_DECODE and mask is None:
+        return qsa_gathered_quantized_decode(
+            queries,
+            keys,
+            values,
+            block_indices,
+            query_ends,
+            cache=cache,
             scale=scale,
             block_size=block_size,
             _plan=plan,

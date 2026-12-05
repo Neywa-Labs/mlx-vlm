@@ -257,8 +257,8 @@ class QSAKVCache(KVCache):
     def to_quantized(self, group_size: int = 64, bits: int = 4):
         base = super().to_quantized(group_size=group_size, bits=bits)
         cache = QSAQuantizedKVCache(group_size=group_size, bits=bits)
-        cache.keys = base.keys
-        cache.values = base.values
+        cache.keys = None if base.keys is None else tuple(base.keys)
+        cache.values = None if base.values is None else tuple(base.values)
         cache.offset = base.offset
         cache.index_keys = self.index_keys
         cache.index_position_ids = self.index_position_ids
