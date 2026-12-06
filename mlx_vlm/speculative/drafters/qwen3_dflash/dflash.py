@@ -354,7 +354,9 @@ class DFlashDraftModel(nn.Module):
         return list(zip(chunks[::2], chunks[1::2]))
 
     def _embed_input_tokens(self, inputs: mx.array) -> mx.array:
-        return self.embed_tokens(inputs) * self.embed_scale
+        # Targets with FP32 embeddings (Ergo) must not promote the drafter.
+        h = self.embed_tokens(inputs) * self.embed_scale
+        return h.astype(self.hidden_norm.weight.dtype)
 
     def _logits(self, hidden: mx.array) -> mx.array:
         logits = self.lm_head(hidden)

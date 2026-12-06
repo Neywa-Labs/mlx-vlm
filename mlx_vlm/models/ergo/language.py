@@ -225,15 +225,26 @@ class ErgoModel(nn.Module):
         self.norm = RMSNorm(args.hidden_size, args.rms_norm_eps)
         self.window = args.local_attention_window
 
-    def __call__(self, inputs, cache=None, inputs_embeds=None):
+    def __call__(
+        self,
+        inputs,
+        cache=None,
+        inputs_embeds=None,
+        capture_layer_ids=None,
+        hidden_sink=None,
+    ):
         x = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         x = x.astype(mx.float32)
         cache = [None] * len(self.layers) if cache is None else cache
-        for layer, c in zip(self.layers, cache):
+        capture = set(capture_layer_ids or [])
+        for index, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = create_attention_mask(
                 x, c, window_size=None if layer.self_attn.is_global else self.window
             )
             x = layer(x, mask, c)
+            if index in capture:
+                # The residual stream is FP32; the drafter is BF16.
+                hidden_sink.append(x.astype(mx.bfloat16))
         return self.norm(x)
 
 
@@ -246,7 +257,21 @@ class LanguageModel(nn.Module):
         self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(self, inputs, cache=None, inputs_embeds=None, mask=None, **kwargs):
-        x = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        if kwargs.pop("speculative_verify", False):
+            from ...speculative.common import verify_forward
+
+            output, state = verify_forward(self, inputs, cache, **kwargs)
+            output.gdn_states = state
+            return output
+        capture_layer_ids = kwargs.get("capture_layer_ids")
+        hidden = [] if capture_layer_ids is not None else None
+        x = self.model(
+            inputs,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            capture_layer_ids=capture_layer_ids,
+            hidden_sink=hidden,
+        )
         # Vocabulary projection follows the reference's BF16 operands / FP32 output.
         x = x.astype(self.lm_head.weight.dtype).astype(mx.float32)
         return LanguageModelOutput(
@@ -254,8 +279,33 @@ class LanguageModel(nn.Module):
                 x,
                 lambda h: h @ self.lm_head.weight.astype(mx.float32).T,
                 kwargs.get("logits_to_keep", 0),
-            )
+            ),
+            hidden_states=hidden,
         )
+
+    def rollback_speculative_cache(self, caches, state, accepted, block_size):
+        from ...speculative.cache_state import rollback_speculative_cache
+
+        return rollback_speculative_cache(caches, state, accepted, block_size)
+
+    def chunked_prefill_policy(
+        self,
+        *,
+        input_ids=None,
+        inputs_embeds=None,
+        prompt_cache=None,
+        draft_model=None,
+        draft_kind=None,
+        prefill_kwargs=None,
+    ) -> bool:
+        # Same contract as qwen3_5: without a policy, a drafter forces a
+        # single-step prefill of the whole prompt.
+        del input_ids, inputs_embeds, prompt_cache
+        if draft_model is None:
+            return True
+        if draft_kind in ("dflash", "eagle3"):
+            return (prefill_kwargs or {}).get("capture_layer_ids") is not None
+        return False
 
     @property
     def layers(self):
