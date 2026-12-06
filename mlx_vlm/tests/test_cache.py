@@ -1507,6 +1507,97 @@ def test_str_passthrough():
     assert align_attention_mask_to_scores("causal", scores) == "causal"
 
 
+@pytest.mark.parametrize(
+    "bits,scheme",
+    [(4, "uniform"), (8, "uniform"), (4, "turboquant"), (3.5, "turboquant")],
+)
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("query_heads", [2, 6])
+@pytest.mark.parametrize("length,sink_kind", [(1, "head"), (19, "query")])
+def test_quantized_attention_sinks_match_float_reference_without_unpacking(
+    bits, scheme, dtype, query_heads, length, sink_kind, monkeypatch
+):
+    mx.random.seed(123)
+    batch, kv_heads, tokens, dim = 2, 2, 23, 64
+    keys, values = (
+        mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype) for _ in range(2)
+    )
+    queries = mx.random.normal((batch, query_heads, length, dim)).astype(dtype)
+    if scheme == "uniform":
+        cache = C.BatchQuantizedKVCache([3, 0], group_size=64, bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = (
+            mx.dequantize(*state, group_size=64, bits=bits)
+            for state in (packed_keys, packed_values)
+        )
+    else:
+        cache = tq.BatchTurboQuantKVCache([3, 0], bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = cache.dequantize(packed_keys, packed_values)
+        # Exercise online normalization over several query and key chunks.
+        cache.decode_key_chunk_size = cache.prefill_key_chunk_size = 8
+        cache.prefill_query_block_size = 4
+
+    allowed = create_causal_mask(
+        length, offset=tokens - length, left_padding=mx.array([3, 0])
+    )
+    if sink_kind == "query":
+        mask = mx.where(
+            allowed, mx.random.normal((batch, query_heads, length, tokens)), -mx.inf
+        )
+        # No real keys are visible to this query; all probability belongs to its sink.
+        mask[0, :, 0, :] = -mx.inf
+        sinks = mx.random.normal((batch, query_heads, length, 1)) * 3
+    else:
+        mask = allowed
+        sinks = mx.linspace(-80, 80, query_heads)
+    repeats = query_heads // kv_heads
+    reference_keys = mx.repeat(keys.astype(mx.float32), repeats, axis=1)
+    reference_values = mx.repeat(values.astype(mx.float32), repeats, axis=1)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ reference_keys.swapaxes(-1, -2)
+    scores = (
+        mx.where(mask, scores, -mx.inf) if mask.dtype == mx.bool_ else scores + mask
+    )
+    sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+    sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, sink_logits], axis=-1), axis=-1, precise=True
+    )[..., :-1]
+    expected = (weights @ reference_values).astype(dtype)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError(
+            "Quantized attention materialized floating-point KV tensors"
+        )
+
+    monkeypatch.setattr(mx, "dequantize", forbid)
+    if scheme == "turboquant":
+        monkeypatch.setattr(cache, "dequantize", forbid)
+        if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = scaled_dot_product_attention(
+        queries,
+        packed_keys,
+        packed_values,
+        cache,
+        scale=dim**-0.5,
+        mask=mask,
+        sinks=sinks,
+    )
+    tolerance = 2e-2 if dtype == mx.bfloat16 else 2e-5
+    assert actual.shape == queries.shape and actual.dtype == dtype
+    assert mx.all(mx.isfinite(actual)).item()
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        np.array(expected.astype(mx.float32)),
+        atol=tolerance,
+        rtol=tolerance,
+    )
+    if sink_kind == "query":
+        assert mx.array_equal(actual[0, :, 0], mx.zeros_like(actual[0, :, 0])).item()
+
+
 def _quant_kv(B, n_kv, L, D, dtype=mx.float16):
     keys = mx.random.normal((B, n_kv, L, D)).astype(dtype)
     values = mx.random.normal((B, n_kv, L, D)).astype(dtype)

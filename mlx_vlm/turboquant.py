@@ -5413,9 +5413,11 @@ class _TurboQuantAttentionMixin:
                 return mx.where(causal_mask, scores, mx.finfo(scores.dtype).min)
             raise ValueError(f"Unsupported TurboQuant attention mask: {mask}")
 
-        mask_chunk = mask[..., q_start:q_end, k_start:k_end]
-        if mask_chunk.ndim == scores.ndim - 1:
-            mask_chunk = mx.expand_dims(mask_chunk, axis=2)
+        from .models.base import align_attention_mask_to_scores
+
+        query_slice = slice(None) if mask.shape[-2] == 1 else slice(q_start, q_end)
+        mask_chunk = mask[..., query_slice, k_start:k_end]
+        mask_chunk = align_attention_mask_to_scores(mask_chunk, scores)
 
         if mask_chunk.dtype == mx.bool_:
             return mx.where(mask_chunk, scores, mx.finfo(scores.dtype).min)
@@ -5428,7 +5430,10 @@ class _TurboQuantAttentionMixin:
         values_state=None,
         scale: float = 1.0,
         mask: Optional[mx.array] = None,
+        sinks: Optional[mx.array] = None,
     ) -> mx.array:
+        from .models.base import _attention_sink_logits
+
         if keys_state is None or values_state is None:
             keys_state, values_state = self._attention_states()
         keys_state = self._unwrap(keys_state)
@@ -5441,6 +5446,12 @@ class _TurboQuantAttentionMixin:
             else keys_state.norms.shape[1]
         )
         n_repeats = n_q_heads // n_kv_heads
+        if sinks is not None:
+            sinks = (
+                _attention_sink_logits(sinks, queries)
+                .reshape(B, n_kv_heads, n_repeats, L)
+                .astype(mx.float32)
+            )
 
         grouped_queries = (queries * scale).reshape(
             B,
@@ -5461,7 +5472,12 @@ class _TurboQuantAttentionMixin:
         for q_start in range(0, L, query_block_size):
             q_end = min(L, q_start + query_block_size)
             q_block = grouped_queries[..., q_start:q_end, :]
-            prepared_queries = self.key_codec.prepare_queries(q_block)
+            # Fold the query rows into the repeat axis so existing packed-state
+            # score/value kernels serve prefill as well as single-token decode.
+            query_count = q_end - q_start
+            prepared_queries = self.key_codec.prepare_queries(
+                q_block.reshape(B, n_kv_heads, n_repeats * query_count, 1, D)
+            )
 
             output = mx.zeros(
                 (B, n_kv_heads, n_repeats, q_end - q_start, value_dim),
@@ -5476,6 +5492,11 @@ class _TurboQuantAttentionMixin:
                 -float("inf"),
                 dtype=mx.float32,
             )
+            if sinks is not None:
+                # Initialize online softmax with the zero-value sink, once per
+                # query rather than once per key chunk.
+                max_score = sinks[..., q_start:q_end]
+                normalizer = mx.ones_like(max_score)
 
             for k_start in range(0, total_tokens, key_chunk_size):
                 k_end = min(total_tokens, k_start + key_chunk_size)
@@ -5483,6 +5504,9 @@ class _TurboQuantAttentionMixin:
                 value_chunk = _slice_state_range(values_state, k_start, k_end)
 
                 scores = self.key_codec.score_prepared(prepared_queries, key_chunk)
+                scores = scores.reshape(
+                    B, n_kv_heads, n_repeats, query_count, k_end - k_start
+                )
                 scores = self._apply_attention_mask(
                     scores,
                     mask,
@@ -5493,10 +5517,21 @@ class _TurboQuantAttentionMixin:
                     L,
                     total_tokens,
                 )
+                if sinks is not None:
+                    # A fully masked chunk has zero weight against a finite sink.
+                    scores = mx.maximum(scores, mx.finfo(scores.dtype).min)
 
                 chunk_output, chunk_denom, chunk_max = (
-                    self.value_codec.weighted_sum_stats_from_scores(scores, value_chunk)
+                    self.value_codec.weighted_sum_stats_from_scores(
+                        scores.reshape(
+                            B, n_kv_heads, n_repeats * query_count, 1, k_end - k_start
+                        ),
+                        value_chunk,
+                    )
                 )
+                chunk_output = chunk_output.reshape(output.shape)
+                chunk_denom = chunk_denom.reshape(normalizer.shape)
+                chunk_max = chunk_max.reshape(max_score.shape)
                 new_max = mx.maximum(max_score, chunk_max)
                 prev_scale = mx.exp(max_score - new_max)
                 chunk_scale = mx.exp(chunk_max - new_max)
