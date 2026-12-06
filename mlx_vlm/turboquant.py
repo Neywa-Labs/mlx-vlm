@@ -2394,7 +2394,7 @@ def _fused_mse_decode_kernel(
             {"score += mask[bqh * token_count + t];" if masked else ""}
             // Masked tokens contribute neither mass nor values. In particular,
             // avoid exp(-inf - -inf) for entirely masked simdgroups.
-            if (score == -INFINITY) continue;
+            {"if (score == -INFINITY) continue;" if masked else ""}
 
             // Online softmax
             auto vb = (const device uint8_t*)(v_pk + t * VPackedWidth) + v_byte_base;
@@ -2422,12 +2422,12 @@ def _fused_mse_decode_kernel(
         U sg_max = max_scores[simd_lid];
         U new_max = simd_max(sg_max);
         {"new_max = max(new_max, sink_logits[bqh]);" if sinks else ""}
-        U factor = sg_max == -INFINITY ? 0 : fast::exp(sg_max - new_max);
+        U factor = {"sg_max == -INFINITY ? 0 : " if masked else ""}fast::exp(sg_max - new_max);
         U total_sum = simd_sum(sum_exp_scores[simd_lid] * factor);
         {"total_sum += fast::exp(sink_logits[bqh] - new_max);" if sinks else ""}
 
         // 3. Rescale this simdgroup's factor for the global max
-        U my_factor = max_score == -INFINITY ? 0 : fast::exp(max_score - new_max);
+        U my_factor = {"max_score == -INFINITY ? 0 : " if masked else ""}fast::exp(max_score - new_max);
 
         // 4. Transpose-reduce outputs through shared memory
         for (int i = 0; i < v_per_thread; i++) {{

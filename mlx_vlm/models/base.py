@@ -431,6 +431,24 @@ def _turboquant_attention_applies(cache) -> bool:
     return cache.fused_attention_eligible
 
 
+def _sdpa_sink_prefill_compatible(queries, keys, mask, sinks):
+    """Whether MLX can prefill these sinks without changing layout or dtype."""
+    if queries.shape[-2] == 1 or sinks.ndim != 1:
+        return False
+    if mx.result_type(sinks, queries) != queries.dtype:
+        return False
+    if isinstance(mask, mx.array):
+        score_shape = (*queries.shape[:-1], kv_sequence_length(keys))
+        return (
+            mx.result_type(mask, queries) == queries.dtype
+            and mask.ndim <= len(score_shape)
+            and all(
+                m == 1 or m == s for m, s in zip(mask.shape[::-1], score_shape[::-1])
+            )
+        )
+    return True
+
+
 def scaled_dot_product_attention(
     queries,
     keys,
@@ -441,7 +459,12 @@ def scaled_dot_product_attention(
     sinks: Optional[mx.array] = None,
 ) -> mx.array:
     if isinstance(cache, (TurboQuantKVCache, BatchTurboQuantKVCache)):
-        if sinks is not None:
+        # Preserve MLX's tiled prefill for the per-head sinks it supports.
+        # Decode and query-dependent (or higher-precision) sink logits use
+        # packed attention without materializing the floating-point KV cache.
+        if sinks is not None and not _sdpa_sink_prefill_compatible(
+            queries, keys, mask, sinks
+        ):
             return cache.quantized_attention(
                 queries,
                 keys_state=keys,
@@ -451,7 +474,7 @@ def scaled_dot_product_attention(
                 sinks=sinks,
             )
         # The specialized fused kernels require a single unpadded row.
-        if _turboquant_attention_applies(cache):
+        if sinks is None and _turboquant_attention_applies(cache):
             if queries.shape[-2] == 1:
                 return cache.decode_attention(
                     queries,

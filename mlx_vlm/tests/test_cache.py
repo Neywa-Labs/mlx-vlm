@@ -1698,6 +1698,91 @@ def test_turboquant_packed_attention_geometries(
     )
 
 
+@pytest.mark.parametrize(
+    "dtype,sink_dtype",
+    [
+        (mx.float32, mx.float32),
+        (mx.bfloat16, mx.bfloat16),
+        (mx.bfloat16, mx.float32),
+        (mx.float32, mx.bfloat16),
+        (mx.float16, mx.float16),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind",
+    ["causal", "bool", "bias", "bias_input_dtype", "batch_3d", "grouped_5d"],
+)
+def test_turboquant_static_sink_prefill_matches_expanded_sinks(
+    dtype, sink_dtype, mask_kind
+):
+    mx.random.seed(42)
+    batch, kv_heads, heads, length, tokens, dim = 2, 2, 6, 7, 29, 64
+    cache = tq.BatchTurboQuantKVCache([3, 0], bits=4)
+    keys, values = cache.update_and_fetch(
+        *[
+            mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype)
+            for _ in range(2)
+        ]
+    )
+    queries = mx.random.normal((batch, heads, length, dim)).astype(dtype)
+    sinks = mx.linspace(-4, 4, heads).astype(sink_dtype)
+    mask = mask_kind
+    if mask_kind != "causal":
+        allowed = create_causal_mask(
+            length, offset=tokens - length, left_padding=mx.array([3, 0])
+        )
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind in ("bool", "batch_3d")
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+        if mask_kind in ("bias_input_dtype", "grouped_5d"):
+            mask = mask.astype(dtype)
+    reference_mask = mask
+    if mask_kind == "batch_3d":
+        mask = mask[:, 0]
+    elif mask_kind == "grouped_5d":
+        mask = mask.reshape(batch, kv_heads, heads // kv_heads, length, tokens)
+
+    # Compare both sink representations to explicit FP32 normalization. Mixed
+    # sink/query dtypes must retain precision even when MLX's sink API rejects them.
+    float_keys, float_values = cache.dequantize(keys, values)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ mx.repeat(
+        float_keys, heads // kv_heads, axis=1
+    ).swapaxes(-1, -2)
+    if mask_kind == "causal":
+        allowed = (
+            mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+        )
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif reference_mask.dtype == mx.bool_:
+        scores = mx.where(reference_mask, scores, -mx.inf)
+    else:
+        scores += reference_mask
+    expanded = mx.broadcast_to(sinks[None, :, None, None], (batch, heads, length, 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, expanded.astype(mx.float32)], axis=-1),
+        axis=-1,
+        precise=True,
+    )[..., :-1]
+    expected = weights @ mx.repeat(float_values, heads // kv_heads, axis=1)
+    tolerance = {mx.float32: 2e-5, mx.bfloat16: 2e-2, mx.float16: 2e-3}[dtype]
+    for logits in (sinks, expanded):
+        actual = scaled_dot_product_attention(
+            queries, keys, values, cache, scale=dim**-0.5, mask=mask, sinks=logits
+        )
+        assert actual.dtype == dtype and actual.shape == queries.shape
+        np.testing.assert_allclose(
+            np.array(actual.astype(mx.float32)),
+            np.array(expected),
+            atol=tolerance,
+            rtol=tolerance,
+        )
+
+
 def _quant_kv(B, n_kv, L, D, dtype=mx.float16):
     keys = mx.random.normal((B, n_kv, L, D)).astype(dtype)
     values = mx.random.normal((B, n_kv, L, D)).astype(dtype)
