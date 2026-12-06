@@ -1508,14 +1508,21 @@ def test_str_passthrough():
 
 
 @pytest.mark.parametrize(
-    "bits,scheme",
-    [(4, "uniform"), (8, "uniform"), (4, "turboquant"), (3.5, "turboquant")],
+    "bits,scheme,key_chunk_size",
+    [
+        (4, "uniform", None),
+        (8, "uniform", None),
+        (4, "turboquant", None),
+        (3.5, "turboquant", None),
+        (4, "turboquant", 8),
+        (3.5, "turboquant", 8),
+    ],
 )
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
 @pytest.mark.parametrize("query_heads", [2, 6])
 @pytest.mark.parametrize("length,sink_kind", [(1, "head"), (19, "query")])
 def test_quantized_attention_sinks_match_float_reference_without_unpacking(
-    bits, scheme, dtype, query_heads, length, sink_kind, monkeypatch
+    bits, scheme, key_chunk_size, dtype, query_heads, length, sink_kind, monkeypatch
 ):
     mx.random.seed(123)
     batch, kv_heads, tokens, dim = 2, 2, 23, 64
@@ -1534,9 +1541,10 @@ def test_quantized_attention_sinks_match_float_reference_without_unpacking(
         cache = tq.BatchTurboQuantKVCache([3, 0], bits=bits)
         packed_keys, packed_values = cache.update_and_fetch(keys, values)
         keys, values = cache.dequantize(packed_keys, packed_values)
-        # Exercise online normalization over several query and key chunks.
-        cache.decode_key_chunk_size = cache.prefill_key_chunk_size = 8
-        cache.prefill_query_block_size = 4
+        if key_chunk_size is not None:
+            # Also exercise online normalization over multiple query/key chunks.
+            cache.decode_key_chunk_size = cache.prefill_key_chunk_size = key_chunk_size
+            cache.prefill_query_block_size = 4
 
     allowed = create_causal_mask(
         length, offset=tokens - length, left_padding=mx.array([3, 0])
@@ -1596,6 +1604,98 @@ def test_quantized_attention_sinks_match_float_reference_without_unpacking(
     )
     if sink_kind == "query":
         assert mx.array_equal(actual[0, :, 0], mx.zeros_like(actual[0, :, 0])).item()
+
+
+@pytest.mark.parametrize(
+    "dim,value_dim,repeats,length,tokens,key_bits,value_bits",
+    [
+        (32, 32, 1, 1, 1, 2, 4),
+        (64, 64, 5, 7, 37, 3, 4),
+        (96, 96, 6, 3, 65, 4, 4),
+        (128, 128, 8, 1, 33, 8, 3),
+        (256, 256, 3, 5, 67, 4, 4),
+        (512, 512, 1, 3, 39, 3, 4),
+        (128, 64, 5, 7, 2051, 4, 4),
+        (64, 64, 3, 5, 41, 3.5, 3.5),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind,sink_kind",
+    [(None, None), ("causal", "head"), ("bool", "query"), ("bias", "query")],
+)
+def test_turboquant_packed_attention_geometries(
+    dim,
+    value_dim,
+    repeats,
+    length,
+    tokens,
+    key_bits,
+    value_bits,
+    mask_kind,
+    sink_kind,
+    monkeypatch,
+):
+    mx.random.seed(42)
+    batch, kv_heads = 2, 2
+    heads = kv_heads * repeats
+    cache = tq.BatchTurboQuantKVCache(
+        [0, 0], bits=4, key_bits=key_bits, value_bits=value_bits
+    )
+    queries = mx.random.normal((batch, heads, length, dim))
+    keys, values = cache.update_and_fetch(
+        mx.random.normal((batch, kv_heads, tokens, dim)),
+        mx.random.normal((batch, kv_heads, tokens, value_dim)),
+    )
+    float_keys, float_values = cache.dequantize(keys, values)
+    mask = mask_kind
+    allowed = mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+    if mask_kind in ("bool", "bias"):
+        allowed = mx.broadcast_to(allowed, (batch, 1, length, tokens))
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind == "bool"
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+    sinks = None
+    if sink_kind is not None:
+        sinks = (
+            mx.linspace(-80, 80, heads)
+            if sink_kind == "head"
+            else mx.random.normal((batch, heads, length, 1)) * 3
+        )
+    scores = (queries * dim**-0.5) @ mx.repeat(float_keys, repeats, axis=1).swapaxes(
+        -1, -2
+    )
+    if mask_kind == "causal":
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif mask_kind == "bool":
+        scores = mx.where(mask, scores, -mx.inf)
+    elif mask_kind == "bias":
+        scores = scores + mask
+    if sinks is not None:
+        sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+        sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+        scores = mx.concatenate([scores, sink_logits], axis=-1)
+    weights = mx.softmax(scores, axis=-1, precise=True)[..., :tokens]
+    expected = weights @ mx.repeat(float_values, repeats, axis=1)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("Packed attention unpacked the KV cache")
+
+    monkeypatch.setattr(cache, "dequantize", forbid)
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = cache.quantized_attention(
+        queries, keys, values, scale=dim**-0.5, mask=mask, sinks=sinks
+    )
+    assert actual.shape == (batch, heads, length, value_dim)
+    np.testing.assert_allclose(
+        np.array(actual), np.array(expected), rtol=2e-5, atol=2e-5
+    )
 
 
 def _quant_kv(B, n_kv, L, D, dtype=mx.float16):
