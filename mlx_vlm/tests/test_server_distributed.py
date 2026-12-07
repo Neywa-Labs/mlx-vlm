@@ -829,6 +829,11 @@ def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
     monkeypatch.setattr(mx, "eval", evaluate)
     monkeypatch.setattr(mx, "clear_cache", lambda: None)
     monkeypatch.setattr(mx.distributed, "all_sum", lambda *a, **k: "barrier")
+    monkeypatch.setattr(mx.metal, "is_available", lambda: True)
+    monkeypatch.setattr(
+        mx, "device_info", lambda: {"max_recommended_working_set_size": 123}
+    )
+    monkeypatch.setattr(mx, "set_wired_limit", lambda n: calls.append(f"wire:{n}"))
     worker = DistributedWorker.__new__(DistributedWorker)
     worker.model_dir = cluster.model_dir
     worker.group = object()
@@ -846,6 +851,7 @@ def test_worker_uses_native_lazy_loader_before_sharding(cluster, monkeypatch):
         local_files_only=True,
     )
     assert calls == [
+        "wire:123",  # Wired before the shard loads, so macOS cannot compress it.
         "load",
         "shard",
         "layer-parameters",
