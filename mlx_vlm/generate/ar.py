@@ -2339,12 +2339,17 @@ class PromptProcessingBatch:
             if self._row_real_tokens_processed(batch_idx) != checkpoint_len:
                 continue
             coordinator = getattr(self, "_apc_coordinator", None)
+            is_final = (
+                checkpoint_len
+                == (meta.get("checkpoint_lengths") or [checkpoint_len])[-1]
+            )
             if coordinator is not None:
                 stored = coordinator.store_checkpoint(
                     meta["full_input_ids"][:checkpoint_len],
                     self.prompt_cache,
                     batch_idx=batch_idx,
                     extra_hash=meta.get("extra_hash", 0),
+                    is_final=is_final,
                 )
             else:
                 prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
@@ -2354,6 +2359,7 @@ class PromptProcessingBatch:
                     meta["full_input_ids"][:checkpoint_len],
                     prompt_cache,
                     extra_hash=meta.get("extra_hash", 0),
+                    is_final=is_final,
                 )
             meta["checkpoint_stored"] = checkpoint_len
             meta["checkpoint_saved"] = meta.get("checkpoint_saved", False) or stored
