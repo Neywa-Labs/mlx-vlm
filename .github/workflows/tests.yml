@@ -97,6 +97,7 @@ jobs:
               tests/test_server_distributed.py
               tests/test_server_distributed_launch.py
               tests/test_server_stt_realtime.py
+              tests/test_server_speaker_sessions.py
               tests/test_tool_streaming.py
           - group: training-ops
             suite: Training, cache, offloading & model operations
