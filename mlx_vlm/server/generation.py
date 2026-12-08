@@ -51,7 +51,13 @@ from ..sample_utils import (
 from ..speculative.utils import speculative_stats_since, speculative_stats_snapshot
 from ..structured import ThinkingAwareLogitsProcessor
 from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
-from ..utils import ThinkingBudgetCriteria, load, prepare_inputs, resolve_eos_token_ids
+from ..utils import (
+    ThinkingBudgetCriteria,
+    load,
+    prepare_inputs,
+    resolve_eos_token_ids,
+    should_add_special_tokens,
+)
 from ..vision_cache import processed_image_key
 from .runtime import runtime
 from .sessions import DecodeProgress, InferenceSession
@@ -75,6 +81,10 @@ def _get_draft_block_size_from_env():
     return int(draft_block_size_str) if draft_block_size_str else None
 
 
+def get_trust_remote_code():
+    return os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
+
+
 def load_local_drafter(target, path, kind, block_size):
     """Load a local drafter, retaining autoregressive fallback on incompatibility."""
     path = path or os.environ.get("MLX_VLM_DRAFT_MODEL")
@@ -83,7 +93,9 @@ def load_local_drafter(target, path, kind, block_size):
         return None, None
     from ..speculative.drafters import load_drafter, validate_drafter_compatibility
 
-    draft, resolved_kind = load_drafter(path, kind=kind)
+    draft, resolved_kind = load_drafter(
+        path, kind=kind, trust_remote_code=get_trust_remote_code()
+    )
     try:
         validate_drafter_compatibility(target, draft, resolved_kind)
     except ValueError as exc:
@@ -630,9 +642,7 @@ def load_model_resources(
         if adapter_path:
             logger.info("Loading adapter: %s", adapter_path)
         # Use the load function from utils.py which handles path resolution and loading
-        trust_remote_code = (
-            os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
-        )
+        trust_remote_code = get_trust_remote_code()
         progress_kwargs = (
             {"progress_callback": progress_callback}
             if progress_callback is not None
@@ -1326,6 +1336,10 @@ class ResponseGenerator:
         prompt_tokens = _count_prompt_tokens(raw_inputs)
         _check_configured_context_budget(prompt_tokens, args.max_tokens)
 
+        # Evaluate lazy processor outputs (including nested crops and masks)
+        # on the request thread whose MLX streams own them.
+        mx.eval(raw_inputs)
+
         apc_semantic_hash = None
         if getattr(self, "apc_mode", None) is not None:
             pixel_values = raw_inputs.get("pixel_values")
@@ -1399,11 +1413,8 @@ class ResponseGenerator:
         self, prompt, images=None, audio=None, videos=None, **preprocessing_kwargs
     ) -> dict:
         """CPU-only: tokenize text, load/resize images. Thread-safe."""
-        add_special_tokens = (
-            getattr(self.processor, "chat_template", None) is None
-            if self.model.config.model_type
-            in ["gemma3", "gemma3n", "gemma4", "gemma4_unified"]
-            else True
+        add_special_tokens = should_add_special_tokens(
+            self.model.config.model_type, self.processor
         )
         image_token_index = getattr(self.model.config, "image_token_index", None)
         return prepare_inputs(

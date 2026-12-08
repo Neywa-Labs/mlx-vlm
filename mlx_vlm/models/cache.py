@@ -134,7 +134,7 @@ def cache_nbytes(value: Any, seen: Optional[set[int]] = None) -> int:
 def _kv_memory_profile(c, token_count):
     if c.keys is None:
         return CacheMemory()
-    keys = c.keys[0] if isinstance(c.keys, tuple) else c.keys
+    keys = c.keys[0] if isinstance(c.keys, (list, tuple)) else c.keys
     capacity = keys.shape[2]
     size = cache_nbytes(c.keys) + cache_nbytes(c.values)
     return CacheMemory(
@@ -727,11 +727,13 @@ class AttentionSinkKVCache(KVCache):
 
     @property
     def meta_state(self):
-        return self.max_size, self.offset
+        return str(self.max_size), str(self.offset)
 
     @meta_state.setter
     def meta_state(self, metadata):
-        self.max_size, self.offset = metadata
+        max_size, offset = metadata
+        self.max_size = None if max_size in (None, "None") else int(max_size)
+        self.offset = int(offset)
 
     def prefix_cache_reserve(self, min_capacity_tokens):
         if self.max_size is not None:

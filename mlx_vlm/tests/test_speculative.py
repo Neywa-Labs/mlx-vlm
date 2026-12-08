@@ -22,7 +22,7 @@ from mlx_vlm.generate.ar import BatchGenerator, _make_cache, generate_step
 from mlx_vlm.models import fast_ops
 from mlx_vlm.models import quantized_verifier as quantized
 from mlx_vlm.models.base import InputEmbeddingsFeatures, LanguageModelOutput
-from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache
+from mlx_vlm.models.cache import ArraysCache, BatchKVCache, KVCache, RotatingKVCache
 from mlx_vlm.models.linear import native_batch_linear
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchGLU
 from mlx_vlm.quantization.nvfp4 import ScaledQuantizedLinear
@@ -3053,7 +3053,7 @@ def test_custom_drafter_with_mtp_backbone(tmp_path):
         str(tmp_path / "model.safetensors"), expected, metadata={"format": "mlx"}
     )
 
-    draft, kind = load_drafter(str(tmp_path))
+    draft, kind = load_drafter(str(tmp_path), trust_remote_code=True)
     assert isinstance(draft, arch.Model)
     assert kind == resolve_drafter_kind(tmp_path) == "dflash"
     assert get_mtp_splitter(source_config=config) is None
@@ -3445,6 +3445,116 @@ def test_load_registered_native_drafter(
     standalone, standalone_kind = load_drafter(str(output))
     assert standalone_kind == kind
     equal(actual, dict(tree_flatten(standalone.parameters())))
+
+
+@parametrize("prefix", ["mtp.", "language_model.mtp.", "model.mtp."])
+@parametrize("quantize_down", [True, False])
+def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(
+    tmp_path, prefix, quantize_down
+):
+    text = deepcopy(model_case("qwen4_exp")["config"]["text_config"])
+    text.update(
+        hidden_size=128,
+        shared_expert_intermediate_size=64,
+        moe_intermediate_size=64,
+        head_dim=32,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_num_key_heads=2,
+        linear_num_value_heads=4,
+        indexer_head_dim=32,
+    )
+    arch = module("speculative.drafters.qwen4_exp_mtp")
+    reference = arch.Model(arch.ModelConfig.from_dict({"text_config": text}))
+    reference.set_dtype(mx.bfloat16)
+
+    base_quant = dict(group_size=64, bits=8, mode="affine")
+    wide_group = dict(group_size=128, bits=8, mode="affine")
+    four_bit = dict(group_size=64, bits=4, mode="affine")
+    down_quant = four_bit if quantize_down else False
+    switch_mlp = "layers.0.mlp.switch_mlp"
+    experts = "layers.0.mlp.experts"
+    overrides = {
+        "layers.0.self_attn.q_proj": wide_group,
+        "fc_embedding": four_bit,
+        "layers.0.mlp.gate": False,
+        f"{switch_mlp}.gate_proj": wide_group,
+        f"{switch_mlp}.up_proj": wide_group,
+        f"{switch_mlp}.down_proj": down_quant,
+    }
+
+    def predicate(path, layer):
+        if (
+            not hasattr(layer, "to_quantized")
+            or layer.weight.shape[-1] % base_quant["group_size"] != 0
+        ):
+            return False
+        return overrides.get(path, True)
+
+    nn.quantize(reference, **base_quant, class_predicate=predicate)
+
+    config = dict(
+        model_type="qwen4_exp",
+        text_config=text,
+        quantization={
+            **base_quant,
+            # Unrelated target-model override must not interfere with MTP remap.
+            "language_model.model.layers.0.self_attn.q_proj": base_quant,
+            f"{prefix}layers.0.self_attn.q_proj": wide_group,
+            f"{prefix}fc_embedding": four_bit,
+            f"{prefix}layers.0.mlp.gate": False,
+            f"{prefix}{experts}.gate_up_proj": wide_group,
+            f"{prefix}{experts}.down_proj": down_quant,
+        },
+    )
+    weights = dict(tree_flatten(reference.parameters()))
+    for param in ("weight", "scales", "biases"):
+        weights[f"{experts}.gate_up_proj.{param}"] = mx.concatenate(
+            [
+                weights.pop(f"{switch_mlp}.{proj}.{param}")
+                for proj in ("gate_proj", "up_proj")
+            ],
+            axis=-2,
+        )
+        down_key = f"{switch_mlp}.down_proj.{param}"
+        if down_key in weights:
+            weights[f"{experts}.down_proj.{param}"] = weights.pop(down_key)
+    weights = {prefix + key: value for key, value in weights.items()}
+    weights["model.unused.weight"] = mx.ones((2, 2))
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), weights, metadata={"format": "mlx"}
+    )
+
+    draft, kind = load_drafter(str(tmp_path))
+    assert kind == "mtp" and draft.config.model_type == "qwen4_exp_mtp"
+    assert draft.layers[0].self_attn.q_proj.group_size == 128
+    assert draft.layers[0].self_attn.k_proj.group_size == 64
+    assert draft.fc_embedding.bits == 4
+    assert draft.fc_hidden.bits == 8
+    assert not isinstance(draft.layers[0].mlp.gate, nn.QuantizedLinear)
+    equal(
+        dict(tree_flatten(draft.parameters())),
+        dict(tree_flatten(reference.parameters())),
+    )
+
+    output = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    exported = json.loads((output / "config.json").read_text())["quantization"]
+    assert exported["layers.0.mlp.gate"] is False
+    assert exported[f"{switch_mlp}.gate_proj"] == wide_group
+    assert exported[f"{switch_mlp}.up_proj"] == wide_group
+    assert exported[f"{switch_mlp}.down_proj"] == down_quant
+    standalone, standalone_kind = load_drafter(str(output))
+    assert standalone_kind == kind
+    assert standalone.layers[0].self_attn.q_proj.group_size == 128
+    assert standalone.fc_embedding.bits == 4
+    assert not isinstance(standalone.layers[0].mlp.gate, nn.QuantizedLinear)
+    equal(
+        dict(tree_flatten(draft.parameters())),
+        dict(tree_flatten(standalone.parameters())),
+    )
 
 
 def nemotron_target_and_drafter():
@@ -5055,6 +5165,70 @@ def test_official_dspark_config(layout, anchor):
         validate_dflash_target(cfg, target, "DSpark")
 
 
+@parametrize("depth", [None, 40])
+def test_dflash2_target_depth(depth):
+    arch = module("speculative.drafters.dflash2")
+    raw = dflash_config("dflash2")
+    del raw["num_target_layers"]
+    raw["dflash_config"]["target_layer_ids"] = [0, 37]
+    if depth is not None:
+        raw["dflash_config"]["num_target_layers"] = depth
+    cfg = arch.ModelConfig.from_dict(raw)
+    assert cfg.num_target_layers == depth
+    target = NS(
+        config=NS(hidden_size=16, vocab_size=32),
+        model=NS(layers=[None] * 40),
+        rollback_speculative_cache=Mock(),
+    )
+    validate_dflash_target(cfg, target, "DFlash2")
+    target.model.layers = [None] * 37
+    with pytest.raises(ValueError, match="layer"):
+        validate_dflash_target(cfg, target, "DFlash2")
+
+
+def test_dflash2_null_nested_depth_preserves_target_check():
+    raw = dflash_config("dflash2")
+    raw["num_target_layers"] = 3
+    raw["dflash_config"]["num_target_layers"] = None
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    with pytest.raises(ValueError, match="layer-count mismatch: draft=3, target=2"):
+        drafter.bind(dflash_target("dflash2"))
+
+
+@parametrize(
+    "use_swa,top_level,expected_windows",
+    [
+        (True, {}, [2048, 2048]),
+        (False, {}, [None, None]),
+        (
+            True,
+            {
+                "layer_types": ["sliding_attention", "full_attention"],
+                "sliding_window": 8,
+            },
+            [8, None],
+        ),
+    ],
+)
+def test_dflash2_converted_attention_caches(use_swa, top_level, expected_windows):
+    raw = dflash_config("dflash2")
+    del raw["layer_types"]
+    raw.update(num_hidden_layers=2, **top_level)
+    raw["dflash_config"].update(use_swa=use_swa, swa_window_size=2048)
+    arch = module("speculative.drafters.dflash2")
+    drafter = arch.Model(arch.ModelConfig.from_dict(raw))
+    for layer, cache, window in zip(
+        drafter.layers, drafter.make_cache(), expected_windows, strict=True
+    ):
+        assert layer.self_attn.sliding_window == window
+        if window is None:
+            assert isinstance(cache, KVCache)
+        else:
+            assert isinstance(cache, RotatingKVCache)
+            assert cache.max_size == window - 1
+
+
 def test_dspark_keeps_checkpoint_output_head():
     arch = module("speculative.drafters.dspark")
     cfg = arch.ModelConfig.from_dict(official_dspark_config())
@@ -5245,8 +5419,9 @@ def test_ernie_echo_projects_only_the_next_proposal(length, batch, dtype):
     assert all(cache.offset == length for cache in draft._cache)
 
 
-def distributed_echo_outputs(target, stage, barrier=None):
+def distributed_echo_outputs(target, stage, barrier=None, *, warmup=False):
     """Real ECHO draft/verify/rollback collectives for the shared TP harness."""
+    assert not warmup or target.sharding_group is None
     from mlx_vlm.generate.ar import _make_cache, generate_step
     from mlx_vlm.models.ernie5_5_moe import Model as TargetModel
     from mlx_vlm.speculative.drafters.ernie5_5_mtp import Model, ModelConfig
@@ -5279,7 +5454,9 @@ def distributed_echo_outputs(target, stage, barrier=None):
     sampler = lambda logits: mx.argmax(logits, axis=-1)
     for batch in (1, 2):
         prompt = mx.broadcast_to(mx.arange(8)[None], (batch, 8))
-        for accepted in (0, 1, 2):
+        # Warm one partial acceptance; the reference and every sharded rank
+        # still check all acceptance lengths and repeated generation below.
+        for accepted in ((1,) if warmup else (0, 1, 2)):
             prefix = f"echo-batch={batch}-accepted={accepted}"
             caches = _make_cache(target, [2, 0]) if batch == 2 else target.make_cache()
             prefill = target(prompt, cache=caches, return_hidden=True)
@@ -5322,7 +5499,8 @@ def distributed_echo_outputs(target, stage, barrier=None):
     wrapper.language_model = target
     wrapper.eval()
     previous = {}
-    for repeat, temperature in enumerate((0.0, 0.7, 0.0, 0.7)):
+    temperatures = (0.0, 0.7) if warmup else (0.0, 0.7, 0.0, 0.7)
+    for repeat, temperature in enumerate(temperatures):
         mx.random.seed(17)
         tokens = []
         for step, (token, _) in enumerate(
@@ -5331,7 +5509,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
                 wrapper,
                 None,
                 None,
-                max_tokens=9,
+                max_tokens=3 if warmup else 9,
                 temperature=temperature,
                 draft_model=draft,
                 draft_kind="mtp",
@@ -5359,7 +5537,7 @@ def distributed_echo_outputs(target, stage, barrier=None):
             {},
             prompt_tokens=prompt,
             first_bonus=sampler(prefill.logits[:, -1]),
-            max_tokens=8,
+            max_tokens=3 if warmup else 8,
             sampler=sampler,
             draft_block_size=3,
             greedy_sampling=True,
@@ -5563,3 +5741,243 @@ def test_ernie_echo_shared_decoder_preserves_target_router():
     mx.eval(draft.draft_eval_state())
     assert target.layers[-1].ffn.e_score_correction_bias is original
     assert draft._target.layers[-1] is target.layers[-1]
+
+
+def granite_docling_target_and_drafter(num_mtp_layers=3):
+    from mlx_vlm.tests.test_models import TestGraniteDocling
+
+    mx.random.seed(7)
+    target = TestGraniteDocling._model()
+    text_config = replace(target.config.text_config, num_mtp_layers=num_mtp_layers)
+    draft = module("speculative.drafters.granite_docling_mtp")
+    drafter = draft.Model(draft.ModelConfig(text_config=text_config))
+    drafter.eval()
+    mx.eval(drafter.parameters())
+    return target, drafter
+
+
+def granite_docling_mtp_reference(target, drafter, tokens, hidden):
+    """Draft tokens of the head chain on a full sequence, with no cache.
+
+    ``hidden[:, i]`` predicted ``tokens[:, i + 1]``.
+    """
+    lm = target.language_model
+    embed = lm.model.embed_tokens
+    rows = hidden
+    read = tokens[:, 1:]
+    drafts = []
+    for k, head in enumerate(drafter.layers):
+        if k > 0:
+            # Head k reads one token later: the last tokens are draft tokens.
+            read = mx.concatenate([read[:, 1:], drafts[-1]], axis=1)
+        rows = head.predict(embed(read), rows, None)
+        drafts.append(mx.argmax(lm.output_projection(rows[:, -1:]), axis=-1))
+    return mx.concatenate(drafts, axis=1)
+
+
+@parametrize("accepted", [[0, 0, 0], [3, 3, 0], [1, 2, 3, 0, 2]])
+def test_granite_docling_mtp_cached_chain_matches_full_sequence(accepted):
+    target, drafter = granite_docling_target_and_drafter()
+    mx.random.seed(11)
+    total = 5 + sum(a + 1 for a in accepted)
+    tokens = mx.random.randint(0, 30, (1, total + 1))
+    hidden = mx.random.normal((1, total, 32))
+    greedy = lambda x: mx.argmax(x, -1)  # noqa: E731
+
+    drafter.reset(target)
+    drafter.prefill_from_target_hidden(
+        tokens[:, :5], hidden[:, :5], tokens[0, 5].item(), greedy, greedy=True
+    )
+    done = 5
+    for count in accepted:
+        equal(
+            drafter.draft_block(0, hidden[:, :1], None, 4, greedy, greedy=True),
+            granite_docling_mtp_reference(
+                target, drafter, tokens[:, : done + 1], hidden[:, :done]
+            ),
+        )
+        # The verify block is the last bonus token and the accepted draft tokens.
+        drafter.accept_verified_tokens(
+            hidden[:, done : done + 4],
+            tokens[:, done + 1 : done + 4],
+            count,
+            tokens[0, done + 1 : done + count + 2].tolist(),
+            greedy,
+            greedy=True,
+        )
+        done += count + 1
+    equal(
+        drafter.draft_block(0, hidden[:, :1], None, 4, greedy, greedy=True),
+        granite_docling_mtp_reference(
+            target, drafter, tokens[:, : done + 1], hidden[:, :done]
+        ),
+    )
+    # Draft positions are removed: head k keeps one row less than head k - 1.
+    sequence = drafter._sequences[0]
+    drafter._trim_draft(sequence)
+    assert [c.offset for c in sequence.cache] == [done, done - 1, done - 2]
+
+
+def test_granite_docling_mtp_batch_rows_match_single_rows():
+    target, drafter = granite_docling_target_and_drafter()
+    mx.random.seed(13)
+    greedy = lambda x: mx.argmax(x, -1)  # noqa: E731
+    tokens = mx.random.randint(0, 30, (2, 13))
+    hidden = mx.random.normal((2, 12, 32))
+    padding = [0, 3]
+    accepted = [3, 1]  # The rows accept different numbers of draft tokens.
+
+    def single(row):
+        pad, count = padding[row], accepted[row]
+        drafter.reset(target)
+        drafter.prefill_from_target_hidden(
+            tokens[row : row + 1, pad:8],
+            hidden[row : row + 1, pad:8],
+            tokens[row, 8].item(),
+            greedy,
+            greedy=True,
+        )
+        first = drafter.draft_block(0, hidden[:1, :1], None, 4, greedy, greedy=True)
+        drafter.accept_verified_tokens(
+            hidden[row : row + 1, 8:12],
+            tokens[row : row + 1, 9:12],
+            count,
+            tokens[row, 9 : 10 + count].tolist(),
+            greedy,
+            greedy=True,
+        )
+        return first, drafter.draft_block(
+            0, hidden[:1, :1], None, 4, greedy, greedy=True
+        )
+
+    expected = [single(row) for row in range(2)]
+    drafter.reset(target)
+    drafter.prefill_from_target_hidden(
+        tokens[:, :8],
+        hidden[:, :8],
+        tokens[:, 8],
+        greedy,
+        greedy=True,
+        left_padding=padding,
+    )
+    bonus = tokens[:, 8]
+    equal(
+        drafter.draft_block(bonus, hidden[:, :1], None, 4, greedy, greedy=True),
+        mx.concatenate([first for first, _ in expected]),
+    )
+    drafter.accept_verified_tokens_batch(
+        hidden[:, 8:12],
+        tokens[:, 9:12],
+        accepted,
+        [tokens[row, 9 : 10 + accepted[row]].tolist() for row in range(2)],
+        greedy,
+        greedy=True,
+    )
+    equal(
+        drafter.draft_block(bonus, hidden[:, :1], None, 4, greedy, greedy=True),
+        mx.concatenate([second for _, second in expected]),
+    )
+    drafter.filter_batch(mx.array([1]))
+    assert len(drafter._sequences) == 1
+
+
+def test_granite_docling_mtp_head_logits_are_not_scaled():
+    target, drafter = granite_docling_target_and_drafter()
+    drafter.reset(target)
+    lm = target.language_model
+    assert lm.logits_scaling != 1
+    hidden = mx.random.normal((1, 2, 32))
+    # The division would make the head distribution too flat to sample from.
+    equal(
+        drafter._lm_head_fn(hidden),
+        lm.logits_from_hidden(hidden) * lm.logits_scaling,
+    )
+
+
+def test_granite_docling_mtp_load_and_split(tmp_path):
+    target, reference = granite_docling_target_and_drafter()
+    expected = dict(tree_flatten(reference.parameters()))
+    config = {
+        "model_type": "granite_docling",
+        "text_config": {
+            "model_type": "granite_docling_text",
+            **{
+                key: getattr(reference.config.text_config, key)
+                for key in (
+                    "hidden_size",
+                    "intermediate_size",
+                    "num_hidden_layers",
+                    "num_attention_heads",
+                    "num_key_value_heads",
+                    "vocab_size",
+                    "max_position_embeddings",
+                    "logits_scaling",
+                    "residual_multiplier",
+                    "attention_multiplier",
+                    "rope_parameters",
+                    "num_mtp_layers",
+                )
+            },
+        },
+    }
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    source = {"mtp." + key: value for key, value in expected.items()}
+    # The target tensors of the same checkpoint are not part of the drafter.
+    source["model.text_model.norm.weight"] = mx.ones((32,))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), source)
+
+    drafter, kind = load_drafter(str(tmp_path))
+    assert kind == "mtp"
+    assert drafter.config.block_size == 4
+    equal(dict(tree_flatten(drafter.parameters())), expected)
+    drafter.validate_target_compatibility(target)
+
+    output = split_mtp(str(tmp_path), str(tmp_path / "draft"))
+    standalone, kind = load_drafter(str(output))
+    assert kind == "mtp"
+    equal(dict(tree_flatten(standalone.parameters())), expected)
+
+
+@parametrize("media", ["text", "image"])
+@parametrize("dtype", [mx.float32, mx.bfloat16])
+@parametrize("block_size", [None, 2])
+def test_granite_docling_mtp_generation_matches_autoregressive(
+    media, dtype, block_size, monkeypatch
+):
+    from mlx_vlm.tests.test_models import TestGraniteDocling
+
+    target, drafter = granite_docling_target_and_drafter()
+    target.set_dtype(dtype)
+    drafter.set_dtype(dtype)
+    prefill = Mock(wraps=drafter.prefill_from_target_hidden)
+    monkeypatch.setattr(drafter, "prefill_from_target_hidden", prefill)
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    pixels = None
+    kwargs = {}
+    if media == "image":
+        ids = TestGraniteDocling._prompt(4, 2)
+        pixels = mx.random.normal((1, 2, 3, 16, 16))
+    common = dict(max_tokens=24, temperature=0, prefill_step_size=2, **kwargs)
+    expected = [t for t, _ in generate_step(ids, target, pixels, None, **common)]
+    actual = [
+        t
+        for t, _ in generate_step(
+            ids,
+            target,
+            pixels,
+            None,
+            draft_model=drafter,
+            draft_kind="mtp",
+            draft_block_size=block_size,
+            **common,
+        )
+    ]
+    assert actual == expected
+    # Random heads are wrong most of the time, so drafts are rejected too.
+    assert drafter.draft_lens and any(
+        a < d for a, d in zip(drafter.accept_lens, drafter.draft_lens)
+    )
+    # The heads read every prompt position, so the prompt is not chunked.
+    prompt_ids, prompt_hidden = prefill.call_args.args[:2]
+    assert prompt_ids.tolist() == ids.tolist()
+    assert prompt_hidden.shape[1] == ids.shape[1]

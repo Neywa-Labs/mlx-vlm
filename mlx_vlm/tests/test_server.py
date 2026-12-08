@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
@@ -22,7 +23,7 @@ from functools import partial
 from itertools import count
 from pathlib import Path
 from queue import Queue
-from threading import Event, Lock, Thread, Timer
+from threading import Event, Lock, Thread, Timer, get_ident
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
 from urllib.request import Request, urlopen
@@ -62,6 +63,7 @@ from mlx_vlm.prompt_utils import apply_chat_template
 from mlx_vlm.server import GenerationArguments as Args
 from mlx_vlm.server import ResponseGenerator as Generator
 from mlx_vlm.server import compaction, continuation, realtime
+from mlx_vlm.server.audio_speaker_sessions import LiveDiarization, LiveOptions
 from mlx_vlm.server.model_discovery import (
     discover_models,
     is_model_directory,
@@ -73,9 +75,69 @@ from mlx_vlm.server.responses_state import (
     strip_protocol_markers,
 )
 from mlx_vlm.server.runtime_config import RuntimeConfig
-from mlx_vlm.tests.test_processors import MINICPM_MULTICALL
+from mlx_vlm.tests.test_processors import (
+    MINICPM_MULTICALL,
+    _make_processor,
+    fast_tokenizer,
+)
 from mlx_vlm.tokenizer_utils import SPMStreamingDetokenizer, _ServerTokenStreamer
 from mlx_vlm.tools import load_tool_module, process_tool_calls
+
+
+@pytest.mark.parametrize("model_type", ["gemma3", "gemma3n"])
+@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize("template_owner", ["tokenizer", "processor", None])
+def test_gemma_preprocessing_adds_bos_once(model_type, with_image, template_owner):
+    from tokenizers.processors import TemplateProcessing
+
+    processor = _make_processor(model_type)
+    tokenizer = fast_tokenizer(
+        ("[UNK]", "[PAD]", "<bos>", "hello", "<boi>", "<image>", "<eoi>"),
+        bos_token="<bos>",
+        additional_special_tokens=["<boi>", "<image>", "<eoi>"],
+    )
+    tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", tokenizer.bos_token_id)]
+    )
+    processor.tokenizer = tokenizer
+    processor.image_token_id = tokenizer.convert_tokens_to_ids(processor.image_token)
+    processor.chat_template = None
+    prompt = "hello"
+    images = None
+    if with_image:
+        marker = (
+            processor.boi_token if model_type == "gemma3" else processor.image_token
+        )
+        prompt = f"{marker} {prompt}"
+        images = [Image.new("RGB", (16, 16))]
+    if template_owner is not None:
+        template = "{{ bos_token }}{{ messages[0]['content'] }}"
+        owner = tokenizer if template_owner == "tokenizer" else processor
+        owner.chat_template = template
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            chat_template=template,
+            tokenize=False,
+        )
+
+    generator = Generator.__new__(Generator)
+    generator.model = NS(config=NS(model_type=model_type))
+    generator.processor = processor
+    inputs = generator._cpu_preprocess(prompt, images=images)
+
+    ids = inputs["input_ids"][0].tolist()
+    assert ids[0] == tokenizer.bos_token_id
+    assert ids.count(tokenizer.bos_token_id) == 1
+    if with_image:
+        assert ids.count(processor.image_token_id) == processor.image_seq_length
+    expected = processor(
+        text=prompt,
+        images=images,
+        padding=True,
+        add_special_tokens=template_owner is None,
+    )
+    for key in ("input_ids", "attention_mask"):
+        np.testing.assert_array_equal(inputs[key], expected[key])
 
 
 @pytest.mark.parametrize("interval", ["0", "0.001"])
@@ -217,12 +279,14 @@ class _ResponseTemplateTokenizer:
     def __init__(self, template):
         self.response_template = copy.deepcopy(template)
 
-    def parse_response(self, response, schema=None, *, prefix=None):
-        return parse_response(response, schema or self.response_template, prefix=prefix)
+    def parse_response(self, response, schema=None, *, prefix=None, tools=None):
+        return parse_response(
+            response, schema or self.response_template, prefix=prefix, tools=tools
+        )
 
-    def get_response_parser(self, response_template=None, *, prefix=None):
+    def get_response_parser(self, response_template=None, *, prefix=None, tools=None):
         return ResponseParser(
-            response_template or self.response_template, prefix=prefix
+            response_template or self.response_template, prefix=prefix, tools=tools
         )
 
 
@@ -261,6 +325,25 @@ _INKLING_RESPONSE_TEMPLATE = {
         },
     },
 }
+
+
+def _inkling_processor(template=_INKLING_RESPONSE_TEMPLATE, **attributes):
+    from mlx_vlm.models.inkling2.processing_inkling2 import (
+        Inkling2Processor,
+        _Inkling2Tokenizer,
+    )
+
+    processor = Inkling2Processor.__new__(Inkling2Processor)
+    processor.tokenizer = _Inkling2Tokenizer(_ResponseTemplateTokenizer(template))
+    for name, value in attributes.items():
+        setattr(processor, name, value)
+    return processor
+
+
+def _template_processor(template):
+    if template is _INKLING_RESPONSE_TEMPLATE:
+        return _inkling_processor(template)
+    return NS(tokenizer=_ResponseTemplateTokenizer(template))
 
 
 def _harmony_processor():
@@ -1736,7 +1819,7 @@ class TestEmbeddingEncoding:
         with (
             patch.object(server, "get_cached_model", return_value=(None, None)) as load,
             patch.object(embeddings, "_embed", return_value=(expected, 3)),
-            patch.object(embeddings, "_embed_image", return_value=(vectors[1], 4)),
+            patch.object(embeddings, "_embed_images", return_value=([vectors[1]], 4)),
         ):
             response = client.post("/v1/embeddings", json=body)
         assert response.status_code == 200
@@ -3803,7 +3886,7 @@ def test_response_template_tool_text(
     chunks = [output[i : i + 9] for i in range(0, len(output), 9)]
     tokens = [*map(_token, chunks), _token(finish_reason="stop")]
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(template)),
+        processor=_template_processor(template),
         result=_result(output),
         chunks=[
             _result(token.text, finish_reason=token.finish_reason) for token in tokens
@@ -3833,10 +3916,7 @@ def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
     ]
     with _endpoint(
         config=config,
-        processor=NS(
-            config=config,
-            tokenizer=_ResponseTemplateTokenizer(_INKLING_RESPONSE_TEMPLATE),
-        ),
+        processor=_inkling_processor(config=config),
         parser=load_tool_module("inkling"),
         chunks=chunks,
         generator=_streaming(chunks) if continuous else None,
@@ -5755,6 +5835,18 @@ class TestCompaction:
         monkeypatch.setattr(server.runtime.config, "max_kv_size", 4096)
         assert compaction._context_limit(config) == 4096
 
+    @pytest.mark.parametrize("configured,expected", [(None, 500000), (4096, 4096)])
+    def test_cohere_context_limit_survives_config_loading(
+        self, configured, expected, monkeypatch
+    ):
+        from mlx_vlm.models.cohere2_moe.config import ModelConfig
+
+        config = ModelConfig.from_dict(
+            {"model_type": "cohere2_moe", "max_position_embeddings": 500000}
+        )
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", configured)
+        assert compaction._context_limit(config) == expected
+
     @pytest.mark.parametrize("stream", [False, True])
     def test_auto_compaction_replay_and_stream_indices(self, mocked, stream):
         final = mocked.request(
@@ -6630,6 +6722,40 @@ class TestResponseGenerator:
             gen.generate("prompt", args=Args(max_tokens=4))
         assert gen.requests.empty()
         image_hash.assert_not_called()
+
+    @pytest.mark.parametrize("apc_mode", [None, "exact"], ids=["apc-off", "apc-on"])
+    def test_unlimited_ocr_inputs_survive_request_thread(self, apc_mode):
+        from mlx_vlm.models.unlimited_ocr import UnlimitedOCRProcessor
+
+        processor = UnlimitedOCRProcessor(
+            tokenizer=fast_tokenizer(
+                ("[UNK]", "[PAD]", "<image>", "hello"), split=False
+            )
+        )
+        gen = _generator(
+            model=NS(config=NS(model_type="unlimited-ocr")),
+            processor=processor,
+            apc_mode=apc_mode,
+        )
+        gen._ready.set()
+        queued = _capture_requests(gen)
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            _, tokens = caller.submit(
+                gen.generate,
+                "<image>hello",
+                images=[Image.new("RGB", (32, 32), "white")],
+                args=Args(max_tokens=1),
+            ).result()
+        tokens.close()
+
+        inputs = queued[0].raw_inputs
+        mx.eval(inputs)
+        patches, pages = inputs["pixel_values"]
+        assert patches[0, 0, 0, 0].item() == 0
+        assert pages[0, 0, 0, 0].item() == 1
+        assert mx.array_equal(
+            inputs["images_seq_mask"], inputs["input_ids"] == processor.image_token_id
+        ).item()
 
     def test_tokenizer_and_budget_criteria_share_lock(self):
         gen = _ready_generator(_tokenizer_lock=Lock())
@@ -7550,6 +7676,7 @@ def test_thinking_stream_markers(family, enabled):
     assert _thoughts(_feed_thinking(state, [t.text for t in tokens])) == expected
 
 
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
 @pytest.mark.parametrize(
     "prefix,text,expected",
     [
@@ -7559,12 +7686,12 @@ def test_thinking_stream_markers(family, enabled):
         ("", "<think>Think.</think>Answer.", ("Think.", "Answer.")),
     ],
 )
-def test_response_template_prefilled_thinking(prefix, text, expected):
+def test_response_template_prefilled_thinking(field, prefix, text, expected):
     tokenizer = _ResponseTemplateTokenizer(
         {
             "start_anchor_pattern": r"<\|im_start\|>assistant\n",
             "fields": {
-                "reasoning_content": {
+                field: {
                     "open_pattern": r"<think>\n?",
                     "close_pattern": r"</think>\s*",
                     "content": "text",
@@ -7579,11 +7706,65 @@ def test_response_template_prefilled_thinking(prefix, text, expected):
     )
     processor = NS(tokenizer=tokenizer)
     state = server.make_response_stream_state(processor, prompt=prompt)
-    assert _thoughts(_feed_thinking(state, list(text), last=True)) == expected
+    deltas = _feed_thinking(state, list(text), last=True)
+    assert _thoughts(deltas) == expected
+    if "</think>" in text:
+        assert any(delta.thinking_closed for delta in deltas)
     assert server._split_thinking(text, processor=processor, prompt=prompt) == (
         expected[0] or None,
         expected[1],
     )
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_response_template_thinking_field(client, api, stream, batched):
+    # MedGemma names the thought channel "thinking" in its response template.
+    processor = _template_processor(
+        {
+            "start_anchor": ["<|turn>model\n", "<tool_response|>"],
+            "fields": {
+                "thinking": {
+                    "open": "<|channel>thought\n",
+                    "close": "<channel|>",
+                    "content": "text",
+                },
+                "content": {"close": "<turn|>", "content": "text"},
+            },
+        }
+    )
+    output = "<|channel>thought\nCheck the arithmetic.<channel|>391<turn|>"
+    tokens = [*map(_token, output), _token(finish_reason="stop")]
+    with _endpoint(
+        processor=processor,
+        template="<|turn>user\n17 * 23?<turn|>\n<|turn>model\n",
+        result=_result(output, finish_reason="stop"),
+        chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
+        generator=_streaming(tokens) if batched else None,
+    ):
+        response = _post(client, api, stream=stream, enable_thinking=True)
+    assert response.status_code == 200, response.text
+    if stream:
+        actual = _thinking_text(response, api)
+    else:
+        body = response.json()
+        if api == "chat":
+            message = body["choices"][0]["message"]
+            actual = message["reasoning_content"], message["content"]
+        elif api == "responses":
+            reasoning = [
+                part
+                for item in body["output"]
+                if item["type"] == "reasoning"
+                for part in item["summary"]
+            ]
+            actual = _joined(reasoning, "text"), body["output_text"]
+        else:
+            actual = _joined(body["content"], "thinking"), _joined(
+                body["content"], "text"
+            )
+    assert actual == ("Check the arithmetic.", "391")
 
 
 @pytest.mark.parametrize("api", ["chat", "responses", "messages"])
@@ -7725,7 +7906,7 @@ def test_response_template_undecodable_tool_call(
     if api == "messages":
         payload.update(thinking=dict(type="enabled", budget_tokens=4), max_tokens=8)
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(case.template)),
+        processor=_template_processor(case.template),
         result=_result(output, finish_reason=finish["chat"]),
         chunks=[
             _result(token.text, finish_reason=token.finish_reason) for token in tokens
@@ -7811,7 +7992,7 @@ def test_response_template_tool_call_without_arguments(client, stream, alone):
     start = _INKLING_CALL.index("<|message_model|>get_weather") if alone else 0
     output = _INKLING_CALL[start:].replace(',"args":{"city":"Warsaw"}', "")
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(_INKLING_RESPONSE_TEMPLATE)),
+        processor=_inkling_processor(),
         result=_result(output),
         generator=_streaming([_token(output), _token(finish_reason="stop")]),
         parser=load_tool_module("inkling"),
@@ -7831,7 +8012,7 @@ def test_response_template_tool_call_without_tools(client, stream):
     # or not the response is streamed.
     call = _INKLING_CALL[_INKLING_CALL.index("<|message_model|>get_weather") :]
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(_INKLING_RESPONSE_TEMPLATE)),
+        processor=_inkling_processor(),
         result=_result(call),
         generator=_streaming([_token(call), _token(finish_reason="stop")]),
     ):
@@ -7858,7 +8039,7 @@ def test_response_template_keeps_valid_calls_beside_errors(
     if api == "messages":
         payload.update(thinking=dict(type="enabled", budget_tokens=4), max_tokens=8)
     with _endpoint(
-        processor=NS(tokenizer=_ResponseTemplateTokenizer(case.template)),
+        processor=_template_processor(case.template),
         result=_result(output, finish_reason=finish_reason),
         chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
         generator=_streaming(tokens) if batched else None,
@@ -7953,6 +8134,46 @@ def test_tool_parse_failure_without_response_template(client, api, stream, batch
         response = _post(client, api, stream=stream, tools=[_tool(api=api)])
     _assert_tool_parse_error(response, api, stream)
     assert "{broken}" not in response.text and "<tool_call>" not in response.text
+
+
+@pytest.mark.parametrize("separator", ["", "\n", " / "])
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+@pytest.mark.parametrize("prefilled", [False, True])
+def test_inkling_processor_legacy_join(separator, chunk_size, prefilled):
+    template = {
+        "start_anchor": "<assistant>",
+        "fields": {
+            name: {
+                "open": opening,
+                "close": "</part>",
+                "content": "text",
+                "content_args": {"strip": False},
+                "repeats": True,
+                "join": separator,
+            }
+            for name, opening in (
+                ("reasoning_content", "<thought>"),
+                ("content", "<answer>"),
+            )
+        },
+    }
+    processor = _inkling_processor(template)
+    text = (
+        "<thought>First.</part><thought>Second.</part>"
+        "<answer>Hello.</part><answer></part><answer>Again.</part>"
+    )
+    prompt = "<assistant><thought>" if prefilled else ""
+    if prefilled:
+        text = text.removeprefix("<thought>")
+    expected = (
+        separator.join(["First.", "Second."]),
+        separator.join(["Hello.", "", "Again."]),
+    )
+    state = server.make_response_stream_state(processor, prompt=prompt)
+    chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+    assert _thoughts(_feed_thinking(state, chunks, last=True)) == expected
+    assert server._split_thinking(text, processor=processor, prompt=prompt) == expected
+    assert processor.tokenizer._tokenizer.response_template == template
 
 
 def test_response_template_thinking_stream():
@@ -9873,6 +10094,323 @@ def _speaker_upload(client, kind, samples=None, **fields):
     )
 
 
+@dataclass
+class _LiveSpeakerState:
+    samples_received: int = 0
+    finished: bool = False
+
+
+class _LiveSpeakerModel:
+    def __init__(self):
+        self.config, self.fail, self.threads = "saved-recording", False, []
+
+    def init_streaming_state(self):
+        return _LiveSpeakerState()
+
+    def set_streaming_config(self, value):
+        self.config = value
+
+    def feed(self, pcm, state, sample_rate=16000, final=False):
+        if self.fail:
+            raise RuntimeError("cancelled")
+        assert not state.finished
+        self.threads.append(get_ident())
+        start = state.samples_received / 16000
+        state.samples_received += len(pcm)
+        state.finished = final
+        segment = NS(
+            start=start, end=start + (len(pcm) / 16000 if len(pcm) else 0.01), speaker=1
+        )
+        return NS(segments=[segment]), state
+
+
+@pytest.fixture
+def live_speakers(monkeypatch):
+    case = NS(model=_LiveSpeakerModel(), sessions=LiveDiarization())
+    case.load = Mock(side_effect=lambda *a, **k: (case.model, None, None))
+    monkeypatch.setattr(server, "get_cached_model", case.load)
+
+    def feed(key="a", offset=0, count=16000, cancel=False):
+        request = NS(
+            payload=NS(chunks=lambda check: iter([np.zeros(count)])),
+            check_cancelled=lambda: None,
+        )
+        return case.sessions.run(
+            request, None if cancel else case.model, LiveOptions(key, offset, cancel)
+        )
+
+    case.feed = feed
+    return case
+
+
+def _live_speaker_upload(
+    client, key=None, offset=0, count=16000, endpoint="diarizations", **fields
+):
+    return _speaker_upload(
+        client,
+        endpoint,
+        np.zeros(count, dtype="<f4"),
+        **{
+            "stream_id": key or str(uuid.uuid4()),
+            "sample_offset": str(offset),
+            **fields,
+        },
+    )
+
+
+def test_live_speaker_preview_preserves_pending_state(live_speakers):
+    case = live_speakers
+    case.feed()
+    state = case.sessions.streams["a"].state
+    assert not state.finished and state.samples_received == 16000
+    case.feed(offset=16000)
+    assert state.samples_received == 32000 and not state.finished
+    assert case.model.config == "saved-recording"
+
+
+def test_live_speaker_sources_have_independent_state_and_clocks(live_speakers):
+    case = live_speakers
+    case.feed("a")
+    case.feed("b", count=32000)
+    case.feed("a", offset=16000)
+    streams = case.sessions.streams
+    assert streams["a"].state is not streams["b"].state
+    assert streams["b"].state.samples_received == 32000
+
+
+@pytest.mark.parametrize("offset", [0, 32000], ids=["duplicate", "gap"])
+def test_live_speaker_rejected_offset_does_not_advance(live_speakers, offset):
+    case = live_speakers
+    case.feed()
+    with pytest.raises(HTTPException) as error:
+        case.feed(offset=offset)
+    assert error.value.status_code == 409
+    assert case.sessions.streams["a"].state.samples_received == 16000
+    case.feed(offset=16000)
+
+
+def test_live_speaker_failure_discards_state_and_restores_config(live_speakers):
+    case = live_speakers
+    case.feed()
+    case.model.fail = True
+    with pytest.raises(RuntimeError, match="cancelled"):
+        case.feed(offset=16000)
+    assert not case.sessions.streams
+    assert case.model.config == "saved-recording"
+
+
+def test_live_speaker_close_releases_only_requested_session(live_speakers):
+    case = live_speakers
+    case.feed("a")
+    case.feed("b")
+    case.feed("a", cancel=True)
+    assert list(case.sessions.streams) == ["b"]
+    case.feed("a", cancel=True)
+
+
+@pytest.mark.parametrize("reason", ["unloaded", "expired"])
+def test_live_speaker_lost_session_never_restarts_mid_recording(live_speakers, reason):
+    case = live_speakers
+    case.feed()
+    stream = case.sessions.streams["a"]
+    if reason == "unloaded":
+        case.model = _LiveSpeakerModel()
+        gc.collect()
+        assert stream.model() is None
+    else:
+        stream.touched -= 1801
+    with pytest.raises(HTTPException):
+        case.feed(offset=16000)
+    assert not case.sessions.streams
+
+
+def test_live_speaker_history_is_bounded_and_isolated_from_preview(live_speakers):
+    case = live_speakers
+    for offset in range(0, 90 * 16000, 16000):
+        result = case.feed(offset=offset)
+    assert all(s["start"] >= 30 for s in result["segments"])
+    assert case.sessions.streams["a"].segments[-1]["end"] == 90
+    assert result["segments"][-1]["end"] > 90
+
+
+def test_live_speaker_capacity_is_released_on_close(live_speakers):
+    case = live_speakers
+    for i in range(16):
+        case.feed(str(i))
+    with pytest.raises(HTTPException) as error:
+        case.feed("new")
+    assert error.value.status_code == 429
+    case.feed("0", cancel=True)
+    case.feed("new")
+
+
+def test_live_speaker_endpoint_owns_state_on_shared_worker(audio_client, live_speakers):
+    model = live_speakers.model
+    key, second = str(uuid.uuid4()), str(uuid.uuid4())
+    for session, offset in ((key, 0), (second, 0), (key, 16000)):
+        response = _live_speaker_upload(
+            audio_client, session, offset, model="compatible-model", revision="test"
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["stream_id"] == session
+        assert result["processed_until"] == (offset + 16000) / 16000
+        assert result["model"] == "compatible-model" and result["revision"] == "test"
+        assert model.config == "saved-recording"
+    assert len(set(model.threads)) == 1 and model.threads[0] != get_ident()
+    assert _live_speaker_upload(audio_client, key, 0).status_code == 409
+    assert _live_speaker_upload(audio_client, key, 48000).status_code == 409
+    assert _live_speaker_upload(audio_client, key, 32000).status_code == 200
+    worker = server.runtime.audio_queue
+    worker.stop_and_join()
+    assert not worker.speaker_sessions.streams
+
+
+def test_live_speaker_cancel_is_idempotent_without_loading(audio_client, live_speakers):
+    key, other = str(uuid.uuid4()), str(uuid.uuid4())
+    assert _live_speaker_upload(audio_client, key).status_code == 200
+    assert _live_speaker_upload(audio_client, other).status_code == 200
+    live_speakers.load.reset_mock()
+    for _ in range(2):
+        response = _live_speaker_upload(
+            audio_client, key, count=512, stream_cancel="true"
+        )
+        assert response.status_code == 200 and response.json()["segments"] == []
+    live_speakers.load.assert_not_called()
+    assert list(server.runtime.audio_queue.speaker_sessions.streams) == [other]
+
+
+@pytest.mark.parametrize(
+    "fields,count,endpoint",
+    [
+        ({"stream_id": "invalid"}, 512, "diarizations"),
+        ({"sample_offset": "-1"}, 512, "diarizations"),
+        ({"sample_offset": "0.5"}, 512, "diarizations"),
+        ({"sample_offset": str(8 * 3600 * 16000)}, 512, "diarizations"),
+        ({"stream_cancel": "yes"}, 512, "diarizations"),
+        ({}, 60 * 16000 + 1, "diarizations"),
+        ({}, 512, "speaker_embeddings"),
+    ],
+    ids=[
+        "invalid-id",
+        "negative-offset",
+        "fractional-offset",
+        "duration-limit",
+        "invalid-cancel",
+        "oversized-chunk",
+        "embedding-endpoint",
+    ],
+)
+def test_live_speaker_invalid_fields_do_not_load_model(
+    audio_client, live_speakers, fields, count, endpoint
+):
+    response = _live_speaker_upload(
+        audio_client, count=count, endpoint=endpoint, **fields
+    )
+    assert response.status_code == 400, response.text
+    live_speakers.load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint,fields",
+    [
+        ("diarizations", {"sample_offset": "1"}),
+        (
+            "transcriptions",
+            {
+                "model": "asr",
+                "response_format": "diarized_json",
+                "stream_id": str(uuid.UUID(int=1)),
+            },
+        ),
+    ],
+    ids=["missing-id", "combined-transcription"],
+)
+def test_live_speaker_options_require_standalone_session(
+    audio_client, endpoint, fields
+):
+    response = _speaker_upload(
+        audio_client, endpoint, np.zeros(512, dtype="<f4"), **fields
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_live_speaker_endpoint_rejects_unsupported_and_replaced_models(
+    audio_client, live_speakers
+):
+    case = live_speakers
+    case.model = object()
+    assert _live_speaker_upload(audio_client).status_code == 400
+    case.model = _LiveSpeakerModel()
+    key = str(uuid.uuid4())
+    assert _live_speaker_upload(audio_client, key).status_code == 200
+    case.model = _LiveSpeakerModel()
+    assert _live_speaker_upload(audio_client, key, 16000).status_code == 409
+    assert not server.runtime.audio_queue.speaker_sessions.streams
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["active", "queued"])
+@pytest.mark.usefixtures("reset_audio_runtime")
+def test_live_speaker_cancelled_job_releases_state_and_upload(
+    monkeypatch, live_speakers, queued
+):
+    from tempfile import TemporaryFile
+
+    from mlx_vlm.server import audio_speakers
+
+    entered, release = Event(), Event()
+    case = live_speakers
+    worker = server_audio._get_audio_queue()
+    case.sessions = worker.speaker_sessions
+    key = str(uuid.uuid4())
+    case.feed(key)
+    original_feed = case.model.feed
+
+    def block(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        if not queued:
+            return original_feed(*args, **kwargs)
+
+    monkeypatch.setattr(server_audio, "_run_tts_request", block)
+    if not queued:
+        monkeypatch.setattr(case.model, "feed", block)
+    with TemporaryFile() as pcm:
+        pcm.write(np.zeros(16000, dtype="<f4").tobytes())
+        try:
+            if queued:
+                worker.submit(kind="tts", model_name="test", payload=None)
+                assert entered.wait(5)
+            handle = worker.submit(
+                kind="diarization",
+                model_name="test",
+                payload=audio_speakers.SpeakerTaskPayload(
+                    pcm, 16000, None, live_options=LiveOptions(key, 16000)
+                ),
+            )
+            assert entered.wait(5)
+            handle.cancel()
+        finally:
+            release.set()
+            # Check cleanup before worker shutdown clears all state.
+            with TemporaryFile() as barrier:
+                barrier.write(b"\0" * 2048)
+                following = worker.submit(
+                    kind="diarization",
+                    model_name="test",
+                    payload=audio_speakers.SpeakerTaskPayload(
+                        barrier,
+                        512,
+                        None,
+                        live_options=LiveOptions(str(uuid.uuid4()), cancel=True),
+                    ),
+                )
+                assert following.ready_event.wait(5)
+                assert not worker.speaker_sessions.streams
+                worker.stop_and_join()
+        assert pcm.closed
+
+
 @pytest.mark.parametrize("endpoint", ["diarizations", "speaker_embeddings"])
 def test_speaker_endpoints_require_configured_api_key(
     audio_client, monkeypatch, endpoint
@@ -10516,7 +11054,11 @@ def test_decisions_auth_and_schema_before_loading(client, monkeypatch):
     load.assert_not_called()
 
 
-def test_decision_cache_reuses_standard_loader_and_preserves_text(monkeypatch):
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_decision_cache_reuses_standard_loader_and_preserves_text(
+    monkeypatch, trust_remote_code
+):
+    monkeypatch.setenv("MLX_TRUST_REMOTE_CODE", str(trust_remote_code).lower())
     _reset_runtime(monkeypatch)
     registry = server.runtime.model_cache
     text_cache = {"model_path": "text", "model_kind": "text_generation"}
@@ -10532,7 +11074,7 @@ def test_decision_cache_reuses_standard_loader_and_preserves_text(monkeypatch):
                 processor,
                 {},
             )
-    load.assert_called_once_with("decision")
+    load.assert_called_once_with("decision", trust_remote_code=trust_remote_code)
     generator.assert_not_called()
     assert registry.for_kind("text_generation") is text_cache
     assert registry.for_kind("decision")["model"] is model
@@ -11961,3 +12503,214 @@ def test_responses_emit_real_prefill_progress_before_first_token(client):
     progress = [e for e in events if e.get("type") == "response.generation_progress"]
     assert progress[-1]["output_tokens"] == 1
     assert events[-1]["response"]["usage"]["output_tokens"] == 1
+
+
+@pytest.mark.parametrize("dual_encoder", [False, True])
+@pytest.mark.parametrize("output_kind", ["image", "text", "both"])
+def test_image_embedding_forward(monkeypatch, tmp_path, dual_encoder, output_kind):
+    image_path = tmp_path / "image.png"
+    Image.new("RGB", (56, 28)).save(image_path)
+    pixels = mx.zeros((3, 28, 56))
+    expected = mx.array([[0.6, 0.8]])
+    output = NS(text_embeds=mx.array([[0.8, 0.6]]))
+    if output_kind == "text":
+        output.image_embeds = None
+        output.text_embeds = expected
+    else:
+        output.image_embeds = expected
+        if output_kind == "image":
+            output.text_embeds = None
+    model = Mock(spec=["config"], return_value=output)
+    model.config = NS(image_token_index=10)
+    if dual_encoder:
+        model.is_dual_encoder = True
+
+    def processor(text, images, return_tensors, **kwargs):
+        assert text == (None if dual_encoder else "<image>")
+        assert len(images) == 1 and images[0].size == (56, 28)
+        assert return_tensors == "mlx"
+        inputs = {"pixel_values": [pixels]}
+        if text is not None:
+            inputs.update(
+                input_ids=np.array([[1, 10, 2, 0]]),
+                attention_mask=np.array([[1, 1, 1, 0]]),
+            )
+        return inputs
+
+    processor.image_processor = object()
+    template = Mock(return_value="<image>")
+    monkeypatch.setattr(embeddings, "get_chat_template", template)
+    vector, tokens = embeddings._embed_image(model, processor, str(image_path))
+    np.testing.assert_allclose(vector, [0.6, 0.8])
+    assert tokens == (0 if dual_encoder else 3)
+    model.assert_called_once()
+    inputs = model.call_args.kwargs
+    assert inputs["pixel_values"][0] is pixels
+    if dual_encoder:
+        template.assert_not_called()
+        assert "input_ids" not in inputs and inputs["attention_mask"] is None
+    else:
+        template.assert_called_once_with(
+            processor,
+            [{"role": "user", "content": [{"type": "image"}]}],
+            add_generation_prompt=True,
+        )
+        assert inputs["input_ids"].tolist() == [[1, 10, 2, 0]]
+        assert inputs["attention_mask"].tolist() == [[1, 1, 1, 0]]
+
+    model.return_value = NS(image_embeds=mx.zeros((2, 2)))
+    with pytest.raises(ValueError, match="one embedding per image"):
+        embeddings._embed_image(model, processor, str(image_path))
+
+
+@pytest.mark.parametrize("dual_encoder", [False, True])
+@pytest.mark.parametrize("encoding", ["float", "base64"])
+@pytest.mark.parametrize(
+    "batch_size,expected_batches",
+    [(None, [16, 1]), (1, [1] * 17), (4, [4, 4, 4, 4, 1]), (32, [17])],
+)
+def test_image_embedding_batches(
+    client, monkeypatch, tmp_path, dual_encoder, encoding, batch_size, expected_batches
+):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    if batch_size is not None:
+        response = client.patch(
+            "/v1/settings", json={"embedding_image_batch_size": batch_size}
+        )
+        assert response.status_code == 200
+        assert response.json()["applied"] == {"embedding_image_batch_size": batch_size}
+    inputs, expected = [], []
+    for index in range(17):
+        path = tmp_path / f"{index}.png"
+        Image.new("RGB", (56, 28) if index % 2 else (28, 56), (index, 0, 0)).save(path)
+        inputs.append({"type": "image_url", "image_url": str(path)})
+        expected.append([float(index)])
+        if index in (0, 15):
+            inputs.append(str(index + 100))
+            expected.append([float(index + 100)])
+
+    batches = []
+
+    def processor(text, images, return_tensors, **kwargs):
+        assert text == (None if dual_encoder else "<image>")
+        assert return_tensors == "mlx"
+        batches.append(len(images))
+        values = {
+            "pixel_values": [
+                mx.full((3, image.height, image.width), image.getpixel((0, 0))[0])
+                for image in images
+            ]
+        }
+        if not dual_encoder:
+            values.update(
+                input_ids=np.array([[1, 10, 2]]), attention_mask=np.ones((1, 3))
+            )
+        return values
+
+    processor.image_processor = object()
+
+    def forward(**kwargs):
+        # A live change during inference applies to the next request.
+        server.runtime.config.apply_changes({"embedding_image_batch_size": 2})
+        values = mx.stack([image[0, 0, 0] for image in kwargs["pixel_values"]])[:, None]
+        return NS(image_embeds=values, text_embeds=None)
+
+    model = Mock(spec=["config", "is_dual_encoder"], side_effect=forward)
+    model.config = NS(image_token_index=10)
+    model.is_dual_encoder = dual_encoder
+    monkeypatch.setattr(embeddings, "get_chat_template", Mock(return_value="<image>"))
+    monkeypatch.setattr(
+        embeddings, "_embed", lambda model, processor, texts: ([[float(texts[0])]], 5)
+    )
+    with patch.object(server, "get_cached_model", return_value=(model, processor)):
+        response = client.post(
+            "/v1/embeddings",
+            json=dict(input=inputs, model="embedding", encoding_format=encoding),
+        )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    actual = [item["embedding"] for item in result["data"]]
+    if encoding == "base64":
+        actual = [
+            np.frombuffer(base64.b64decode(value), dtype="<f4").tolist()
+            for value in actual
+        ]
+    assert actual == expected
+    assert [item["index"] for item in result["data"]] == list(range(len(expected)))
+    tokens = 10 + (0 if dual_encoder else 3 * 17)
+    assert result["usage"] == dict(prompt_tokens=tokens, total_tokens=tokens)
+    assert batches == (expected_batches if dual_encoder else [1] * 17)
+    assert model.call_count == len(batches)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, None, "bad"])
+def test_invalid_embedding_image_batch_size(client, monkeypatch, value):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    before = client.get("/v1/settings").json()
+    response = client.patch("/v1/settings", json={"embedding_image_batch_size": value})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] == {}
+    assert body["rejected"][0]["name"] == "embedding_image_batch_size"
+    assert body["current"] == before["current"]
+    assert body["fingerprint"] == before["fingerprint"]
+    assert body["reload_kinds"] == []
+
+
+def test_live_embedding_image_batch_size(settings_client, monkeypatch):
+    client, generators = settings_client
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", "4")
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig.from_env())
+    loaded = server.get_cached_model("demo")
+    before = client.get("/v1/settings").json()
+    assert before["current"]["embedding_image_batch_size"] == 4
+    body = client.patch("/v1/settings", json={"embedding_image_batch_size": 32}).json()
+    assert body["applied"] == {"embedding_image_batch_size": 32}
+    assert body["rejected"] == [] and body["reload_kinds"] == []
+    assert body["fingerprint"] == before["fingerprint"]
+    assert server.get_cached_model("demo") == loaded
+    assert len(generators) == 1 and not generators[0].stopped
+    restored = client.patch("/v1/settings", json={"op": "replace", "values": {}}).json()
+    assert restored["current"] == before["current"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "bad"])
+def test_invalid_embedding_image_batch_size_environment(monkeypatch, value):
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", value)
+    with pytest.raises(ValueError):
+        RuntimeConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "environment,option,expected",
+    [
+        (None, None, 16),
+        ("4", None, 4),
+        ("4", "32", 32),
+        (None, "0", None),
+        (None, "-1", None),
+        (None, "1.5", None),
+    ],
+)
+def test_embedding_image_batch_size_cli(monkeypatch, environment, option, expected):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["mlx_vlm.server"]
+        + ([] if option is None else ["--embedding-image-batch-size", option]),
+    )
+    with patch.dict(os.environ), patch.object(cli.uvicorn, "run") as run:
+        os.environ.pop("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", None)
+        if environment is not None:
+            os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] = environment
+        if expected is None:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 2
+            run.assert_not_called()
+        else:
+            cli.main()
+            assert os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] == str(expected)
+            assert server.runtime.config.embedding_image_batch_size == expected
+            run.assert_called_once()
