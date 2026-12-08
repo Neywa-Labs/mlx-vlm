@@ -4790,6 +4790,76 @@ def test_prefix_pressure_is_deferred_not_a_cache_miss(
     assert manager.lookup_exact_cache([999] * 17, defer_on_pressure=True) == (None, 0)
 
 
+@pytest.mark.parametrize("fail_layer", [False, True])
+@pytest.mark.parametrize("factory", [C.KVCache, lambda: C.QuantizedKVCache(32, 8)])
+def test_exact_disk_restore_reserves_layers_under_pressure(
+    factory, fail_layer, managers, monkeypatch
+):
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    prefix = list(range(32))
+    request = prefix + [100] * 500
+    recurrent = C.ArraysCache(1)
+    recurrent[0] = mx.ones((1, 8), dtype=mx.float16)
+    layers = [filled(factory(), 32, heads=1, dim=64) for _ in range(3)]
+    writer = managers("disk-only", budget=0)
+    assert writer.store_exact_cache(prefix, [recurrent, *layers])
+    writer.close()
+    reader = managers("disk-only", budget=0)
+    expected, _ = reader.lookup_exact_cache(request)
+    assert expected is not None
+    reader.memory_plan.components = []
+    reader._prefill_reserve_bytes = 0
+    before = reader.memory_plan.components
+    grouped = 2 * reader.memory_plan.restore_bytes(expected, len(prefix), len(request))
+    headroom = grouped - 1
+    monkeypatch.setattr(reader, "_memory_headroom", lambda: headroom)
+    calls = []
+    reserve = P.reserve_checkpoint_capacity
+
+    def record_reserve(cache, **kwargs):
+        nonlocal headroom
+        reserve(cache, **kwargs)
+        if isinstance(cache, type(layers[0])):
+            calls.append(cache)
+            if fail_layer:
+                headroom = 0
+
+    monkeypatch.setattr(P, "reserve_checkpoint_capacity", record_reserve)
+    if fail_layer:
+        with pytest.raises(P.APCAdmissionError, match="deferred"):
+            reader.lookup_exact_cache(request, defer_on_pressure=True)
+        assert len(calls) == 1
+        assert reader.memory_plan.components is before
+        assert reader._prefill_reserve_bytes == 0
+        assert reader.stats.disk_hits == 1  # Only the initial reference restore.
+        return
+
+    restored, count = reader.lookup_exact_cache(request)
+    assert count == len(prefix) and len(calls) == 3
+    for actual, reference in zip(restored, expected):
+        assert type(actual) is type(reference)
+        assert_cache_state_close(actual.state, reference.state)
+        assert P._cache_nbytes(actual) == P._cache_nbytes(reference)
+
+
+def test_exact_disk_admission_failure_keeps_ram_fallback(managers, monkeypatch):
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    prefix = list(range(32))
+    writer = managers("disk-only", budget=0)
+    assert writer.store_exact_cache(prefix, [allocated(32)])
+    writer.close()
+    reader = managers("disk", budget=1 << 20)
+    cached = allocated(24)
+    assert reader.store_exact_cache(prefix[:24], [cached])
+    monkeypatch.setattr(reader, "_reserve_disk_checkpoint", lambda *args: False)
+
+    restored, count = reader.lookup_exact_cache(prefix + [999], defer_on_pressure=True)
+
+    assert count == 24
+    assert_cache_state_close(restored[0].state, cached.state)
+    assert reader.stats.disk_hits == 0
+
+
 def test_prefill_admission_is_authoritative_before_merge(memory_manager, monkeypatch):
     manager = memory_manager()
     coordinator = coordinate(manager, [allocated(16)])
