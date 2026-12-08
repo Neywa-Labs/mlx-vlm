@@ -7,6 +7,7 @@ import secrets
 import sys
 import time
 from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
 from threading import Event, Lock, RLock
 from types import SimpleNamespace
@@ -63,7 +64,7 @@ from .realtime import register_routes as register_realtime_routes
 from .reranking import ensure_chat_template as ensure_reranker_chat_template
 from .reranking import register_routes as register_reranking_routes
 from .responses_state import _split_thinking as _split_thinking_text
-from .runtime import ModelCacheRegistry, runtime
+from .runtime import ModelCacheRegistry, TextModelInUseError, runtime
 from .schemas import ChatLogprobContent, ModelsResponse, TopLogprob
 
 DEFAULT_SERVER_HOST = "0.0.0.0"
@@ -107,6 +108,47 @@ def _require_preload_finished(status_code=503):
 async def _require_inference_ready(request: HTTPConnection):
     if request.scope["type"] == "websocket" or request.method not in {"GET", "HEAD"}:
         _require_preload_finished()
+
+
+class _TextModelRequest:
+    closed = False
+
+
+_text_model_request: ContextVar[_TextModelRequest | None] = ContextVar(
+    "text_model_request", default=None
+)
+# Only one text model is resident. Request cleanup must never wait for model I/O.
+_text_model_users: set[_TextModelRequest] = set()
+_text_model_users_lock = Lock()
+
+
+async def _track_text_model_request():
+    """Release the selected model after the response body closes."""
+    request = _TextModelRequest()
+    token = _text_model_request.set(request)
+    try:
+        yield
+    finally:
+        with _text_model_users_lock:
+            request.closed = True
+            _text_model_users.discard(request)
+        _text_model_request.reset(token)
+
+
+def _retain_text_model():
+    # Called with the model load lock held, before returning to the HTTP loop.
+    request = _text_model_request.get()
+    if request is not None:
+        with _text_model_users_lock:
+            # A cancelled coroutine can finish before its to_thread load does.
+            if not request.closed:
+                _text_model_users.add(request)
+
+
+def _require_text_model_idle():
+    with _text_model_users_lock:
+        if _text_model_users:
+            raise TextModelInUseError()
 
 
 def _cache_group_for_cache(cache: dict) -> str:
@@ -605,6 +647,7 @@ inference_router = APIRouter(
     dependencies=[
         Depends(_require_management_api_key),
         Depends(_require_inference_ready),
+        Depends(_track_text_model_request, scope="request"),
     ],
 )
 
@@ -822,6 +865,7 @@ def _get_cached_model(
     # Return from cache if already loaded and matches the requested paths
     if cached_cache and cached_cache.get("cache_key") == cache_key:
         if cache_group == "text_generation":
+            _retain_text_model()
             runtime.response_generator = cached_cache.get("response_generator")
             runtime.apc_manager = cached_cache.get("apc_manager")
         logger.debug("Using cached model: %s (adapter=%s)", model_path, adapter_path)
@@ -833,6 +877,8 @@ def _get_cached_model(
 
     # If this kind has a different model cached, clear only that cache group.
     if cached_cache:
+        if cache_group == "text_generation":
+            _require_text_model_idle()
         logger.info("New %s model requested; clearing its existing cache.", cache_group)
         _unload_model_cache_group(cache_group)
 
@@ -1215,6 +1261,7 @@ def _get_cached_model(
     runtime.response_generator = response_generator
     runtime.apc_manager = cache["apc_manager"]
     progress("ready")
+    _retain_text_model()
 
     return model, processor, config
 
@@ -1625,6 +1672,7 @@ async def unload_model_endpoint(request: Request):
             409, {"code": "model_loading", "message": "Retry after loading finishes"}
         )
     try:
+        _require_text_model_idle()
         snapshot = _server_runtime_snapshot()
         unloaded_info = {
             "model_name": snapshot["loaded_model"],
