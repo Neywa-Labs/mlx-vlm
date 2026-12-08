@@ -959,6 +959,9 @@ def get_chat_template(
             and (
                 chat_template_override is not None
                 or getattr(processor, "chat_template", None) is not None
+                # Native encoders explicitly opt in; other processors retain
+                # their existing no-template fallback.
+                or getattr(processor, "supports_native_chat_template", False) is True
             )
         ):
             template_processor = processor
@@ -972,13 +975,6 @@ def get_chat_template(
             )
         ):
             template_processor = processor.tokenizer
-        elif processor is not None and hasattr(processor, "apply_chat_template"):
-            # Handles tokenizers passed directly.
-            if (
-                chat_template_override is not None
-                or getattr(processor, "chat_template", None) is not None
-            ):
-                template_processor = processor
 
         if template_processor is None:
             return _messages_to_plain_prompt()
@@ -1007,10 +1003,17 @@ def get_chat_template(
                 **template_kwargs,
             )
         except ValueError as e:
-            if chat_template_override is None and _missing_template_error(e):
+            if (
+                chat_template_override is None
+                and getattr(processor, "supports_native_chat_template", False)
+                is not True
+                and _missing_template_error(e)
+            ):
                 return _messages_to_plain_prompt()
             raise
     except AttributeError:
+        if getattr(processor, "supports_native_chat_template", False) is True:
+            raise
         return _messages_to_plain_prompt()
 
 
