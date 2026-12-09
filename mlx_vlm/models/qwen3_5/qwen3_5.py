@@ -61,8 +61,10 @@ class Model(Qwen3VLModel):
         pixel_values: Optional[mx.array] = None,
         **kwargs,
     ):
+        video_pixels = kwargs.get("pixel_values_videos")
+        mixed_media = pixel_values is not None and video_pixels is not None
         if pixel_values is None:
-            pixel_values = kwargs.get("pixel_values_videos", None)
+            pixel_values = video_pixels
 
         image_grid_thw = kwargs.get("image_grid_thw", None)
         video_grid_thw = kwargs.get("video_grid_thw", None)
@@ -98,13 +100,22 @@ class Model(Qwen3VLModel):
                 mx.eval(hidden_states)
                 vision_cache.put(kwargs["_image_key"], hidden_states)
 
-        # Insert special image tokens in the input_ids
+        # In mixed prompts the two feature streams each have their own grid
+        # and token positions, including when videos precede images.
+        if mixed_media:
+            video_states, _ = self.vision_tower(
+                video_pixels.astype(dtype), video_grid_thw
+            )
+            inputs_embeds, _ = self.merge_input_ids_with_image_features(
+                video_states, inputs_embeds, input_ids, self.config.video_token_index
+            )
+
         inputs_embeds, _ = self.merge_input_ids_with_image_features(
             hidden_states,
             inputs_embeds,
             input_ids,
             self.config.image_token_index,
-            self.config.video_token_index,
+            None if mixed_media else self.config.video_token_index,
         )
 
         position_ids, rope_deltas = self.language_model.get_rope_index(
@@ -119,11 +130,15 @@ class Model(Qwen3VLModel):
 
     @staticmethod
     def merge_input_ids_with_image_features(
-        image_features, inputs_embeds, input_ids, image_token_index, video_token_index
+        image_features,
+        inputs_embeds,
+        input_ids,
+        image_token_index,
+        video_token_index=None,
     ):
         special_image_mask = input_ids == image_token_index
-        special_video_mask = input_ids == video_token_index
-        special_image_mask = special_image_mask | special_video_mask
+        if video_token_index is not None:
+            special_image_mask = special_image_mask | (input_ids == video_token_index)
         n_image_tokens = special_image_mask.sum()
         special_image_mask = special_image_mask[..., None]
         special_image_mask = mx.broadcast_to(special_image_mask, inputs_embeds.shape)

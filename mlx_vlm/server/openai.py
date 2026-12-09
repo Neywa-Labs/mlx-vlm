@@ -186,6 +186,9 @@ def _content_has_effective_input(content: Any) -> bool:
                     image = image.get("url")
                 if image:
                     return True
+            elif item_type in ("video", "input_video", "video_url"):
+                if _extract_video_reference(item):
+                    return True
             elif item_type == "input_audio":
                 input_audio = item.get("input_audio")
                 if isinstance(input_audio, dict) and input_audio.get("data"):
@@ -786,6 +789,14 @@ async def responses_input_tokens_endpoint(request: Request):
             _adapter_path_or_inherit(openai_request),
         )
         del model
+        if getattr(processor, "uses_native_chat_encoder", False) is True:
+            chat_messages, images = _response_items_to_chat(
+                compaction.with_transient_context(prompt_items, openai_request),
+                processor=processor,
+            )
+            _normalize_instruction_messages(
+                chat_messages, openai_request.instructions, processor=processor
+            )
         chat_tools, _ = _response_tool_registry(openai_request.tools)
         gen_args = _build_gen_args(
             openai_request, processor, tenant_id=_read_tenant_id(request)
@@ -1194,9 +1205,12 @@ async def responses_endpoint(request: Request):
 
         def render_prompt(items):
             messages, images = _response_items_to_chat(
-                compaction.with_transient_context(items, openai_request)
+                compaction.with_transient_context(items, openai_request),
+                processor=processor,
             )
-            _normalize_instruction_messages(messages, openai_request.instructions)
+            _normalize_instruction_messages(
+                messages, openai_request.instructions, processor=processor
+            )
             _ensure_effective_input(messages, images=images)
             prompt = continuation.render_prompt(
                 apply_chat_template,
@@ -1212,10 +1226,11 @@ async def responses_endpoint(request: Request):
                 stable_messages, _ = _response_items_to_chat(
                     compaction.with_transient_context(
                         items, openai_request, include_suffix=False
-                    )
+                    ),
+                    processor=processor,
                 )
                 _normalize_instruction_messages(
-                    stable_messages, openai_request.instructions
+                    stable_messages, openai_request.instructions, processor=processor
                 )
                 gen_args.cache_prefix = apply_chat_template(
                     processor,
@@ -2106,8 +2121,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         )
 
         compacted_context = None
+        _prepare_chat_tool_choice([], request.tools, request.tool_choice)
         if request.context_management != []:
-            _prepare_chat_tool_choice([], request.tools, request.tool_choice)
             model, processor, config = await asyncio.to_thread(
                 get_cached_model, request.model, adapter_path
             )
@@ -2151,27 +2166,44 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         images = []
         audio = []
         videos = []
-        processed_messages = []
-        for message in request.messages:
-            if isinstance(message.content, list):
-                if message.role == "user":
-                    for item in message.content:
-                        if not isinstance(item, dict):
-                            continue
-                        item_type = item.get("type")
-                        if item_type == "input_image":
-                            images.append(item["image_url"])
-                        elif item_type == "image_url":
-                            images.append(item["image_url"]["url"])
-                        elif item_type == "input_audio":
-                            audio.append(_decode_input_audio_data(item["input_audio"]))
-                        elif item_type in ("input_video", "video_url", "video"):
-                            video = _extract_video_reference(item)
-                            if video:
-                                videos.append(video)
-            processed_messages.append(
-                _chat_message_to_prompt(message.model_dump(exclude_none=True))
+        if request.context_management == []:
+            _ensure_effective_input(request.messages)
+            model, processor, config = await asyncio.to_thread(
+                get_cached_model, request.model, adapter_path
             )
+        native_chat = getattr(processor, "uses_native_chat_encoder", False) is True
+        if native_chat:
+            processed_messages = processor.chat_messages(
+                [message.model_dump(exclude_none=True) for message in request.messages],
+                0,
+                0,
+                None,
+            )
+            images, videos = processor.collect_visuals(processed_messages)
+        else:
+            processed_messages = []
+            for message in request.messages:
+                if isinstance(message.content, list):
+                    if message.role == "user":
+                        for item in message.content:
+                            if not isinstance(item, dict):
+                                continue
+                            item_type = item.get("type")
+                            if item_type == "input_image":
+                                images.append(item["image_url"])
+                            elif item_type == "image_url":
+                                images.append(item["image_url"]["url"])
+                            elif item_type == "input_audio":
+                                audio.append(
+                                    _decode_input_audio_data(item["input_audio"])
+                                )
+                            elif item_type in ("input_video", "video_url", "video"):
+                                video = _extract_video_reference(item)
+                                if video:
+                                    videos.append(video)
+                processed_messages.append(
+                    _chat_message_to_prompt(message.model_dump(exclude_none=True))
+                )
 
         stable_messages = compaction.with_transient_context(
             processed_messages, request, include_suffix=False
@@ -2180,17 +2212,14 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             processed_messages, request
         )
 
-        _normalize_instruction_messages(processed_messages)
+        if not native_chat:
+            _normalize_instruction_messages(processed_messages)
         _ensure_effective_input(processed_messages, images=images, audio=audio)
 
         processed_messages, tools, tool_choice = _prepare_chat_tool_choice(
             processed_messages,
             request.tools,
             request.tool_choice,
-        )
-
-        model, processor, config = await asyncio.to_thread(
-            get_cached_model, request.model, adapter_path
         )
 
         video_resolution = resolve_video_inputs(
@@ -2245,7 +2274,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
             **template_kwargs,
         )
         if request.transient_context and not (images or audio or videos):
-            _normalize_instruction_messages(stable_messages)
+            if not native_chat:
+                _normalize_instruction_messages(stable_messages)
             gen_args.cache_prefix = apply_chat_template(
                 processor,
                 config,

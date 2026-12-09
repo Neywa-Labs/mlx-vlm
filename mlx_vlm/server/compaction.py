@@ -19,6 +19,7 @@ from typing import Any, Awaitable, Callable
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
 
+from ..prompt_utils import PreparedChatPrompt
 from ..tools import _prepare_chat_tool_choice
 from ..utils import prepare_inputs
 from .generation import (
@@ -672,16 +673,26 @@ async def compact_response_context(
     def render(context, generation_args=args):
         if generation_args is args:
             context = with_transient_context(context, request)
-        if isinstance(request, ChatRequest):
-            messages = [_chat_message_to_prompt(item) for item in context]
-            _, images = _response_items_to_chat(
-                [item for item in context if item.get("role") == "user"]
-            )
-        else:
-            messages, images = _response_items_to_chat(context)
-        _normalize_instruction_messages(
-            messages, None if isinstance(request, ChatRequest) else request.instructions
+        native_chat = (
+            isinstance(request, ChatRequest)
+            and getattr(processor, "uses_native_chat_encoder", False) is True
         )
+        if native_chat:
+            messages = processor.chat_messages(context, 0, 0, None)
+            images, _ = processor.collect_visuals(messages)
+        else:
+            if isinstance(request, ChatRequest):
+                messages = [_chat_message_to_prompt(item) for item in context]
+                _, images = _response_items_to_chat(
+                    [item for item in context if item.get("role") == "user"]
+                )
+            else:
+                messages, images = _response_items_to_chat(context, processor=processor)
+            _normalize_instruction_messages(
+                messages,
+                None if isinstance(request, ChatRequest) else request.instructions,
+                processor=processor,
+            )
         options = generation_args.to_template_kwargs()
         render_tools, tool_choice = tools, request.tool_choice
         if isinstance(request, ChatRequest):
@@ -703,8 +714,12 @@ async def compact_response_context(
         if generation_args is not args:
             start = generation_args.thinking_start_token or "<think>"
             end = generation_args.thinking_end_token or "</think>"
-            if prompt.rstrip().endswith(start):
-                prompt = prompt.rstrip() + end + "\n"
+            trimmed = str(prompt).rstrip()
+            if trimmed.endswith(start):
+                if isinstance(prompt, PreparedChatPrompt):
+                    prompt = prompt.prefix(len(trimmed)).append_control(end + "\n")
+                else:
+                    prompt = trimmed + end + "\n"
         return prompt, images
 
     async def count_prompt(prompt, images):

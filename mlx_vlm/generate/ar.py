@@ -4029,6 +4029,7 @@ def _generate_batch(
             model.config,
             prompt,
             num_images=num_images_list[i],
+            prepare_for_generation=True,
             num_audios=1 if audios is not None and i < len(audios) else 0,
             video=videos[i] if videos is not None and i < len(videos) else None,
             fps=(
