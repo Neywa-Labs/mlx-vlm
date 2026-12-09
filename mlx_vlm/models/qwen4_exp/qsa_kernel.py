@@ -227,6 +227,14 @@ def _is_quantized_kv_tuple(value) -> bool:
     )
 
 
+def quantized_qsa_gather_min_length(head_dim: int, bits: int, token_budget: int) -> int:
+    # Narrow heads read less dense KV per token. At D=128 the gather only
+    # breaks even around 32K on an M5 Max with the default 2048-token budget.
+    if head_dim <= 128:
+        return 16 * token_budget
+    return (6 if bits == 8 else 4) * token_budget
+
+
 def select_qsa_execution_plan(
     queries: mx.array,
     keys: mx.array | tuple | list,
@@ -260,11 +268,9 @@ def select_qsa_execution_plan(
         k_batch, kv_heads, key_length, packed_d = map(int, keys[0].shape)
         n_groups = int(keys[1].shape[3])
         topk_blocks = int(block_indices.shape[-1])
-        selected_length = topk_blocks * block_size
-        # Gathering quantized rows beats dense masked quantized SDPA once key_length
-        # exceeds ~4x selected_length at 4-bit (~8K at the default 2048-token budget)
-        # and ~6x at 8-bit (~12K).
-        min_factor = 6 if kv_bits >= 8 else 4
+        min_length = quantized_qsa_gather_min_length(
+            d_size, kv_bits, topk_blocks * block_size
+        )
         if (
             batch == 1
             and k_batch == 1
@@ -280,7 +286,7 @@ def select_qsa_execution_plan(
             and topk_blocks > 0
             and block_indices.shape[:2] == (1, 1)
             and query_ends.shape == (1, 1)
-            and key_length >= selected_length * min_factor
+            and key_length >= min_length
         ):
             return QSAExecutionPlan.GATHERED_QUANTIZED_DECODE
         return QSAExecutionPlan.DENSE_UNSUPPORTED

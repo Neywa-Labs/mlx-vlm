@@ -38,7 +38,7 @@ from ..qwen3_5.language import (
 from ..qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
-from .qsa_kernel import dispatch_qsa_attention
+from .qsa_kernel import dispatch_qsa_attention, quantized_qsa_gather_min_length
 
 
 def _row_invariant_quantized_projection(linear, x: mx.array) -> mx.array:
@@ -1829,6 +1829,7 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         return gated_values + module._short_conv(normed, cache)
 
     def _qsa_attention(self, attention, hidden_states, cache, position_ids, mask):
+        batch, length, _ = hidden_states.shape
         padding_info = _qwen3_5_left_padding_info(cache)
         standard_causal = padding_info is None or padding_info[1] == 0
         past_index_len = getattr(cache, "index_offset", getattr(cache, "offset", 0))
@@ -1841,19 +1842,25 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         )
         crosses_sparse_start = (
             not isinstance(past_index_len, mx.array)
-            and int(past_index_len) + 1
-            < sparse_start
-            <= int(past_index_len) + hidden_states.shape[1]
+            and int(past_index_len) + 1 < sparse_start <= int(past_index_len) + length
         )
-        step = 1 if crosses_sparse_start else 2
+        # Once any position could use gathered quantized attention, advance
+        # cache and indexer one token at a time so each reduction matches decode.
+        reaches_quantized_gather = (
+            length > 1
+            and batch == 1
+            and isinstance(cache, QSAQuantizedKVCache)
+            and cache.offset + length
+            >= quantized_qsa_gather_min_length(
+                attention.head_dim, cache.bits, attention.indexer.token_budget
+            )
+        )
+        step = 1 if crosses_sparse_start or reaches_quantized_gather else 2
         if (
-            hidden_states.shape[1] > step
+            length > step
             and standard_causal
             and (sparse_active or crosses_sparse_start)
         ):
-            # QSA's two-position verifier matches sequential decode exactly;
-            # keep wider blocks as ordered pairs. At the dense/sparse boundary,
-            # each position must select the same attention path as decode.
             return mx.concatenate(
                 [
                     self._qsa_attention(
@@ -1867,14 +1874,12 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                         ),
                         None,
                     )
-                    for index in range(0, hidden_states.shape[1], step)
+                    for index in range(0, length, step)
                 ],
                 axis=1,
             )
         projected = self._linear(attention.indexer.index_qk_proj, hidden_states)
-        if hidden_states.shape[1] > 2 or (
-            isinstance(mask, str) and mask == "left_padded_decode"
-        ):
+        if length > 2 or (isinstance(mask, str) and mask == "left_padded_decode"):
             qsa_mask = attention.indexer.from_projected(projected, cache, position_ids)
             if qsa_mask is not None:
                 if mask is None or (isinstance(mask, str) and mask == "causal"):
@@ -1929,7 +1934,6 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                     sparse_bias = mx.where(qsa_mask, 0.0, -mx.inf).astype(mask.dtype)
                     mask = mask + sparse_bias
 
-        batch, length, _ = hidden_states.shape
         q_proj, keys, values = self._linears(
             (attention.q_proj, attention.k_proj, attention.v_proj), hidden_states
         )

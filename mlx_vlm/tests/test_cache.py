@@ -4977,9 +4977,9 @@ def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoin
         mlx_logits = model.language_model(mx.array(next_id.numpy()), cache=cache).logits
 
 
-@pytest.mark.parametrize("bits,prefix_len", [(4, 32), (8, 48)])
+@pytest.mark.parametrize("bits", [4, 8])
 def test_qsa_quantized_decode_gathers_selected_blocks_and_matches_dense(
-    bits, prefix_len, monkeypatch
+    bits, monkeypatch
 ):
     from mlx_vlm.models.qwen4_exp import qsa_kernel
     from mlx_vlm.models.qwen4_exp.qsa_kernel import (
@@ -5002,6 +5002,7 @@ def test_qsa_quantized_decode_gathers_selected_blocks_and_matches_dense(
     float_sparse = QSAKVCache()
     float_dense = QSAKVCache()
 
+    prefix_len = 128
     mx.random.seed(42 + bits)
     prefix = (
         mx.random.normal((1, prefix_len, text_cfg.hidden_size), dtype=mx.float16) + 1.5
@@ -5170,7 +5171,7 @@ def test_qsa_quantized_decode_gathers_selected_blocks_and_matches_dense(
     attn(tok, mask="causal", cache=direct_cache)
     assert gather_calls == before_direct + 1
 
-    # Below the 8-bit break-even (key_length < 6 * selected_length), keep dense quantized SDPA.
+    # Below the gather threshold, keep dense quantized SDPA.
     short_cache = QSAQuantizedKVCache(group_size=32, bits=8)
     short_k = mx.zeros((1, 1, 24, 32), dtype=mx.float16)
     sk, sv = short_cache.update_and_fetch(short_k, short_k)
@@ -5236,3 +5237,79 @@ def test_qsa_quantized_decode_gathers_selected_blocks_and_matches_dense(
             scale=attn.scale,
             block_size=2,
         )
+
+
+@pytest.mark.parametrize(
+    "head_dim,bits,threshold",
+    [(128, 4, 128), (128, 8, 128), (256, 4, 32), (256, 8, 48)],
+)
+def test_qsa_quantized_gather_threshold(head_dim, bits, threshold):
+    from mlx_vlm.models.qwen4_exp.qsa_kernel import (
+        QSAExecutionPlan,
+        select_qsa_execution_plan,
+    )
+
+    queries = mx.zeros((1, 2, 1, head_dim), dtype=mx.float16)
+    blocks = mx.zeros((1, 1, 2), dtype=mx.int32)
+    for length, expected in (
+        (threshold - 1, QSAExecutionPlan.DENSE_UNSUPPORTED),
+        (threshold, QSAExecutionPlan.GATHERED_QUANTIZED_DECODE),
+    ):
+        kv = mx.quantize(mx.zeros((1, 1, length, head_dim)), group_size=64, bits=bits)
+        plan = select_qsa_execution_plan(
+            queries,
+            kv,
+            kv,
+            blocks,
+            mx.array([[length]]),
+            block_size=4,
+            causal=True,
+            kv_bits=bits,
+        )
+        assert plan is expected
+
+
+@pytest.mark.parametrize("bits,prefix_length", [(4, 1022), (8, 1534)])
+def test_qwen4_quantized_qsa_verifier_matches_greedy_decode(bits, prefix_length):
+    mx.random.seed(24)
+    module, config = apc_config("qwen4_exp")
+    text = config.text_config
+    text.head_dim = 256
+    text.indexer_head_dim = 128
+    text.num_attention_heads = 8
+    text.num_key_value_heads = 2
+    text.vocab_size = 1024
+    text.indexer_budget = 256
+    text.indexer_compress_ratio = 4
+    text.rope_parameters = {
+        "partial_rotary_factor": 0.5,
+        "mrope_section": [11, 11, 10],
+        "rope_theta": 10000000,
+    }
+    model = module.LanguageModel(text, config)
+    # The CPU MoE gather supports float32.
+    model.set_dtype(mx.bfloat16 if mx.default_device() == mx.gpu else mx.float32)
+    model.eval()
+
+    # The second verified token reaches the gather threshold for this bit width.
+    cache = model.make_cache()
+    prefix = mx.random.randint(0, text.vocab_size, shape=(1, prefix_length))
+    model(prefix, cache=cache)
+    maybe_quantize_kv_cache(cache, quantized_kv_start=0, kv_group_size=64, kv_bits=bits)
+    assert isinstance(cache[model.model.fa_idx], QSAQuantizedKVCache)
+    mx.eval([c.state for c in cache])
+    verify_cache = copy.deepcopy(cache)
+    inputs = mx.array([[11, 615, 480, 0]])
+
+    def greedy(logits):
+        return mx.argmax(logits, axis=-1)
+
+    sequential = mx.concatenate(
+        [
+            greedy(model(token, cache=cache).logits)
+            for token in mx.split(inputs, 4, axis=1)
+        ],
+        axis=1,
+    )
+    *_, verified = model.speculative_verify_logits(inputs, verify_cache, greedy)
+    assert verified.tolist() == sequential.tolist()
