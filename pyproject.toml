@@ -44,7 +44,6 @@ exclude = ["mlx_vlm.tests*"]
 
 [tool.setuptools.package-data]
 mlx_vlm = ["py.typed"]
-"mlx_vlm.models.qwen4" = ["LICENSE"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mlx_vlm.version.__version__"}
