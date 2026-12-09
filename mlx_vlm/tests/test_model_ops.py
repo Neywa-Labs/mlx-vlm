@@ -4171,3 +4171,52 @@ def test_indexed_sparse_attention_offsets_past_int32_max():
             mx.abs(out[0, h, 0].astype(mx.float32) - ref[0].astype(mx.float32))
         ).item()
         assert diff < 2e-2, f"head {h} max_abs_diff={diff}"
+
+
+def test_convert_mixed_recipe_honors_model_quant_predicate(tmp_path):
+    """Mixed recipes must keep the model's own quantization exclusions."""
+    from mlx_vlm.convert import convert
+
+    class Block(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down_proj = nn.Linear(64, 64, bias=False)
+
+    class TinyModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = nn.Module()
+            self.language_model.layers = [Block(), Block()]
+            self.encoder = nn.Module()
+            self.encoder.layers = [Block()]
+
+        @property
+        def layers(self):
+            return self.language_model.layers
+
+        @property
+        def quant_predicate(self):
+            return lambda path, _: not path.startswith("encoder.")
+
+    source = tmp_path / "source"
+    source.mkdir()
+    model = TinyModel()
+    with (
+        patch("mlx_vlm.convert.get_model_path", return_value=source),
+        patch(
+            "mlx_vlm.convert.fetch_from_hub",
+            return_value=(model, {"model_type": "tiny"}, MagicMock()),
+        ),
+    ):
+        convert(
+            str(source),
+            mlx_path=str(tmp_path / "out"),
+            quantize=True,
+            q_group_size=64,
+            quant_predicate="mixed_4_8",
+            dtype="float32",
+        )
+
+    assert hasattr(model.language_model.layers[0].down_proj, "scales")
+    assert hasattr(model.language_model.layers[1].down_proj, "scales")
+    assert not hasattr(model.encoder.layers[0].down_proj, "scales")
