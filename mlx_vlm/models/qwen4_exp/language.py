@@ -38,7 +38,7 @@ from ..qwen3_5.language import (
 from ..qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
-from .qsa_kernel import dispatch_qsa_attention, quantized_qsa_gather_min_length
+from .qsa_kernel import dispatch_qsa_attention, quantized_qsa_sparse_min_length
 
 
 def _row_invariant_quantized_projection(linear, x: mx.array) -> mx.array:
@@ -1844,18 +1844,23 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
             not isinstance(past_index_len, mx.array)
             and int(past_index_len) + 1 < sparse_start <= int(past_index_len) + length
         )
-        # Once any position could use gathered quantized attention, advance
+        # Once any position could use indexed quantized attention, advance
         # cache and indexer one token at a time so each reduction matches decode.
-        reaches_quantized_gather = (
+        reaches_quantized_sparse = (
             length > 1
             and batch == 1
             and isinstance(cache, QSAQuantizedKVCache)
+            and cache.bits in (2, 4, 8)
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
             and cache.offset + length
-            >= quantized_qsa_gather_min_length(
-                attention.head_dim, cache.bits, attention.indexer.token_budget
+            >= quantized_qsa_sparse_min_length(
+                attention.head_dim,
+                cache.bits,
+                attention.indexer.block_topk * attention.indexer.compress_ratio,
             )
         )
-        step = 1 if crosses_sparse_start or reaches_quantized_gather else 2
+        step = 1 if crosses_sparse_start or reaches_quantized_sparse else 2
         if (
             length > step
             and standard_causal
