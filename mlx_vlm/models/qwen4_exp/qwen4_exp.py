@@ -176,6 +176,9 @@ class Model(Qwen3_5Model):
         self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
 
+    def make_cache(self):
+        return self.language_model.make_cache()
+
     @property
     def model_path(self):
         return getattr(self, "_model_path", None)
