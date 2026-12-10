@@ -4931,6 +4931,42 @@ def test_gemma4_modelopt_awq_strict_load_and_forward(tmp_path):
     assert mx.allclose(decoded, expected[:, 2:], atol=2e-5, rtol=2e-4).item()
 
 
+def test_gemma4_untied_lm_head_loads_and_sanitize_is_idempotent(tmp_path):
+    module = importlib.import_module("mlx_vlm.models.gemma4")
+    fields = model_case("gemma4")["config"]
+    fields["audio_config"] = None
+    fields["tie_word_embeddings"] = False
+    fields["text_config"].update(
+        num_hidden_layers=2,
+        layer_types=["sliding_attention", "full_attention"],
+    )
+    mx.random.seed(2710)
+    reference = module.Model(build_config(module, fields))
+    assert isinstance(reference.language_model.lm_head, nn.Linear)
+    weights = dict(tree_flatten(reference.parameters()))
+    source = {}
+    for key, value in weights.items():
+        if key.startswith("language_model.lm_head."):
+            source[key[len("language_model.") :]] = value
+        else:
+            source[
+                "model." + key.replace("language_model.model.", "language_model.")
+            ] = value
+
+    assert set(reference.sanitize(source)) == set(weights)
+    assert set(reference.sanitize(weights)) == set(weights)
+
+    (tmp_path / "config.json").write_text(json.dumps(asdict(reference.config)))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), source)
+    loaded = load_model(tmp_path, strict=True)
+    tokens = mx.array([[1, 5, 9]])
+    expected = reference(tokens).logits
+    assert mx.allclose(loaded(tokens).logits, expected, atol=1e-5).item()
+    hidden = reference.language_model.model(tokens)
+    tied = reference.language_model.model.embed_tokens.as_linear(hidden)
+    assert not mx.allclose(tied, expected, atol=1e-3).item()
+
+
 def test_mage_vl_masked_scatter_compiles_after_prompt_truncation():
     from mlx_vlm.models.mage_vl import Model, ModelConfig
     from mlx_vlm.models.mage_vl.mage_vl import _positions_from_grid
