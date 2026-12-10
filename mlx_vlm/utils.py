@@ -31,12 +31,13 @@ from .load_progress import (
     evaluate_model,
 )
 from .models.base import BaseImageProcessor
+from .quant_utils import _quantization_for_module_path
 from .quantization.checkpoint import (
     merge_quantization_configs,
     transform_quantized_weights,
 )
 from .quantization.nvfp4 import replace_scaled_quantized_linears
-from .quantization.one_bit import _quantization_for_path, replace_one_bit_modules
+from .quantization.one_bit import replace_one_bit_modules
 from .tokenizer_utils import load_tokenizer
 from .trainer.peft.utils import apply_lora_layers
 
@@ -191,11 +192,9 @@ def get_class_predicate(skip_vision=False, weights=None, quantization_config=Non
             return quantization_config[p]
         if not hasattr(m, "to_quantized"):
             return False
-        if hasattr(m, "weight") and m.weight.size % 64 != 0:
-            return False
         if weights is not None:
-            return f"{p}.scales" in weights
-        return True
+            return _has_quantized_weights(p, weights)
+        return not hasattr(m, "weight") or m.weight.size % 64 == 0
 
     return predicate
 
@@ -233,10 +232,11 @@ def get_model_type(config: dict) -> Optional[str]:
         model_type = "nemotron_parse_v3_5"
     elif "BoundaryExtractor" in architectures:
         model_type = "gliner2_5"
-    elif model_type == "deepseek_vl_v2" and (
-        "DeepseekOCRForCausalLM" in architectures
-        or "UnlimitedSVGForCausalLM" in architectures
+    elif model_type in {"deepseek_vl_v2", "deepseekocr"} and (
+        "UnlimitedSVGForCausalLM" in architectures
     ):
+        model_type = "unlimited_svg"
+    elif model_type == "deepseek_vl_v2" and ("DeepseekOCRForCausalLM" in architectures):
         model_type = "deepseekocr"
     elif model_type == "qwen3_5" and (
         "Qwen3_5ForSequenceClassification" in architectures
@@ -319,33 +319,6 @@ def get_model_and_args(
     msg = f"Model type {model_type} not supported. Error: {last_err}"
     logging.error(msg)
     raise ValueError(msg)
-
-
-def _quantization_path_aliases(
-    path: str, model: Optional[nn.Module] = None
-) -> Tuple[str, ...]:
-    """Return checkpoint quantization keys that may refer to a module path."""
-    aliases = [path]
-    if path.startswith("language_model."):
-        aliases.append(path[len("language_model.") :])
-
-    model_aliases = getattr(model, "quantization_path_aliases", None)
-    if callable(model_aliases):
-        aliases.extend(model_aliases(path))
-
-    return tuple(dict.fromkeys(aliases))
-
-
-def _quantization_for_module_path(
-    quantization: dict, path: str, model: Optional[nn.Module] = None
-) -> Optional[dict]:
-    for alias in _quantization_path_aliases(path, model):
-        value = quantization.get(alias)
-        if isinstance(value, dict):
-            return value
-        if value is False:
-            return {}
-    return None
 
 
 def _drop_modules_without_weights(
@@ -470,7 +443,8 @@ def load_model(
         except (ValueError, OSError):
             weight_files = []
             declared_keys = set()
-    if not weight_files:
+    unindexed = not weight_files
+    if unindexed:
         weight_files = [
             wf
             for wf in glob.glob(str(model_path / "*.safetensors"))
@@ -500,9 +474,20 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
         raise FileNotFoundError(message)
 
     weights = {}
+    weight_sources = {}
     report("loading_checkpoint", completed_files=0, total_files=len(weight_files))
     for index, wf in enumerate(weight_files):
-        weights.update(_load_safetensors(wf))
+        shard_weights = _load_safetensors(wf)
+        if unindexed:
+            for key in shard_weights:
+                if key in weight_sources:
+                    raise ValueError(
+                        f"Duplicate weight {key!r} in {weight_sources[key]!r} and {wf!r}."
+                    )
+                weight_sources[key] = wf
+        weights.update(shard_weights)
+        # Let conversion release source tensors as it replaces them in weights.
+        del shard_weights
         report(
             "loading_checkpoint",
             completed_files=index + 1,
@@ -743,7 +728,7 @@ def load_model_weights(
 
         def get_class_predicate(p, m):
             per_module_quantization = _quantization_for_module_path(
-                config["quantization"], p, model
+                quantization, p, model
             )
             # Skip legacy multimodal layers unless the checkpoint has quantized
             # tensors for this exact module.
@@ -757,21 +742,15 @@ def load_model_weights(
             module_quantization = (
                 per_module_quantization
                 if per_module_quantization is not None
-                else _quantization_for_path(config["quantization"], p)
+                else quantization
             )
-            if module_quantization.get("bits") == 1:
+            if module_quantization.get("bits", quantization["bits"]) == 1:
                 return False
             # Handle custom per-layer quantization, including aliases supplied
             # by the model.
             if per_module_quantization is not None:
                 return per_module_quantization
-            if not hasattr(m, "to_quantized"):
-                return False
-            # Skip layers not divisible by 64
-            if hasattr(m, "weight") and m.weight.size % 64 != 0:
-                return False
-            # Handle legacy models which may not have everything quantized
-            return f"{p}.scales" in weights
+            return hasattr(m, "to_quantized") and _has_quantized_weights(p, weights)
 
         nn.quantize(
             quantized_model,
@@ -2570,4 +2549,8 @@ def should_add_special_tokens(model_type: str, processor) -> bool:
     }
     if model_type not in template_owns_markers:
         return True
-    return getattr(processor, "chat_template", None) is None
+    tokenizer = getattr(processor, "tokenizer", None)
+    chat_template = getattr(processor, "chat_template", None) or getattr(
+        tokenizer, "chat_template", None
+    )
+    return chat_template is None

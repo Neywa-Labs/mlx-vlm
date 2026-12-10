@@ -11,3 +11,5 @@ class LanguageModel(Qwen4ExpLanguageModel):
 class Model(Qwen4TextModel):
     language_model_class = LanguageModel
     sanitize = Qwen4ExpModel.sanitize
+    model_path = Qwen4ExpModel.model_path
+    quantization_path_aliases = Qwen4ExpModel.quantization_path_aliases
