@@ -33,8 +33,3 @@ prompt = tokenizer.apply_chat_template(
 result = generate(model, tokenizer, prompt, max_tokens=128, temperature=0.0)
 print(result.text)
 ```
-
-This is a text-only model; image, audio, and video inputs are unsupported.
-The upstream configuration advertises 524,288 tokens; that full context length
-has not been validated here. Native loading does not require executing checkpoint
-Python code.
