@@ -40,7 +40,7 @@ from .config import TextConfig, validate_sharding
 
 # Bound each dense bias/score tensor, independently of the prefill token budget.
 # Quantized attention can keep several such tensors alive during softmax.
-_ATTENTION_TILE_BYTES = 64 * 1024**2
+_ATTENTION_TILE_BYTES = 256 * 1024**2
 
 
 @mx.compile
