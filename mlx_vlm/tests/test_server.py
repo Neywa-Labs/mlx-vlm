@@ -4063,6 +4063,14 @@ def test_inkling_malformed_call_reports_error(client, api, prefix, tail, emits_a
         assert events[-1]["response"]["error"]["code"] == "tool_call_parse_error"
 
 
+def test_chat_stream_error_is_openai_error_object(client):
+    generator = _streaming([])
+    generator.generate.side_effect = RuntimeError("boom")
+    with _endpoint(generator=generator):
+        events = _data(_post(client, "chat", stream=True))
+    assert events[-1] == {"error": {"message": "boom", "type": "server_error"}}
+
+
 @pytest.mark.parametrize("api", ["chat", "responses"])
 @pytest.mark.parametrize("kind", ["text", "thinking", "invalid-args"])
 def test_inkling_ignores_non_calls_before_valid_call(client, api, kind):
