@@ -12,7 +12,8 @@ from fastapi import HTTPException
 from transformers.utils.chat_parsing.response_templates import load_response_template
 
 from ..prompt_utils import _normalize_tool_message
-from ..tools import process_tool_calls
+from ..tools import ParseResult, process_tool_calls
+from ..tools.parsers import minicpm5
 
 logger = logging.getLogger("mlx_vlm.server")
 
@@ -264,7 +265,17 @@ def make_response_stream_state(
     thinking_end_token: Optional[str] = None,
     *,
     prompt: str = "",
+    tool_module=None,
+    tools=None,
 ):
+    if tool_module is minicpm5 and tools:
+        return minicpm5.MiniCPM5Stream(
+            tools,
+            thinking_markers=ThinkingStreamState._build_open_close_markers(
+                thinking_start_token, thinking_end_token
+            ),
+            starts_in_thinking=enable_thinking,
+        )
     tokenizer = _response_template_tokenizer(processor)
     if tokenizer is not None and hasattr(tokenizer, "get_response_parser"):
         try:
@@ -336,6 +347,13 @@ class ToolCallStreamState:
         self.shown_text = False
         self.closed_call = False
         self.finished = False
+
+    @classmethod
+    def for_parser(cls, module, tools):
+        # MiniCPM5Stream already separated XML, reasoning and visible text.
+        if not module or not tools or module is minicpm5:
+            return cls(None, None)
+        return cls(module.tool_call_start, module.tool_call_end)
 
     def feed(self, text: Optional[str], last: bool = False) -> Optional[str]:
         if not self.tc_start:
@@ -591,12 +609,24 @@ def parse_assistant_tool_calls(
     thinking_start_token=None,
     thinking_end_token=None,
     finish_reason=None,
+    content_limit=None,
 ):
     """Parse executable calls from the same content seen by the streaming parser.
 
     Response-template parsers may consume tool regions, so split reasoning with
     the delimiter state instead. Examples inside reasoning are never tool calls.
     """
+    if tool_module is minicpm5 and tools:
+        stream = make_response_stream_state(
+            None,
+            starts_in_thinking,
+            thinking_start_token,
+            thinking_end_token,
+            tool_module=tool_module,
+            tools=tools,
+        )
+        delta = stream.feed(text, last=True, content_limit=content_limit)
+        return ParseResult(delta.calls, delta.content, reasoning=delta.reasoning)
     content = (
         ThinkingStreamState(
             starts_in_thinking, thinking_start_token, thinking_end_token
@@ -607,6 +637,69 @@ def parse_assistant_tool_calls(
     result = process_tool_calls(content or "", tool_module, tools)
     result.raise_if_failed(finish_reason)
     return result
+
+
+class MiniCPM5ResponseOutput:
+    """Build the same ordered Responses items from one parse or incremental deltas."""
+
+    def __init__(self, tool_registry, message_id, reasoning_id=None):
+        self.tool_registry = tool_registry
+        self.first_ids = {"message": message_id, "reasoning": reasoning_id}
+        self.items = []
+        self.text_parts = []
+
+    def _finish_text(self):
+        if self.text_parts:
+            item = self.items[-1]
+            field = "summary" if item["type"] == "reasoning" else "content"
+            item[field][0]["text"] = "".join(self.text_parts)
+            self.text_parts.clear()
+
+    def append(self, kind, value):
+        item_type = "message" if kind == "content" else kind
+        if self.items and self.items[-1]["type"] == item_type:
+            self.text_parts.append(value)
+            return self.items[-1]
+
+        self._finish_text()
+        if kind == "call":
+            item = _tool_call_to_response_item(value, self.tool_registry)
+        elif kind == "reasoning":
+            item = {
+                "id": self.first_ids.pop("reasoning", None) or f"rs_{uuid.uuid4().hex}",
+                "type": "reasoning",
+                "summary": [{"type": "summary_text", "text": ""}],
+            }
+        else:
+            item = {
+                "id": self.first_ids.pop("message", None) or f"msg_{uuid.uuid4().hex}",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "", "annotations": []}],
+            }
+            if self.items and self.items[-1]["type"] == "reasoning":
+                item["reasoning"] = self.items[-1]["summary"][0]["text"]
+        self.items.append(item)
+        if kind != "call":
+            self.text_parts.append(value)
+        return item
+
+    def result(self):
+        self._finish_text()
+        content = "".join(
+            i["content"][0]["text"] for i in self.items if i["type"] == "message"
+        )
+        reasoning = "".join(
+            i["summary"][0]["text"] for i in self.items if i["type"] == "reasoning"
+        )
+        has_calls = any("call_id" in item for item in self.items)
+        return (
+            self.items,
+            content,
+            reasoning or None,
+            "tool_calls" if has_calls else "stop",
+        )
 
 
 def _response_output_items_from_text(
@@ -626,6 +719,21 @@ def _response_output_items_from_text(
     use_template_content: bool = False,
     finish_reason: Optional[str] = None,
 ) -> Tuple[List[Dict[str, Any]], str, Optional[str], str]:
+    if tool_module is minicpm5 and chat_tools:
+        parser = make_response_stream_state(
+            processor,
+            starts_in_thinking,
+            thinking_start_token,
+            thinking_end_token,
+            prompt=prompt,
+            tool_module=tool_module,
+            tools=chat_tools,
+        )
+        output = MiniCPM5ResponseOutput(tool_registry, message_id, reasoning_item_id)
+        for kind, value in parser.feed(full_text, last=True).parts:
+            output.append(kind, value)
+        return output.result()
+
     reasoning, content = _split_thinking(
         full_text,
         thinking_start_token,
