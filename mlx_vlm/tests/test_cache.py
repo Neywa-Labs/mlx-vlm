@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import contextlib
 import copy
 import importlib
 import logging
@@ -4789,6 +4790,91 @@ def test_prefix_pressure_is_deferred_not_a_cache_miss(
     with pytest.raises(P.APCAdmissionError, match="deferred"):
         manager.lookup_exact_cache(tokens + [99], defer_on_pressure=True)
     assert manager.lookup_exact_cache([999] * 17, defer_on_pressure=True) == (None, 0)
+
+
+@pytest.mark.parametrize("corruption", ["bit_flip", "truncate", "zeroed"])
+def test_verified_exact_disk_rejects_corruption_and_recovers(tmp_path, corruption):
+    tokens = list(range(32))
+    cache = [allocated(32)]
+    key = P._sequence_hash(tokens, 0, 16)
+    options = {"disk_verify_exact": True}
+    with contextlib.closing(P.DiskBlockStore(tmp_path, namespace="verified")) as legacy:
+        assert legacy.save_exact_cache(key, tokens, 0, cache, synchronous=True)
+        legacy_file = legacy._exact_index[key]
+    with contextlib.closing(
+        P.DiskBlockStore(tmp_path, namespace="verified", overrides=options)
+    ) as disk:
+        assert disk.load_exact_cache(key) is None
+        assert disk.save_exact_cache(key, tokens, 0, cache)
+        disk.flush()
+        path = disk._exact_index[key]
+        expected_size = path.stat().st_size
+    with contextlib.closing(
+        P.DiskBlockStore(tmp_path, namespace="verified", overrides=options)
+    ) as disk:
+        assert_cache_state_close(disk.load_exact_cache(key)[2][0].state, cache[0].state)
+        with path.open("r+b") as stream:
+            stream.seek(-1, 2)
+            if corruption == "zeroed":
+                stream.truncate(0)
+            elif corruption == "truncate":
+                stream.truncate()
+            else:
+                offset = stream.tell()
+                last = stream.read(1)
+                stream.seek(offset)
+                stream.write(bytes([last[0] ^ 1]))
+        assert disk.load_exact_cache(key) is None
+        assert disk.save_exact_cache(key, tokens, 0, cache, synchronous=True)
+        assert_cache_state_close(disk.load_exact_cache(key)[2][0].state, cache[0].state)
+        assert disk.disk_bytes == expected_size
+        assert legacy_file.is_file()
+
+
+def test_verified_exact_read_uses_the_verified_inode(tmp_path, monkeypatch):
+    tokens = list(range(32))
+    key = P._sequence_hash(tokens, 0, 16)
+    options = {"disk_verify_exact": True}
+    original, different = allocated(32, value=1), allocated(32, value=2)
+    with (
+        contextlib.closing(
+            P.DiskBlockStore(tmp_path, namespace="first", overrides=options)
+        ) as first,
+        contextlib.closing(
+            P.DiskBlockStore(tmp_path, namespace="second", overrides=options)
+        ) as second,
+    ):
+        assert first.save_exact_cache(key, tokens, 0, [original], synchronous=True)
+        assert second.save_exact_cache(key, tokens, 0, [different], synchronous=True)
+        decode = first._decode_exact_cache
+
+        def replace_then_decode(*args):
+            second._exact_index[key].replace(first._exact_index[key])
+            return decode(*args)
+
+        monkeypatch.setattr(first, "_decode_exact_cache", replace_then_decode)
+        restored = first.load_exact_cache(key)
+        assert restored is not None
+        assert_cache_state_close(restored[2][0].state, original.state)
+
+
+def test_exact_digest_failure_never_publishes_partial_file(tmp_path, monkeypatch):
+    tokens = list(range(32))
+    key = P._sequence_hash(tokens, 0, 16)
+    with contextlib.closing(
+        P.DiskBlockStore(tmp_path, overrides={"disk_verify_exact": True})
+    ) as disk:
+
+        def interrupted(path):
+            raise OSError("simulated sync failure")
+
+        monkeypatch.setattr(P, "_seal_exact_file", interrupted)
+        assert not disk.save_exact_cache(
+            key, tokens, 0, [allocated(32)], synchronous=True
+        )
+        assert disk.load_exact_cache(key) is None
+        assert not list(disk.dir.glob("*.safetensors"))
+        assert disk.disk_bytes == 0
 
 
 def test_prefill_admission_is_authoritative_before_merge(memory_manager, monkeypatch):

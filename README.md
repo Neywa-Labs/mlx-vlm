@@ -1234,6 +1234,7 @@ Common APC environment variables:
 | `APC_DISK_ENABLED` | `1` | Set to `0` to disable disk persistence |
 | `MLX_VLM_CACHE_HOME` | `~/.cache/mlx-vlm` | Base cache directory; APC uses its `apc` subdirectory unless `APC_DISK_PATH` is set |
 | `APC_DISK_PATH` | cache directory above | Directory for persistent disk shards; an empty value disables persistence |
+| `APC_DISK_VERIFY_EXACT` | `0` | Verify exact SSD snapshots with SHA-256 before restore. Use a separate disk namespace for checksummed snapshots. Adds a full file read on write and restore. |
 | `APC_DISK_MAX_GB` | `20` | Disk cap per model namespace in GiB; `0` means uncapped |
 | `APC_DISK_QUEUE_MAX_GB` | `1` | Maximum tensor bytes held by queued disk writes in GiB; larger writes run synchronously; `0` makes all writes synchronous |
 | `APC_DISK_SHARD_MAX_BLOCKS` | `256` | Max blocks per disk segment shard |
