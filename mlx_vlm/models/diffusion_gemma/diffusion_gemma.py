@@ -94,11 +94,14 @@ class Model(nn.Module):
         self_conditioning_embeddings: mx.array = None,
         decoder_attention_mask: mx.array = None,
         pixel_values: mx.array = None,
+        pixel_position_ids=None,
         mm_token_type_ids: mx.array = None,
         **kwargs,
     ):
         if cache is None:
             cache = past_key_values
+        if pixel_position_ids is None:
+            pixel_position_ids = kwargs.get("image_position_ids")
 
         hidden_states, cache = self.model(
             input_ids=input_ids,
@@ -109,6 +112,7 @@ class Model(nn.Module):
             self_conditioning_embeddings=self_conditioning_embeddings,
             decoder_attention_mask=decoder_attention_mask,
             pixel_values=pixel_values,
+            pixel_position_ids=pixel_position_ids,
             mm_token_type_ids=mm_token_type_ids,
         )
         logits = self.model.decoder.embed_tokens.as_linear(hidden_states)
@@ -159,6 +163,7 @@ class Model(nn.Module):
         attention_mask: mx.array = None,
         cache=None,
         pixel_values: mx.array = None,
+        pixel_position_ids=None,
         mm_token_type_ids: mx.array = None,
         prefill_step_size: int = None,
         chunk_prefill: bool = False,
@@ -168,6 +173,7 @@ class Model(nn.Module):
             attention_mask=attention_mask,
             cache=cache,
             pixel_values=pixel_values,
+            pixel_position_ids=pixel_position_ids,
             mm_token_type_ids=mm_token_type_ids,
             prefill_step_size=prefill_step_size,
             chunk_prefill=chunk_prefill,
@@ -230,6 +236,7 @@ class Model(nn.Module):
         tokenizer=None,
         attention_mask: mx.array = None,
         pixel_values: mx.array = None,
+        pixel_position_ids=None,
         mm_token_type_ids: mx.array = None,
         skip_special_tokens: bool = False,
         skip_special_token_ids=None,
@@ -266,6 +273,14 @@ class Model(nn.Module):
             mm_token_type_ids = kwargs.pop("mm_token_type_ids", None)
         else:
             kwargs.pop("mm_token_type_ids", None)
+        if pixel_position_ids is None:
+            pixel_position_ids = kwargs.pop("pixel_position_ids", None)
+        else:
+            kwargs.pop("pixel_position_ids", None)
+        if pixel_position_ids is None:
+            pixel_position_ids = kwargs.pop("image_position_ids", None)
+        else:
+            kwargs.pop("image_position_ids", None)
 
         results = stream_diffusion_generate(
             self,
@@ -291,6 +306,7 @@ class Model(nn.Module):
             diffusion_unmasking_interval=kwargs.pop("diffusion_unmasking_interval", 1),
             diffusion_unmasking_width=kwargs.pop("diffusion_unmasking_width", 0),
             mm_token_type_ids=mm_token_type_ids,
+            pixel_position_ids=pixel_position_ids,
             prefill_step_size=kwargs.pop("prefill_step_size", None),
             decoder_input_ids=kwargs.pop("decoder_input_ids", None),
             apc_manager=kwargs.pop("_apc_manager", None),
@@ -355,11 +371,15 @@ class Model(nn.Module):
     def get_input_embeddings(self, input_ids=None, pixel_values=None, **kwargs):
         if input_ids is None:
             raise ValueError("input_ids are required for DiffusionGemma4 embeddings.")
+        pixel_position_ids = kwargs.get("pixel_position_ids")
+        if pixel_position_ids is None:
+            pixel_position_ids = kwargs.get("image_position_ids")
         return InputEmbeddingsFeatures(
             inputs_embeds=self.model.encoder._embed_inputs(
                 input_ids,
                 pixel_values=pixel_values,
                 mm_token_type_ids=kwargs.get("mm_token_type_ids"),
+                pixel_position_ids=pixel_position_ids,
             )
         )
 

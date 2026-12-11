@@ -1083,6 +1083,98 @@ class TestDiffusionGemma:
         )
         assert bool(mx.allclose(with_video[0, 1], expected[0, 0], atol=1e-05).item())
 
+    def test_patchified_video_features_and_generation_use_pixel_position_ids(self):
+        import numpy as np
+
+        from mlx_vlm.models.diffusion_gemma.processing_diffusion_gemma import (
+            DiffusionGemma4Processor,
+        )
+        from mlx_vlm.models.gemma4.processing_gemma4 import (
+            Gemma4ImageProcessor,
+            Gemma4VideoProcessor,
+        )
+        from mlx_vlm.tests.test_processors import PROFILES, TinyDiffusionGemma4Tokenizer
+
+        model = make_diffusion_model(vision=True)
+        model.config.eos_token_id = 999999
+        vcfg = model.config.vision_config
+        tok = TinyDiffusionGemma4Tokenizer(PROFILES["diffusion_tokenizer"])
+        tok.decode = lambda ids, **kw: " ".join(str(i) for i in ids)
+        tok.stopping_criteria = StoppingCriteria([999999], tok)
+        proc = DiffusionGemma4Processor(
+            image_processor=Gemma4ImageProcessor(
+                patch_size=vcfg.patch_size,
+                pooling_kernel_size=vcfg.pooling_kernel_size,
+                max_soft_tokens=70,
+            ),
+            tokenizer=tok,
+            video_processor=Gemma4VideoProcessor(
+                patch_size=vcfg.patch_size,
+                pooling_kernel_size=vcfg.pooling_kernel_size,
+                max_soft_tokens=70,
+                num_frames=4,
+            ),
+        )
+        proc.detokenizer = NaiveStreamingDetokenizer(tok)
+
+        video = np.zeros((2, 3, 8, 8), dtype=np.uint8)
+        inputs = proc(text="<video> describe", videos=[video])
+        assert "pixel_values_videos" not in inputs
+        assert "video_position_ids" not in inputs
+        assert inputs["pixel_values"].shape == (2, 280, 12)
+        assert inputs["pixel_position_ids"].shape == (2, 280, 2)
+
+        with_video = model.get_input_embeddings(
+            input_ids=inputs["input_ids"],
+            pixel_values=inputs["pixel_values"],
+            pixel_position_ids=inputs["pixel_position_ids"],
+            mm_token_type_ids=inputs["mm_token_type_ids"],
+        ).inputs_embeds
+        text_only = model.get_input_embeddings(
+            input_ids=inputs["input_ids"],
+            mm_token_type_ids=inputs["mm_token_type_ids"],
+        ).inputs_embeds
+        assert with_video.shape == text_only.shape
+        assert bool(mx.all(mx.isfinite(with_video)).item())
+        video_mask = inputs["mm_token_type_ids"] == 2
+        assert not bool(mx.allclose(with_video, text_only).item())
+        assert bool(
+            mx.allclose(
+                mx.where(video_mask[..., None], text_only, with_video), text_only
+            ).item()
+        )
+
+        # Mixed image + patchified video keeps per-item position IDs aligned.
+        image = np.ones((8, 8, 3), dtype=np.uint8) * 128
+        mixed = proc(text="<video> then <image>", images=[image], videos=[video])
+        assert isinstance(mixed["pixel_values"], list)
+        assert isinstance(mixed["pixel_position_ids"], list)
+        assert len(mixed["pixel_values"]) == 3
+        assert len(mixed["pixel_position_ids"]) == 3
+        assert mixed["pixel_position_ids"][2] is None
+        mixed_embeds = model.get_input_embeddings(
+            input_ids=mixed["input_ids"],
+            pixel_values=mixed["pixel_values"],
+            pixel_position_ids=mixed["pixel_position_ids"],
+            mm_token_type_ids=mixed["mm_token_type_ids"],
+        ).inputs_embeds
+        assert bool(mx.all(mx.isfinite(mixed_embeds)).item())
+
+        # Prefill + generation end-to-end with pixel_position_ids.
+        generated = model.generate(
+            inputs["input_ids"],
+            attention_mask=inputs["attention_mask"],
+            pixel_values=inputs["pixel_values"],
+            pixel_position_ids=inputs["pixel_position_ids"],
+            mm_token_type_ids=inputs["mm_token_type_ids"],
+            processor=proc,
+            tokenizer=tok,
+            gen_length=2,
+            steps=2,
+            temperature=0.0,
+        )
+        assert generated.shape[0] == 1 and generated.shape[1] >= 1
+
     def test_sanitize_handles_vision_weights(self):
         vision_model = make_diffusion_model(vision=True)
         weights = {

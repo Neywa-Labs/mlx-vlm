@@ -2474,6 +2474,8 @@ class ResponseGenerator:
             "top_k": args.top_k,
             "mm_token_type_ids": raw_inputs.get("mm_token_type_ids"),
         }
+        if raw_inputs.get("pixel_position_ids") is not None:
+            stream_kwargs["pixel_position_ids"] = raw_inputs["pixel_position_ids"]
         prefill_step_size = self._effective_prefill_step_size()
         if prefill_step_size > 0:
             stream_kwargs["prefill_step_size"] = prefill_step_size
