@@ -3604,6 +3604,42 @@ def test_load_bundled_qwen4_exp_mtp_per_layer_quantization(
     )
 
 
+@parametrize("chunk_size", [1, 2, 4])
+def test_qwen4_mtp_prefill_preserves_prompt_across_chunks(chunk_size, monkeypatch):
+    mx.random.seed(7)
+    config = deepcopy(model_case("qwen4_exp")["config"])
+    target_arch = module("models.qwen4_exp")
+    target = target_arch.Model(target_arch.ModelConfig.from_dict(config))
+    draft_arch = module("speculative.drafters.qwen4_exp_mtp")
+    draft = draft_arch.Model(draft_arch.ModelConfig.from_dict(config))
+    target.eval()
+    draft.eval()
+    ids = mx.array([[1, 3, 4, 5, 6, 7]])
+    options = dict(max_tokens=16, temperature=0)
+    expected = [token for token, _ in generate_step(ids, target, None, None, **options)]
+    forward = Mock(wraps=draft._forward_tokens)
+    monkeypatch.setattr(draft, "_forward_tokens", forward)
+    stream = generate_step(
+        ids,
+        target,
+        None,
+        None,
+        draft_model=draft,
+        draft_kind="mtp",
+        prefill_step_size=chunk_size,
+        **options,
+    )
+    first, _ = next(stream)
+    shifted = [
+        token for call in forward.call_args_list for token in call.args[0][0].tolist()
+    ]
+    assert shifted == ids[0, 1:].tolist()
+    assert max(call.args[1].shape[1] for call in forward.call_args_list) <= chunk_size
+    assert draft._cache[0].offset == ids.shape[1] - 1
+    assert [first, *(token for token, _ in stream)] == expected
+    assert draft.draft_lens
+
+
 def nemotron_target_and_drafter():
     config = model_case("nemotron_super_vl")["config"]
     target = module("models.nemotron_h_nano_omni")

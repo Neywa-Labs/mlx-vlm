@@ -371,6 +371,7 @@ def generate_step(
 
     # Speculative decoding setup
     last_outputs = None
+    draft_prefilled = False
     speculative_prefill = SpeculativePrefill(draft_kind, draft_model)
     speculative_prefill_capture_kwargs = {}
     if draft_model is not None:
@@ -506,6 +507,18 @@ def generate_step(
         if (prefill_step_size is not None and inputs_embeds.shape[1] > 1) or (
             checkpoint_only and checkpoint_lengths
         ):
+            prefill_draft_chunk = getattr(draft_model, "prefill_chunk", None)
+            if prefill_draft_chunk is not None and (
+                draft_kind != "mtp"
+                or pixel_values is not None
+                or image_spans
+                or input_ids.shape != inputs_embeds.shape[:2]
+                or input_ids.shape[0] != 1
+                or (mask is not None and not mx.all(mask).item())
+            ):
+                prefill_draft_chunk = None
+            if prefill_draft_chunk is not None:
+                draft_model.reset(model)
             # Chunked prefill with embeddings
             total_tokens = inputs_embeds.shape[1]
             processed_tokens = 0
@@ -532,6 +545,8 @@ def generate_step(
                     if padding_mask is not None:
                         chunk_kwargs["mask"] = padding_mask[:, :n_to_process]
                         padding_mask = padding_mask[:, n_to_process:]
+                    if prefill_draft_chunk is not None:
+                        chunk_kwargs["return_hidden"] = True
                     chunk_output = model.language_model(
                         inputs=input_ids[:, :n_to_process],
                         inputs_embeds=inputs_embeds[:, :n_to_process],
@@ -540,9 +555,16 @@ def generate_step(
                         **chunk_kwargs,
                     )
                     speculative_prefill.append(chunk_output)
+                    draft_state = []
+                    if prefill_draft_chunk is not None:
+                        draft_state = prefill_draft_chunk(
+                            input_ids[:, 1 : n_to_process + 1],
+                            chunk_output.hidden_states[-1],
+                        )
+                        draft_prefilled = True
                     del chunk_output
                     quantize_cache_fn(prompt_cache)
-                    mx.eval([c.state for c in prompt_cache])
+                    mx.eval([c.state for c in prompt_cache], draft_state)
                     processed_tokens += n_to_process
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
                         prompt_cache_checkpoint(processed_tokens, prompt_cache)
@@ -578,6 +600,7 @@ def generate_step(
             draft_block_size=draft_block_size,
             sampler_is_greedy=sampler_is_greedy,
             thinking_budget_criteria=thinking_budget_criteria,
+            draft_prefilled=draft_prefilled,
         )
         return
 
