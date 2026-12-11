@@ -24,13 +24,20 @@ from PIL import Image, ImageOps
 from transformers import AutoProcessor
 from transformers.processing_utils import ProcessorMixin
 
+from .load_progress import (
+    LoadingProgress,
+    ModelLoadCancelled,
+    ProgressCallback,
+    evaluate_model,
+)
 from .models.base import BaseImageProcessor
+from .quant_utils import _quantization_for_module_path
 from .quantization.checkpoint import (
     merge_quantization_configs,
     transform_quantized_weights,
 )
 from .quantization.nvfp4 import replace_scaled_quantized_linears
-from .quantization.one_bit import _quantization_for_path, replace_one_bit_modules
+from .quantization.one_bit import replace_one_bit_modules
 from .tokenizer_utils import load_tokenizer
 from .trainer.peft.utils import apply_lora_layers
 
@@ -41,6 +48,8 @@ ACTIVATION_QUANTIZATION_MODES = {"nvfp4", "mxfp8"}
 
 # Constants
 MODEL_REMAPPING = {
+    "modernvbertr2_granite_naflex_qformer": "granite_embedding_vision",
+    "llava_onevision2": "mage_vl",
     "muse_spark_open": "muse_spark",
     "nemotron_h_puzzle": "nemotron_h",
     "moondream1": "moondream2",
@@ -72,6 +81,7 @@ MODEL_REMAPPING = {
     "iquestcoder": "llama",
     "nemotron-nas": "nemotron_nas",
     "inkling_mm_model": "inkling",
+    "inkling2_loop": "inkling2",
     "lille-130m": "lille_130m",
 }
 
@@ -80,6 +90,9 @@ MAX_FILE_SIZE_GB = 5
 MODEL_CONVERSION_DTYPES = ["float16", "bfloat16", "float32"]
 
 SAFETENSORS_DTYPE_FALLBACKS = {"F8_E8M0": "U8"}
+
+# LiquidAI d1 decision checkpoints (D1Model) by their backbone's model_type
+D1_MODEL_TYPES = {"lfm3_vl": "d1_lfm3_vl", "lfm3_omni": "d1_lfm3_omni"}
 
 GENERATION_CONFIG_DEFAULT_KEYS = (
     "eos_token_id",
@@ -154,6 +167,7 @@ def skip_multimodal_module(path: str) -> bool:
         "sam_model",
         "audio_model",
         "audio_tower",
+        "embed_audio",
         "code_predictor",
         "img_projector",
         "multi_modal_projector",
@@ -178,11 +192,9 @@ def get_class_predicate(skip_vision=False, weights=None, quantization_config=Non
             return quantization_config[p]
         if not hasattr(m, "to_quantized"):
             return False
-        if hasattr(m, "weight") and m.weight.size % 64 != 0:
-            return False
         if weights is not None:
-            return f"{p}.scales" in weights
-        return True
+            return _has_quantized_weights(p, weights)
+        return not hasattr(m, "weight") or m.weight.size % 64 == 0
 
     return predicate
 
@@ -205,6 +217,13 @@ def get_model_type(config: dict) -> Optional[str]:
 
     model_type = MODEL_REMAPPING.get(model_type, model_type)
 
+    auto_model = str((config.get("auto_map") or {}).get("AutoModel", ""))
+    if model_type in {"lfm3_vl", "lfm3_omni"} and (
+        "D1Model" in (config.get("architectures") or ())
+        or auto_model.endswith("D1Model")
+    ):
+        model_type = D1_MODEL_TYPES[model_type]
+
     architectures = set(config.get("architectures") or ())
     dflash_config = config.get("dflash_config")
     if "Lfm2BidirectionalForMaskedLM" in architectures:
@@ -213,10 +232,28 @@ def get_model_type(config: dict) -> Optional[str]:
         model_type = "nemotron_parse_v3_5"
     elif "BoundaryExtractor" in architectures:
         model_type = "gliner2_5"
+    elif model_type in {"deepseek_vl_v2", "deepseekocr"} and (
+        "UnlimitedSVGForCausalLM" in architectures
+    ):
+        model_type = "unlimited_svg"
+    elif model_type == "deepseek_vl_v2" and ("DeepseekOCRForCausalLM" in architectures):
+        model_type = "deepseekocr"
+    elif model_type == "qwen3_5" and (
+        "Qwen3_5ForSequenceClassification" in architectures
+        or config.get("problem_type") == "single_label_classification"
+    ):
+        # Jev's source checkpoint declares a causal architecture despite having
+        # a two-class score head. Preserve the classification task when loading.
+        model_type = "minicpm_ocr_jev"
     elif "DFlash2DraftModel" in architectures:
         model_type = "dflash2"
     elif "Gemma4DSparkModel" in architectures:
         model_type = "gemma4_dspark"
+    elif (
+        "Qwen3DSparkModel" in architectures
+        or config.get("speculators_model_type") == "dspark"
+    ):
+        model_type = "dspark"
     elif model_type == "lfm2_vl" and str(
         (config.get("auto_map") or {}).get("AutoModel", "")
     ).endswith("D1Model"):
@@ -233,12 +270,17 @@ def get_model_type(config: dict) -> Optional[str]:
     return model_type
 
 
-def get_model_and_args(config: dict, model_path: Optional[Path] = None):
+def get_model_and_args(
+    config: dict,
+    model_path: Optional[Path] = None,
+    trust_remote_code: bool = False,
+):
     """Resolve a model package and its normalized model type.
 
     If the config declares ``model_file`` and ``model_path`` is provided, the
     model module is imported from that file inside the checkpoint (the same
-    mechanism mlx_lm supports) instead of the built-in registry.
+    mechanism mlx_lm supports) instead of the built-in registry. Importing it
+    runs code from the checkpoint, so it requires ``trust_remote_code=True``.
     """
     if model_path is not None and (model_file := config.get("model_file")):
         model_file_path = Path(model_path) / model_file
@@ -246,6 +288,13 @@ def get_model_and_args(config: dict, model_path: Optional[Path] = None):
             raise FileNotFoundError(
                 f"config.json declares model_file={model_file!r} but "
                 f"{model_file_path} does not exist"
+            )
+        if not trust_remote_code:
+            raise ValueError(
+                f"The model at {model_path} requires importing and running a "
+                f"custom module ({model_file!r}) to build its architecture. This "
+                "is disabled by default. Pass trust_remote_code=True (or "
+                "--trust-remote-code on the command line) if you trust this model."
             )
         spec = importlib.util.spec_from_file_location("custom_model", model_file_path)
         arch = importlib.util.module_from_spec(spec)
@@ -270,33 +319,6 @@ def get_model_and_args(config: dict, model_path: Optional[Path] = None):
     msg = f"Model type {model_type} not supported. Error: {last_err}"
     logging.error(msg)
     raise ValueError(msg)
-
-
-def _quantization_path_aliases(
-    path: str, model: Optional[nn.Module] = None
-) -> Tuple[str, ...]:
-    """Return checkpoint quantization keys that may refer to a module path."""
-    aliases = [path]
-    if path.startswith("language_model."):
-        aliases.append(path[len("language_model.") :])
-
-    model_aliases = getattr(model, "quantization_path_aliases", None)
-    if callable(model_aliases):
-        aliases.extend(model_aliases(path))
-
-    return tuple(dict.fromkeys(aliases))
-
-
-def _quantization_for_module_path(
-    quantization: dict, path: str, model: Optional[nn.Module] = None
-) -> Optional[dict]:
-    for alias in _quantization_path_aliases(path, model):
-        value = quantization.get(alias)
-        if isinstance(value, dict):
-            return value
-        if value is False:
-            return {}
-    return None
 
 
 def _drop_modules_without_weights(
@@ -328,6 +350,7 @@ def get_model_path(
     revision: Optional[str] = None,
     force_download: bool = False,
     allow_patterns: Optional[List[str]] = None,
+    local_files_only: bool = False,
 ) -> Path:
     """
     Ensures the model is available locally. If the path does not exist locally,
@@ -358,6 +381,7 @@ def get_model_path(
                     "*.jinja",
                 ],
                 force_download=force_download,
+                local_files_only=local_files_only,
             )
         )
     return model_path
@@ -366,6 +390,9 @@ def get_model_path(
 def load_model(
     model_path: Path,
     lazy: bool = False,
+    sharding_group: Optional[mx.distributed.Group] = None,
+    progress_callback: Optional[ProgressCallback] = None,
+    trust_remote_code: bool = False,
     **kwargs,
 ) -> nn.Module:
     """
@@ -376,6 +403,13 @@ def load_model(
         lazy (bool): If False eval the model parameters to make sure they are
             loaded in memory before returning, otherwise they will be loaded
             when needed. Default: ``False``
+        sharding_group: Optional group passed to ``model.shard(group, weights=...)``
+            before conversion when the architecture supports checkpoint weights.
+            Call ``model.shard(group)`` afterwards to complete distributed loading.
+        progress_callback: Optional observer receiving measured stage snapshots.
+            Called synchronously on the loading thread; not passed to processors.
+        trust_remote_code (bool): Allow importing the ``model_file`` that a
+            checkpoint's config.json names. Default: ``False``
         revision (str, optional): A revision id which can be a branch name,
             a tag, or a commit hash. Default: ``None``.
         quantize_activations (bool, optional): If True, convert QuantizedLinear layers
@@ -389,6 +423,8 @@ def load_model(
         FileNotFoundError: If the weight files (.safetensors) are not found.
         ValueError: If the model class or args class are not found or cannot be instantiated.
     """
+    report = LoadingProgress(model_path, progress_callback)
+    report("loading_checkpoint")
     config = load_config(model_path, **kwargs)
 
     index_file = model_path / "model.safetensors.index.json"
@@ -407,7 +443,8 @@ def load_model(
         except (ValueError, OSError):
             weight_files = []
             declared_keys = set()
-    if not weight_files:
+    unindexed = not weight_files
+    if unindexed:
         weight_files = [
             wf
             for wf in glob.glob(str(model_path / "*.safetensors"))
@@ -437,10 +474,29 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
         raise FileNotFoundError(message)
 
     weights = {}
-    for wf in weight_files:
-        weights.update(_load_safetensors(wf))
+    weight_sources = {}
+    report("loading_checkpoint", completed_files=0, total_files=len(weight_files))
+    for index, wf in enumerate(weight_files):
+        shard_weights = _load_safetensors(wf)
+        if unindexed:
+            for key in shard_weights:
+                if key in weight_sources:
+                    raise ValueError(
+                        f"Duplicate weight {key!r} in {weight_sources[key]!r} and {wf!r}."
+                    )
+                weight_sources[key] = wf
+        weights.update(shard_weights)
+        # Let conversion release source tensors as it replaces them in weights.
+        del shard_weights
+        report(
+            "loading_checkpoint",
+            completed_files=index + 1,
+            total_files=len(weight_files),
+        )
 
-    model_class, _ = get_model_and_args(config=config, model_path=model_path)
+    model_class, _ = get_model_and_args(
+        config=config, model_path=model_path, trust_remote_code=trust_remote_code
+    )
 
     # Initialize text and vision configs if not present
     config.setdefault("text_config", config.pop("llm_config", {}))
@@ -464,6 +520,16 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
 
     model = model_class.Model(model_config)
 
+    # Architectures accepting checkpoint weights can shard before conversion
+    # and stacking. Others retain the usual post-load model.shard(group) path.
+    shard = getattr(model, "shard", None)
+    if (
+        sharding_group is not None
+        and callable(shard)
+        and "weights" in inspect.signature(shard).parameters
+    ):
+        weights = shard(sharding_group, weights=weights)
+
     quantization_config = config.get("quantization_config", None)
     if quantization_config is None:
         quantization_config = config.get("text_config", {}).get(
@@ -472,6 +538,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
         if quantization_config is not None:
             config["quantization_config"] = quantization_config
 
+    report("converting_weights")
     weights, transformed_quantization = transform_quantized_weights(
         weights, quantization_config
     )
@@ -489,12 +556,36 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
             if quantization_config is not None:
                 config["quantization_config"] = quantization_config
 
-        if quantization_config is None:
+        # Inkling 2 Mini declares ModelOpt NVFP4 at the root, but its native
+        # sidecar specifies the actual format for each expert projection.
+        native_quantization_fn = getattr(model, "quantization_from_metadata", None)
+        read_native_metadata = (
+            native_quantization_fn is not None
+            and (quantization_config or {}).get("quant_method") == "modelopt"
+        )
+        if quantization_config is None or read_native_metadata:
             hf_quant_path = model_path / "hf_quant_config.json"
             if hf_quant_path.exists():
                 with open(hf_quant_path) as f:
-                    hf_quant = json.load(f).get("quantization", {})
-                if hf_quant.get("quant_algo") == "NVFP4":
+                    hf_metadata = json.load(f)
+                hf_quant = hf_metadata.get("quantization", {})
+                native_quantization = (
+                    native_quantization_fn(hf_metadata)
+                    if native_quantization_fn is not None
+                    else None
+                )
+                if native_quantization is not None:
+                    quantization_config = native_quantization
+                    model_config.quantization = model_config.quantization_config = (
+                        native_quantization
+                    )
+                    config["quantization"] = config["quantization_config"] = (
+                        native_quantization
+                    )
+                elif (
+                    quantization_config is None
+                    and hf_quant.get("quant_algo") == "NVFP4"
+                ):
                     # nvfp4 implies group_size=16
                     config["quantization"] = config["quantization_config"] = {
                         "group_size": 16,
@@ -560,6 +651,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
             if quantization_value is not None:
                 config[quantization_key] = quantization_value
 
+    report("sanitizing_weights")
     weights = sanitize_weights(model, weights)
 
     if hasattr(model_class, "VisionModel"):
@@ -594,6 +686,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
         weights,
         model_path,
         lazy=lazy,
+        progress_callback=report.update if progress_callback is not None else None,
         declared_keys=declared_keys,
         is_offload_dir=(model_path / "offload_index.json").exists(),
         **kwargs,
@@ -607,6 +700,7 @@ def load_model_weights(
     model_path: Path,
     *,
     lazy: bool = False,
+    progress_callback: Optional[ProgressCallback] = None,
     strict: bool = True,
     declared_keys: Optional[set] = None,
     is_offload_dir: bool = False,
@@ -617,6 +711,8 @@ def load_model_weights(
     Pass declared_keys for full checkpoints that may omit multimodal modules.
     Prepared drafters retain every module so strict loading detects missing weights.
     """
+    report = LoadingProgress(model_path, progress_callback)
+    report("installing_weights")
     if is_offload_dir:
         strict = False
     if (quantization := config.get("quantization", None)) is not None:
@@ -632,7 +728,7 @@ def load_model_weights(
 
         def get_class_predicate(p, m):
             per_module_quantization = _quantization_for_module_path(
-                config["quantization"], p, model
+                quantization, p, model
             )
             # Skip legacy multimodal layers unless the checkpoint has quantized
             # tensors for this exact module.
@@ -646,21 +742,15 @@ def load_model_weights(
             module_quantization = (
                 per_module_quantization
                 if per_module_quantization is not None
-                else _quantization_for_path(config["quantization"], p)
+                else quantization
             )
-            if module_quantization.get("bits") == 1:
+            if module_quantization.get("bits", quantization["bits"]) == 1:
                 return False
             # Handle custom per-layer quantization, including aliases supplied
             # by the model.
             if per_module_quantization is not None:
                 return per_module_quantization
-            if not hasattr(m, "to_quantized"):
-                return False
-            # Skip layers not divisible by 64
-            if hasattr(m, "weight") and m.weight.size % 64 != 0:
-                return False
-            # Handle legacy models which may not have everything quantized
-            return f"{p}.scales" in weights
+            return hasattr(m, "to_quantized") and _has_quantized_weights(p, weights)
 
         nn.quantize(
             quantized_model,
@@ -721,7 +811,7 @@ def load_model_weights(
         )
 
     if not lazy:
-        mx.eval(model.parameters())
+        evaluate_model(model, report.update if progress_callback is not None else None)
 
     model.model_path = model_path
     model.eval()
@@ -809,6 +899,8 @@ def load(
     lazy: bool = False,
     revision: Optional[str] = None,
     strict: bool = True,
+    sharding_group: Optional[mx.distributed.Group] = None,
+    progress_callback: Optional[ProgressCallback] = None,
     **kwargs,
 ) -> Tuple[nn.Module, ProcessorMixin]:
     """
@@ -827,6 +919,14 @@ def load(
             a tag, or a commit hash. Default: ``None``.
         strict (bool): Whether or not to raise an exception if weights don't
             match. Default: ``True``.
+        sharding_group: Optional group for architecture-specific checkpoint
+            preparation before conversion. Passed only to the model loader;
+            callers still complete sharding with ``model.shard(group)``.
+        progress_callback: Optional callable receiving stage, elapsed time and
+            measured file/layer counts. Callbacks run on the loading thread.
+            ``loaded`` means model/processor loading finished; with lazy=True,
+            parameter evaluation is still deferred. ModelLoadCancelled reports
+            ``cancelled``; other exceptions report ``failed``.
         quantize_activations (bool, optional): If True, convert QuantizedLinear layers
             to QQLinear layers for activation quantization. Only supported for models
             quantized with 'nvfp4' or 'mxfp8' modes. Default: ``False``.
@@ -838,25 +938,45 @@ def load(
         FileNotFoundError: If config file or safetensors are not found.
         ValueError: If model class or args class are not found.
     """
-    force_download = kwargs.get("force_download", False)
-    model_path = get_model_path(
-        path_or_hf_repo, force_download=force_download, revision=revision
-    )
-    model = load_model(model_path, lazy, strict=strict, **kwargs)
-    if adapter_path is not None:
-        model = apply_lora_layers(model, adapter_path)
-        model.eval()
+    report = LoadingProgress(path_or_hf_repo, progress_callback)
+    try:
+        report("resolving_model")
+        force_download = kwargs.get("force_download", False)
+        model_path = get_model_path(
+            path_or_hf_repo, force_download=force_download, revision=revision
+        )
+        model = load_model(
+            model_path,
+            lazy,
+            strict=strict,
+            sharding_group=sharding_group,
+            progress_callback=report.update if progress_callback is not None else None,
+            **kwargs,
+        )
+        if adapter_path is not None:
+            report("loading_adapter")
+            model = apply_lora_layers(model, adapter_path)
+            model.eval()
 
-    image_processor = load_image_processor(model_path, **kwargs)
+        report("loading_processor")
+        image_processor = load_image_processor(model_path, **kwargs)
 
-    # Get the eos_token_id from the model config
-    eos_token_id = getattr(model.config, "eos_token_id", None)
-
-    processor = load_processor(model_path, True, eos_token_ids=eos_token_id, **kwargs)
-
-    if image_processor is not None:
-        processor.image_processor = image_processor
-
+        # Get the eos_token_id from the model config
+        eos_token_id = getattr(model.config, "eos_token_id", None)
+        processor = load_processor(
+            model_path, True, eos_token_ids=eos_token_id, **kwargs
+        )
+        if image_processor is not None:
+            processor.image_processor = image_processor
+        if hasattr(model, "attach_processor"):
+            model.attach_processor(processor)
+        report("loaded", lazy=lazy)
+    except ModelLoadCancelled:
+        report("cancelled")
+        raise
+    except BaseException:
+        report("failed")
+        raise
     return model, processor
 
 
@@ -864,16 +984,20 @@ def sharded_load(
     repo,
     tensor_group: Optional[mx.distributed.Group] = None,
     pipeline_group: Optional[mx.distributed.Group] = None,
+    *,
+    trust_remote_code: bool = False,
 ):
     # Get model path with everything but weight safetensors
     model_path = get_model_path(repo)
 
-    # Lazy load model to figure out what type of sharding we can do and which
-    # weights we need to download.
-    model = load_model(model_path, lazy=True, strict=False)
-    config = model.config.to_dict()
-
-    has_tensor_parallel = hasattr(model, "shard")
+    # Resolve the group before loading so architectures can select their weights
+    # before conversion and expert stacking.
+    architecture, _ = get_model_and_args(
+        config=load_config(model_path),
+        model_path=model_path,
+        trust_remote_code=trust_remote_code,
+    )
+    has_tensor_parallel = hasattr(architecture.Model, "shard")
 
     if tensor_group is not None and not has_tensor_parallel:
         raise ValueError(
@@ -884,11 +1008,25 @@ def sharded_load(
         if has_tensor_parallel:
             tensor_group = mx.distributed.init()
 
+    model = load_model(
+        model_path,
+        lazy=True,
+        strict=False,
+        sharding_group=tensor_group,
+        trust_remote_code=trust_remote_code,
+    )
+    config = model.config.to_dict()
+
     processor = load_processor(
-        model_path, True, eos_token_ids=config.get("eos_token_id", None)
+        model_path,
+        True,
+        eos_token_ids=config.get("eos_token_id", None),
+        trust_remote_code=trust_remote_code,
     )
 
-    image_processor = load_image_processor(model_path)
+    image_processor = load_image_processor(
+        model_path, trust_remote_code=trust_remote_code
+    )
     if image_processor is not None:
         processor.image_processor = image_processor
 
@@ -924,7 +1062,7 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
         dict: Model configuration
 
     Raises:
-        FileNotFoundError: If config.json is not found at the path
+        FileNotFoundError: If neither config.json nor params.json is found
     """
     if isinstance(model_path, str):
         model_path = get_model_path(
@@ -934,7 +1072,10 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
         )
 
     try:
-        with open(model_path / "config.json", encoding="utf-8") as f:
+        config_file = (
+            "config.json" if (model_path / "config.json").exists() else "params.json"
+        )
+        with open(model_path / config_file, encoding="utf-8") as f:
             config = json.load(f)
 
         generation_config_file = model_path / "generation_config.json"
@@ -1031,6 +1172,12 @@ def fetch_from_hub(
 ) -> Tuple[nn.Module, dict, ProcessorMixin]:
     model = load_model(model_path, lazy, **kwargs)
     config = load_config(model_path, **kwargs)
+    if (
+        "quantization" not in config
+        and hasattr(model, "quantization_from_metadata")
+        and (native_quantization := getattr(model.config, "quantization", None))
+    ):
+        config["quantization"] = config["quantization_config"] = native_quantization
     processor = load_processor(
         model_path,
         add_detokenizer=False,
@@ -1250,10 +1397,15 @@ def save_config(
         json.dump(config, fid, indent=4)
 
 
-def load_image(image_source: Union[str, Path, BytesIO, Image.Image], timeout: int = 10):
+def load_image(
+    image_source: Union[str, Path, BytesIO, Image.Image],
+    timeout: int = 10,
+    *,
+    mode: str = "RGB",
+):
     """
     Helper function to load an image from either a URL, file path, data URI,
-    or BytesIO object.
+    or BytesIO object. Use mode="RGBA" to preserve transparency.
     """
     import base64
 
@@ -1289,13 +1441,17 @@ def load_image(image_source: Union[str, Path, BytesIO, Image.Image], timeout: in
         raise ValueError(f"Failed to load image from {original_source}: {e}") from e
 
     image = ImageOps.exif_transpose(image)
-    return image.convert("RGB")
+    return image.convert(mode)
 
 
 def resize_image(img, max_size):
+    if max_size[0] <= 0 or max_size[1] <= 0:
+        raise ValueError("resize target dimensions must be positive")
 
     ratio = min(max_size[0] / img.width, max_size[1] / img.height)
-    new_size = (int(img.width * ratio), int(img.height * ratio))
+    # Extreme aspect ratios truncate one side to zero; PIL rejects 0-size
+    # images, so keep at least one pixel on each axis.
+    new_size = (max(1, int(img.width * ratio)), max(1, int(img.height * ratio)))
     return img.resize(new_size)
 
 
@@ -1876,7 +2032,9 @@ def prepare_inputs(
     has_videos = videos is not None and (
         not hasattr(videos, "__len__") or len(videos) > 0
     )
-    if not has_images and not has_audio and not has_videos:
+    # prior speech given as codes still needs the processor to expand its placeholders
+    has_audio_out = kwargs.get("audio_out_codes") is not None
+    if not has_images and not has_audio and not has_videos and not has_audio_out:
         tokenizer = (
             processor.tokenizer if hasattr(processor, "tokenizer") else processor
         )
@@ -1919,9 +2077,8 @@ def prepare_inputs(
         )
         images = [process_image(img, resize_shape, image_processor) for img in images]
 
-        # For batching, we need uniform image sizes. Instead of padding to the
-        # largest image (which adds white borders that hurt accuracy), we resize
-        # all images to the model's expected input size.
+        # Use a fixed input size only when the processor declares dimensions.
+        # Otherwise pad to the largest image and let the processor size it.
         if len(images) > 1 and pad_to_uniform_size:
             # Get target size from image processor if available
             target_size = None
@@ -1930,7 +2087,9 @@ def prepare_inputs(
                 if isinstance(size, tuple):
                     target_size = size
                 elif isinstance(size, dict):
-                    target_size = (size.get("height", 384), size.get("width", 384))
+                    # Edge and pixel-area bounds are not fixed dimensions.
+                    if "height" in size and "width" in size:
+                        target_size = (size["height"], size["width"])
                 elif isinstance(size, int):
                     target_size = (size, size)
 
@@ -2097,6 +2256,7 @@ def prepare_inputs(
             images=images,
             audio=audio,
             prompts=prompts,
+            padding=padding,
             add_special_tokens=add_special_tokens,
             **extra,
             **kwargs,
@@ -2389,4 +2549,8 @@ def should_add_special_tokens(model_type: str, processor) -> bool:
     }
     if model_type not in template_owns_markers:
         return True
-    return getattr(processor, "chat_template", None) is None
+    tokenizer = getattr(processor, "tokenizer", None)
+    chat_template = getattr(processor, "chat_template", None) or getattr(
+        tokenizer, "chat_template", None
+    )
+    return chat_template is None

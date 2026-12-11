@@ -44,6 +44,50 @@ defaults to greedy decoding. Explicit sampling options take precedence, so
 while an explicit positive temperature enables sampling. A custom Python
 `sampler` continues to take precedence over these options.
 
+## Batch generation
+
+Use `batch_generate` for a standalone Python batch. Pass one image for each
+prompt, in the same order. It returns a `BatchResponse`: `texts` contains the
+responses in input order, and `stats` contains aggregate token counts, timing
+and memory statistics.
+
+Pass **raw prompts** to this API. It applies the processor's chat template
+internally, so do not call `apply_chat_template` first as in the single-request
+example above.
+
+Run this example from the repository root to use the sample images, or replace
+the paths with your own local images. It uses a small, pinned checkpoint and
+resizes the images to keep the example bounded:
+
+```python
+from PIL import Image
+
+from mlx_vlm import load
+from mlx_vlm.generate import batch_generate
+
+model, processor = load(
+    "mlx-community/SmolVLM-256M-Instruct-4bit",
+    revision="69cb5195f414ceb6398c5581254673d2c6c8d0d8",
+)
+image_paths = ["examples/images/cats.jpg", "examples/images/desktop_setup.png"]
+images = [Image.open(path).convert("RGB").resize((256, 256)) for path in image_paths]
+prompts = [
+    "Name the animal shown in this image. Answer in two words.",
+    "Name the main electronic device in this image. Answer in two words.",
+]
+
+response = batch_generate(
+    model, processor, images=images, prompts=prompts, max_tokens=8
+)
+for prompt, text in zip(prompts, response.texts):
+    print(f"{prompt}: {text}")
+print(response.stats)
+```
+
+Increase `max_tokens` for longer answers. This batches the inputs to one function
+call; the server's [continuous batching](https://github.com/Blaizzy/mlx-vlm#continuous-batching)
+handles requests arriving over time.
+
 ## Streaming tool calls
 
 With `stream: true`, Chat Completions sends argument fragments in
@@ -56,6 +100,69 @@ Incremental arguments are supported for JSON, Cohere, Qwen Coder XML, and Gemma
 tool formats. Other parsers retain their completed-call behavior. XML values
 that require type conversion are buffered until the parameter closes.
 
+## Continuing a stopped stream
+
+Chat Completions and Responses accept `"stream": true, "resumable": true`.
+The stream returns `X-MLX-Continuation: 1` and a `continuation` object on SSE
+events once generation starts. Save that object atomically with the text from
+the same event. To stop, close the stream. To resume, return the saved object
+unchanged to the same endpoint with the same tenant header:
+
+```python
+requests.post(
+    "http://localhost:8080/v1/responses",
+    headers={"X-APC-Tenant": "my-chat"},
+    json={"stream": True, "continuation": saved_checkpoint},
+    stream=True,
+)
+```
+
+The server retains the live autoregressive decoder: KV and recurrent caches,
+pipelined next tokens, sampling seed and position, logits processors, thinking
+budget, and detokenizer state. Stop pauses scheduling for this request. Resume
+replays any output generated ahead of the client's acknowledged cursor, then
+continues the same decoder without tokenizing or prefilling again. Replacement
+messages and settings are ignored; the original token budget still applies.
+
+Output token counts and decode throughput remain cumulative across resumes.
+Decode timing measures producer work after the first token, excluding paused
+time, replay delivery, and work on other requests. Buffered tokens keep their
+original measurements; receiving them quickly does not inflate the decode rate.
+
+Append the returned text to the interrupted assistant message. Reasoning and
+content already delivered are suppressed, but partial tool arguments are
+replayed in full: discard the old partial tool-call accumulator and execute
+calls only after the resumed stream completes. Each stream returns a new
+checkpoint. A prior handle remains usable for retrying a failed reconnect;
+only the latest reader runs, and a late close from an older stream cannot pause it.
+
+Resumable requests retain individual decoder batches on the existing GPU worker,
+so other requests can run while they are paused. This preserves the decode batch
+shape and keyed sampling sequence across resumes, at the cost of batching
+throughput and retained memory. APC can warm the initial prompt and its entries
+survive Stop; a resume uses its private live state directly and needs no APC
+lookup. Resume also works with APC disabled. Live inference checkpoints are
+separate from APC's shared prefix cache and disk storage.
+
+Checkpoints are process-local, bounded to 32 handles and expire after 2 minutes
+of inactivity. A background sweep runs every 30 seconds, removing expired
+records and their saved request/text even when no new requests arrive. Active
+streams are exempt; closing a stream starts its inactivity window. Expiring an
+older handle does not release a decoder still referenced by another handle.
+Server shutdown clears the remaining records and retained sessions.
+The worker limits paused target-cache buffers to 1 GiB in aggregate
+(`MLX_VLM_CONTINUATION_CACHE_BYTES`), evicting the oldest paused state first.
+A restart, model unload, eviction or expired checkpoint requires regeneration;
+unavailable checkpoints return HTTP 409 rather than silently restarting the
+answer. Authentication and tenant isolation match the original request.
+Diffusion models do not currently support inference checkpoints.
+
+For older transcripts without a checkpoint, `"continue_final_message": true`
+continues an unfinished final assistant message using its template prefix.
+It requires a template that preserves that assistant field and cannot recover
+raw delimiters or generation settings absent from the transcript. Do not combine
+it with `continuation`.
+
 ## Conversation compaction and APC
 
 Compaction replaces older conversation turns with a model-generated handoff and
@@ -64,6 +171,35 @@ rendered prompt. Only an unchanged prefix can reuse KV state: retained messages
 after a new summary must be prefilled again because their old KV states depended
 on the discarded history. Repeated continuations can cache the new summary and
 retained turns normally. Compaction also works with APC disabled.
+
+For changing environment snapshots, Chat Completions and Responses accept the
+MLX extension `transient_context` (a string, passed through SDK `extra_body`).
+The server appends it as user context for generation and includes it in token
+counts and context budgets. It is excluded from summary prompts, compaction
+capsules, stored Responses history, and the Chat Completions summary-cache key.
+Send the current snapshot on every request; omitting it removes it from the next
+generation. Keep canonical user turns and tool receipts in `messages`/`input`.
+This prevents a client that replays a capsule and sends fresh environment data
+from accumulating old snapshots. It does not erase snapshots previously sent
+as ordinary messages; rebuild those capsules from the canonical transcript.
+Models may still refer to environment data in their generated output, which
+remains ordinary conversation history. Oversized transient context is subject
+to the same input budget as protected user text.
+
+Clients can also send `tool_result_context` with `entries` containing
+`tool_call_id` and `text`, plus a `max_bytes` budget (512–8192, default 8192).
+These should be exact source excerpts, not new instructions. An entry contributes
+no model tokens while its tool result remains in the resolved conversation.
+When compaction removes that result, the server renders its excerpt in a bounded
+user-context block before the retained conversation. Newly appended tool results
+therefore do not change the recovered prefix. Resend entries with each request;
+they are excluded from summaries, saved history and compaction capsules, just
+like `transient_context`. Token counting includes only the active excerpts.
+
+For text requests with `transient_context`, the server also renders the stable
+conversation without the changing suffix and verifies its shared token prefix.
+Hybrid APC prioritizes a checkpoint at that boundary within its existing entry
+budget. Multimodal requests retain the existing media-safe checkpoint schedule.
 
 Start a server with APC:
 
@@ -138,8 +274,14 @@ consume an exchange and reduce its input. Oversized tool text is shortened with
 an explicit omission marker while retaining call/result pairing. Protected user
 or instruction text that cannot fit still requires a smaller request. The
 standalone `/responses/compact` endpoint still requires its input to fit.
-Automatic summaries reserve 512 tokens at 4K and 1024 at 8K, retry once with up to
-twice that budget, and retain labelled partial content if the cap is still reached.
+Automatic summaries allow up to 512 tokens at 4K and 1024 at 8K, retry once with up
+to twice that budget, and retain labelled partial content if the cap is still reached.
+Both allowances are capped by the space left after the protected tail and handoff
+envelope. A summary that reduces the input and fits the context window can be used
+even if it misses the desired percentage reduction. If early automatic compaction
+cannot meet its budget but the existing input still fits, generation continues with
+that input and the remaining output capacity. Explicit compaction still reports
+unsuccessful reduction, and the hard context limit is enforced on every route.
 Reasoning-only exhaustion falls back to labelled conversation excerpts, not model
 reasoning. Summary prompts close an actually pre-opened thinking suffix when a
 template ignores `enable_thinking=false`. These recovery paths are lossy; they do
@@ -461,6 +603,96 @@ python -m mlx_vlm.server
 ```
 
 See `README.md` for a complete `curl` example.
+
+### Model loading progress
+
+Library clients can observe the native loader without wrapping tensor evaluation:
+
+```python
+from mlx_vlm import load
+
+model, processor = load("/path/to/model", progress_callback=print)
+```
+
+The callback runs synchronously on the loading thread; keep it short or enqueue
+snapshots for the UI. Each snapshot includes `model`, `stage`, `elapsed_seconds`
+(monotonic elapsed time) and `updated_at` (Unix seconds). Optional stage counts are:
+
+| Stage | Measurement |
+| --- | --- |
+| `loading_checkpoint` | `completed_files`, `total_files`: parsed checkpoint files, not resident weight bytes |
+| `evaluating_layers` | `completed_layers`, `total_layers`: layers whose `mx.eval` has finished |
+| `evaluating_remaining_parameters` | Evaluation of remaining parameters, including multimodal modules |
+
+`stage_percent` is `100 * completed / total`, rounded to two decimal places,
+for checkpoint-file parsing and layer evaluation. It is `null` when the stage
+has no measurable total (including zero layers). This percentage describes only
+the current stage: 100% of layers evaluated does not mean the model is ready.
+File counts are not weighted by size, and neither count estimates total loading
+time. Clients should show an indeterminate indicator for stages with `null`.
+
+Other stages identify work without inventing a percentage: `resolving_model`,
+`converting_weights`, `sanitizing_weights`, `installing_weights`, `loading_adapter`
+and `loading_processor`. `loaded` ends library loading; it includes `lazy`, since
+`lazy=True` still defers parameter evaluation. A loading exception emits `failed`
+and is re-raised. A callback can raise `mlx_vlm.load_progress.ModelLoadCancelled`
+to abort at a loader boundary; `load()` emits `cancelled` and re-raises it.
+Without a callback, ordinary whole-model evaluation is unchanged.
+
+For the server's text/multimodal chat loader, poll authenticated `GET /health`
+while the first Chat Completions, Responses or Messages request loads the model.
+A token-count request to `/v1/responses/input_tokens` can also warm it up.
+With `--model`, startup preloading runs in the background, so HTTP can serve
+the same progress while the model loads. The same snapshot is available under
+`server.model_load_progress` in `/metrics`.
+
+```json
+{
+  "model_ready": false,
+  "preload_in_progress": true,
+  "preload_failures": {},
+  "model_load_progress": {
+    "model": "/path/to/model",
+    "adapter_path": null,
+    "stage": "evaluating_layers",
+    "completed_layers": 12,
+    "total_layers": 32,
+    "stage_percent": 37.5,
+    "elapsed_seconds": 4.2,
+    "updated_at": 1794614400.0
+  }
+}
+```
+
+Server stages also include `starting`, `initializing_generator` and `loading_draft`.
+Only `ready` means the generator and cache are ready to serve. The latest snapshot
+remains after readiness or failure; cache hits do not restart it, and `/unload`
+clears it. Unload during initialization returns HTTP 409 with code `model_loading`;
+retry after loading finishes. This is a current snapshot, not an event history or
+loading-cancellation API. Separate image-generation/audio loaders are not covered.
+Distributed workers reuse these measurements and retain their `sharding` and
+`synchronizing` stages through the existing cluster progress API.
+
+During startup preloading, `/health` remains HTTP 200 for liveness, while
+`model_ready` stays false. Local inference and warmup requests return HTTP 503
+with `detail.code: "model_loading"` and `Retry-After: 1`; they do not start another
+loader. `/unload` and settings changes return HTTP 409 until preloading finishes.
+Clients can poll `/health` or `/metrics`, then send their normal inference request
+once `model_ready` is true. This flag describes the local text model; distributed
+readiness remains part of the cluster API.
+
+Configured preloads run sequentially. Failures are recorded in `preload_failures`
+by model kind, including the model path and error, and the HTTP server remains
+available. A failed text load leaves `model_ready: false`; a later inference or
+warmup request can retry loading or choose a different model. The failure record
+describes the startup attempt. Without `--model`, on-demand loading still works.
+Graceful shutdown cancels local text preloading through its existing progress
+callbacks, stopping before the next checkpoint file, layer evaluation or loading
+stage. It releases partial weights, skips remaining preloads and unloads cached
+models; cancellation is not reported as a preload failure. A native operation or
+download already executing must return before cancellation can be observed.
+Separate image/audio loaders without these callbacks still drain their current
+load. Distributed collective shutdown remains coordinated across ranks.
 
 ### Live settings (`/v1/settings`)
 

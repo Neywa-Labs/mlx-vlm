@@ -9,6 +9,7 @@ import mlx.nn as nn
 from ...kernels.lfm3_rope import lfm3_rope
 from ..base import (
     LanguageModelOutput,
+    chunked_attention,
     create_attention_mask,
     create_ssm_mask,
     scaled_dot_product_attention,
@@ -89,7 +90,11 @@ class Attention(nn.Module):
         self.gate_proj = nn.Linear(config.hidden_size, self.n_heads, bias=False)
         self.rope = RotaryEmbedding(self.head_dim, config.rope_parameters[layer_type])
 
-    def __call__(self, x, mask=None, cache=None, position_ids=None):
+    def __call__(
+        self, x, mask=None, cache=None, position_ids=None, sliding_window=None
+    ):
+        if sliding_window is not None and (mask is not None or cache is not None):
+            raise ValueError("Chunked sliding attention requires no mask or cache")
         batch, length, _ = x.shape
         q = self.q_norm(
             self.q_proj(x).reshape(batch, length, self.n_heads, self.head_dim)
@@ -112,7 +117,11 @@ class Attention(nn.Module):
             k = self.rope(k.transpose(0, 2, 1, 3), offset, position_ids)
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
-        if self._fused_window_applies(q, mask, cache):
+        if sliding_window is not None:
+            out = chunked_attention(
+                q, k, v, self.scale, 1024, window_size=sliding_window
+            )
+        elif self._fused_window_applies(q, mask, cache):
             # The band mask of a sliding layer is causal attention over the last
             # `window` keys, which the fused attention skips block by block.
             out = mx.fast.scaled_dot_product_attention(
@@ -187,10 +196,12 @@ class DecoderLayer(nn.Module):
             )
             self.post_ffn_norm = nn.RMSNorm(config.hidden_size, eps=config.norm_eps)
 
-    def __call__(self, x, mask=None, cache=None, position_ids=None):
+    def __call__(
+        self, x, mask=None, cache=None, position_ids=None, sliding_window=None
+    ):
         h = self.operator_norm(x)
         h = (
-            self.self_attn(h, mask, cache, position_ids)
+            self.self_attn(h, mask, cache, position_ids, sliding_window=sliding_window)
             if self.is_attention_layer
             else self.conv(h, mask, cache)
         )

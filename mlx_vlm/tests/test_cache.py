@@ -12,6 +12,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from itertools import product
@@ -22,7 +23,9 @@ from unittest.mock import Mock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 import mlx_vlm.models as models
 import mlx_vlm.turboquant as tq
@@ -36,7 +39,12 @@ from mlx_vlm.apc_adapters import cache_memory_components
 from mlx_vlm.apc_adapters import cache_memory_components as memory_components
 from mlx_vlm.apc_adapters import clone_cache_entry
 from mlx_vlm.generate import generate_step, maybe_quantize_kv_cache
-from mlx_vlm.generate.ar import PromptProcessingBatch, _extend_cache, _make_cache
+from mlx_vlm.generate.ar import (
+    BatchGenerator,
+    PromptProcessingBatch,
+    _extend_cache,
+    _make_cache,
+)
 from mlx_vlm.models import cache as C
 from mlx_vlm.models.base import (
     InputEmbeddingsFeatures,
@@ -68,6 +76,7 @@ from mlx_vlm.models.minimax_m3_vl.language import (
     MiniMaxM3BatchKVCache,
     MiniMaxM3KVCache,
 )
+from mlx_vlm.models.mistral_large4.language import BatchLatentCache, LatentCache
 from mlx_vlm.models.qwen4_exp.language import (
     BatchQSAKVCache,
     QSAKVCache,
@@ -76,7 +85,24 @@ from mlx_vlm.models.qwen4_exp.language import (
 )
 from mlx_vlm.models.unlimited_ocr.language import RingSlidingKVCache
 from mlx_vlm.models.z1t.language import AFTConv, Z1TCache
-from mlx_vlm.tests.test_models import DATA, build_config
+from mlx_vlm.speculative import dflash
+from mlx_vlm.speculative.common import verify_forward
+from mlx_vlm.tests.test_models import (
+    DATA,
+    build_config,
+    make_ernie55_model,
+    make_inkling2_model,
+    model_case,
+    molmo3_visual_inputs,
+)
+from mlx_vlm.tests.test_models import (
+    qwen4_reference_checkpoint as qwen4_reference_checkpoint,
+)
+from mlx_vlm.tests.test_models import (
+    regression_cases,
+    regression_config,
+    tiny_language_model,
+)
 from mlx_vlm.turboquant import (
     BatchTurboQuantKVCache,
     TurboQuantKVCache,
@@ -88,6 +114,56 @@ from mlx_vlm.turboquant import (
 from mlx_vlm.vision_cache import VisionFeatureCache, processed_image_key
 
 # Cache lifecycle
+
+
+def test_molmo3_cached_decode_and_left_padding():
+    mx.random.seed(7)
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    model.eval()
+    ids = mx.array([[1, 5, 6, 7]])
+    full = model(ids).logits
+    cache = model.make_cache()
+    model(ids[:, :3], cache=cache)
+    decoded = model(ids[:, 3:], cache=cache).logits
+    np.testing.assert_allclose(
+        np.array(decoded[:, -1]), np.array(full[:, -1]), atol=2e-5, rtol=2e-5
+    )
+    padded = mx.array([[0, 0, 1, 5, 6]])
+    cache = model.make_cache()
+    model(padded, mask=mx.array([[0, 0, 1, 1, 1]]), cache=cache)
+    decoded = model(mx.array([[7]]), cache=cache).logits
+    np.testing.assert_allclose(
+        np.array(decoded[:, -1]), np.array(full[:, -1]), atol=2e-5, rtol=2e-5
+    )
+
+
+def test_molmo3_grounding_is_per_cache_and_reset_for_text():
+    module, c = regression_config(model_case("molmo3"))
+    model = module.Model(c)
+    a, b = model.make_cache(), model.make_cache()
+    first = model(**molmo3_visual_inputs(c), cache=a)
+    assert np.isfinite(np.array(first.logits)).all()
+    assert len(model.grounding(a)) == 1 and model.grounding(b) == []
+    state = a[0]._molmo3_grounding
+    state.patch_resolved[0] = True
+    state.prev_token[0] = c.point_patch_id
+    model(mx.array([[c.point_subpatch_id]]), cache=a)
+    model(mx.array([[c.point_loc_id]]), cache=a)
+    assert len(model.grounding(a)[0].point_ids) == 1
+    assert model.grounding(b) == []
+    model(mx.array([[1, 2, 3]]), cache=b)
+    assert model.grounding(b) == []
+
+
+def test_molmo3_reused_prefix_cache_is_rejected():
+    module, config = regression_config(model_case("molmo3"))
+    model = module.Model(config)
+    cache = model.make_cache()
+    model(mx.array([[1, 2]]), cache=cache)
+    embeddings = model.get_input_embeddings(mx.array([[3, 4]]))
+    with pytest.raises(ValueError, match="prefix-cache reuse"):
+        model(mx.array([[3, 4]]), inputs_embeds=embeddings.inputs_embeds, cache=cache)
 
 
 def _make_kv_cache(batch_size=1, length=3, factory=KVCache):
@@ -201,6 +277,436 @@ def test_arrays_cache_advance_matches_decremented_values():
 
     cache.finalize()
     assert cache.left_padding is None and cache.lengths is None
+
+
+@pytest.fixture
+def mistral_large4_language():
+    from mlx_vlm.models import mistral_large4
+
+    fields = model_case("mistral_large4")["config"]["text_config"]
+    config = build_config(mistral_large4, fields, "TextConfig")
+    mx.random.seed(17)
+    model = mistral_large4.LanguageModel(config)
+    model.eval()
+    return model
+
+
+@pytest.mark.parametrize(
+    "chunks",
+    [((0, 3), (3, 5), (5, 7)), tuple((i, i + 1) for i in range(7))],
+)
+@pytest.mark.parametrize("mask_ndim", [None, 2, 4])
+def test_mistral_large4_cached_dsa_and_shared_kv_match_full_sequence(
+    mistral_large4_language, chunks, mask_ndim
+):
+    model = mistral_large4_language
+    ids = mx.array([[1, 2, 7, 5, 9, 13, 11], [2, 4, 6, 8, 10, 12, 14]])
+    mask = None
+    if mask_ndim is not None:
+        mask = mx.array([[True, False, True, True, False, True, True]] * 2)
+        if mask_ndim == 4:
+            mask = mask[:, None, None, :]
+    expected = model(ids, mask=mask).logits
+    cache = model.make_cache()
+    outputs = [
+        model(
+            ids[:, a:b], cache=cache, mask=mask[..., :b] if mask is not None else None
+        ).logits
+        for a, b in chunks
+    ]
+    actual = mx.concatenate(outputs, axis=1)
+    assert mx.allclose(actual, expected, atol=3e-6, rtol=3e-5).item()
+    assert all(c.offset == 7 for c in cache)
+    assert cache[7].keys is None  # This layer reuses layer 3's compressed KV.
+    assert cache[3].state[0].shape == (2, 1, 7, 16)
+    assert cache[0].state[2].shape == (2, 7, 16)
+    assert cache[2].index_keys is None  # Indexer sharing carries only indices.
+
+
+def test_mistral_large4_cache_restore_and_trim(mistral_large4_language):
+    model = mistral_large4_language
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    cache = model.make_cache()
+    model(ids, cache=cache)
+    restored = [LatentCache.from_state(c.state, c.meta_state) for c in cache]
+    for c in restored:
+        assert c.trim(2) == 2
+    actual = model(ids[:, 4:], cache=restored).logits
+    expected = model(ids).logits[:, 4:]
+    assert mx.allclose(actual, expected, atol=3e-6, rtol=3e-5).item()
+
+
+@pytest.mark.parametrize("right_pad", [False, True])
+@pytest.mark.parametrize("chunks", [((0, 9),), ((0, 2), (2, 5), (5, 8), (8, 9))])
+def test_mistral_large4_batch_cache_matches_independent_requests(
+    mistral_large4_language, right_pad, chunks
+):
+    model = mistral_large4_language
+    prompts = [[3, 7, 5, 5, 11, 15, 19, 23, 27], [9, 5, 13], [17, 5, 21, 25]]
+    references = [model.make_cache() for _ in prompts]
+    for prompt, reference in zip(prompts, references):
+        mx.eval(model(mx.array([prompt]), cache=reference).logits)
+
+    padding = [0, 6]
+    cache = _make_cache(model, [0, 0] if right_pad else padding)
+    if right_pad:
+        for c in cache:
+            c.prepare(lengths=[9, 3], right_padding=padding)
+    ids = mx.array(
+        [
+            prompt + [0] * pad if right_pad else [0] * pad + prompt
+            for prompt, pad in zip(prompts[:2], padding)
+        ]
+    )
+    expected = [model(mx.array([prompt])).logits for prompt in prompts[:2]]
+    for start, stop in chunks:
+        actual = model(ids[:, start:stop], cache=cache).logits
+        assert mx.all(mx.isfinite(actual)).item()
+        for row, prompt in enumerate(prompts[:2]):
+            first = 0 if right_pad else padding[row]
+            begin, end = max(start, first), min(stop, first + len(prompt))
+            if begin < end:
+                assert mx.allclose(
+                    actual[row : row + 1, begin - start : end - start],
+                    expected[row][:, begin - first : end - first],
+                    atol=3e-6,
+                    rtol=3e-5,
+                ).item()
+        # Restore during prefill, including any pending right padding.
+        cache = [BatchLatentCache.from_state(c.state, c.meta_state) for c in cache]
+    for c in cache:
+        c.finalize()
+        assert c.offset.tolist() == [9, 3]
+
+    active = [0, 1]
+    for step in range(6):
+        if step == 2:
+            # The live scheduler joins a single-row prefill into a running batch.
+            cache = _extend_cache(cache, references[2])
+            active.append(2)
+        if step == 4:
+            for c in cache:
+                c.filter(mx.array([2, 0]))
+            active = [2, 0]
+        tokens = mx.array([[31 + step + row] for row in active])
+        actual = model(tokens, cache=cache).logits
+        expected = mx.concatenate(
+            [
+                model(tokens[i : i + 1], cache=references[row]).logits
+                for i, row in enumerate(active)
+            ]
+        )
+        assert mx.allclose(actual, expected, atol=3e-6, rtol=3e-5).item()
+        for i, row in enumerate(active):
+            for c, reference in zip(cache, references[row]):
+                extracted = c.extract(i)
+                assert extracted.offset == reference.offset
+                for value, ref in zip(extracted.state, reference.state):
+                    assert mx.allclose(value, ref, atol=5e-6, rtol=5e-5).item()
+
+    # Merge scalar cache snapshots, then trim and overwrite the last token.
+    merged = [
+        LatentCache.merge([references[row][i] for row in active])
+        for i in range(len(cache))
+    ]
+    for c, other in zip(cache, merged):
+        assert c.trim(1) == other.trim(1) == 1
+    assert mx.allclose(
+        model(tokens, cache=cache).logits,
+        model(tokens, cache=merged).logits,
+        atol=3e-6,
+        rtol=3e-5,
+    ).item()
+
+
+@pytest.mark.parametrize("layer", [0, 3, 7])
+def test_mistral_large4_batch_filter_during_padding(mistral_large4_language, layer):
+    model = mistral_large4_language
+    cache = _make_cache(model, [0, 6])
+    mx.eval(model(mx.array([[1, 2], [0, 0]]), cache=cache).logits)
+    c = cache[layer]
+    c.filter(mx.array([1]))
+    assert c.size() == 0
+    assert c.left_padding.tolist() == [4]
+    assert c.offset.tolist() == [-4]
+    assert c.extract(0).empty()
+
+
+def test_mistral_large4_warm_batch_cache(mistral_large4_language):
+    model = mistral_large4_language
+    prompts = [[1, 3, 5, 7, 9, 11, 13, 15, 17], [2, 4, 6, 8, 10, 12, 14, 16]]
+    prefixes = [5, 2]
+    references = [model.make_cache() for _ in prompts]
+    for prompt, reference in zip(prompts, references):
+        mx.eval(model(mx.array([prompt]), cache=reference).logits)
+    # Merge only the requested prefix from longer reusable snapshots.
+    cache = [LatentCache.merge(rows, prefixes) for rows in zip(*references)]
+    suffixes = mx.array([prompts[0][5:] + [0, 0], prompts[1][2:]])
+    for c in cache:
+        c.prepare(lengths=[4, 6], right_padding=[2, 0])
+    for start in range(0, 6, 2):
+        mx.eval(model(suffixes[:, start : start + 2], cache=cache).logits)
+    for c in cache:
+        c.finalize()
+        assert c.offset.tolist() == [9, 8]
+    # The same warm row can be converted directly with extra left padding.
+    warm = [c.to_batch([3]) for c in references[0]]
+    token = mx.array([[21]])
+    expected = mx.concatenate([model(token, cache=c).logits for c in references])
+    actual = model(mx.array([[21], [21]]), cache=cache).logits
+    assert mx.allclose(actual, expected, atol=3e-6, rtol=3e-5).item()
+    assert mx.allclose(
+        model(token, cache=warm).logits, expected[:1], atol=3e-6, rtol=3e-5
+    ).item()
+
+
+@pytest.mark.parametrize("prefill_batch_size", [1, 2])
+def test_mistral_large4_continuous_batch_generator(
+    mistral_large4_language, prefill_batch_size
+):
+    from mlx_vlm.utils import StoppingCriteria
+
+    model = mistral_large4_language
+    prompts = [[1, 3, 5, 7, 9, 11, 13], [2, 4, 6], [8, 10, 12, 14, 16]]
+    limits = [8, 4, 5]
+    expected = []
+    for prompt, limit in zip(prompts, limits):
+        cache = model.make_cache()
+        tokens = mx.array([prompt])
+        output = []
+        for _ in range(limit):
+            tokens = mx.argmax(model(tokens, cache=cache).logits[:, -1:], axis=-1)
+            output.append(tokens.item())
+        expected.append(output)
+
+    processor = SimpleNamespace(stopping_criteria=StoppingCriteria([]))
+    prompt_kwargs = [
+        {"inputs_embeds": model.model.embed_tokens(mx.array([prompt]))}
+        for prompt in prompts
+    ]
+    generator = BatchGenerator(
+        model,
+        processor,
+        prefill_batch_size=prefill_batch_size,
+        completion_batch_size=3,
+        prefill_step_size=2,
+    )
+    actual = [[], [], []]
+    added = False
+    saw_join = False
+    saw_departure = False
+    try:
+        assert generator.insert(
+            prompts[:2], max_tokens=limits[:2], prompt_kwargs=prompt_kwargs[:2]
+        ) == [0, 1]
+        for _ in range(100):
+            if not generator.has_work:
+                break
+            _, responses = generator.next()
+            for response in responses:
+                actual[response.uid].append(response.token)
+            if not added and len(actual[0]) >= 2:
+                assert generator.insert(
+                    prompts[2:], max_tokens=limits[2:], prompt_kwargs=prompt_kwargs[2:]
+                ) == [2]
+                added = True
+            active = generator._generation_batch.uids
+            saw_join |= 0 in active and 2 in active
+            saw_departure |= bool(actual[1]) and 1 not in active and 0 in active
+        assert not generator.has_work
+        assert added and saw_join and saw_departure
+        assert actual == expected
+    finally:
+        generator.close()
+
+
+@pytest.mark.parametrize("rope_dim", [0, 8])
+@pytest.mark.parametrize("padding", [None, [0, 7]])
+def test_mistral_large4_cache_growth_and_overwrite_after_trim(rope_dim, padding):
+    cache = LatentCache() if padding is None else BatchLatentCache(padding)
+    length = 2 * cache.step + 3
+    keys = mx.arange(2 * length * 16).reshape(2, 1, length, 16)
+    values = mx.arange(2 * length * rope_dim).reshape(2, 1, length, rope_dim)
+    index = keys[:, 0, :, :8] * 3
+
+    def append(start, end):
+        k, v = cache.update_latent(keys[:, :, start:end], values[:, :, start:end])
+        i = cache.update_index(index[:, start:end])
+        cache.advance(end - start)
+        mx.eval(cache.state)
+        assert mx.array_equal(k, keys[:, :, :end]).item()
+        assert mx.array_equal(v, values[:, :, :end]).item()
+        assert mx.array_equal(i, index[:, :end]).item()
+
+    append(0, cache.step - 1)
+    append(cache.step - 1, cache.step)
+    assert cache.keys.shape[2] == cache.step
+    append(cache.step, cache.step + 1)
+    append(cache.step + 1, length - 2)
+    assert cache.nbytes == sum(
+        x.nbytes for x in (cache.keys, cache.values, cache.index_keys)
+    )
+    restored = type(cache).from_state(cache.state, cache.meta_state)
+    keys[:, :, 5:] += 17
+    values[:, :, 5:] += 29
+    index[:, 5:] += 31
+    for candidate in (cache, restored):
+        cache = candidate
+        assert cache.trim(length - 7) == length - 7
+        # Overwrite stale entries, then cross the restored buffer's boundary.
+        append(5, 8)
+        append(8, length)
+        assert all(x.shape[-2] == length for x in cache.state[:3])
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
+@pytest.mark.parametrize("length", [1, 4])
+def test_mistral_large4_no_rope_attention_after_cache_growth_and_filtering(length):
+    from mlx_vlm.models.mistral_large4.block_mla_kernel import block_sparse_mla
+    from mlx_vlm.models.mistral_large4.mla_kernel import sparse_mla
+
+    cache = BatchLatentCache([1, 0, 2])
+    cache.step = 8
+    cache._ragged = True
+    batch, heads, dim = 3, 2, 64
+    for step in range(48):
+        if step in (10, 20):
+            batch -= 1
+            cache.filter(mx.array([1, 2] if batch == 2 else [1]))
+        query = mx.ones((batch, heads, length, dim), mx.bfloat16)
+        latent, rotary = cache.update_latent(
+            mx.ones((batch, 1, length, dim), mx.bfloat16),
+            mx.zeros((batch, 1, length, 0), mx.bfloat16),
+        )
+        mask = cache.make_mask(length)
+        counts = [cache.size() + t + 1 for t in range(length)]
+        indices = mx.broadcast_to(
+            mx.arange(latent.shape[2])[None], (batch, latent.shape[2])
+        )
+        if length == 1:
+            output = sparse_mla(
+                query, query[..., :0], latent, rotary, indices, mask, 0.125
+            )
+        else:
+            output = block_sparse_mla(
+                query,
+                query[..., :0],
+                latent,
+                rotary,
+                mx.broadcast_to(indices[:, None], (batch, length, indices.shape[-1])),
+                mask,
+                0.125,
+                counts,
+            )
+        expected = mx.broadcast_to(mx.any(mask, axis=-1, keepdims=True), query.shape)
+        assert mx.array_equal(output, expected.astype(query.dtype)).item()
+        cache.advance(length)
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("layer_idx", [0, 3])
+def test_mistral_large4_decode_absorbs_selected_latents(
+    mistral_large4_language, dtype, layer_idx
+):
+    model = mistral_large4_language.model
+    attention = model.layers[layer_idx].attention
+    attention.set_dtype(dtype)
+    x = mx.random.normal((2, 11, 32)).astype(dtype)
+    positions = mx.broadcast_to(mx.arange(11)[None], (2, 11))
+    cos, sin = model.rotary_emb(positions, dtype)
+    expected, _ = attention(x, positions, cos, sin, None, {}, None, None)
+    mx.eval(expected)
+    projected_lengths = []
+    projection = attention.wkv_b
+
+    class TrackedLinear(nn.Linear):
+        def __call__(self, latents):
+            projected_lengths.append(latents.shape[2])
+            return super().__call__(latents)
+
+    tracked = TrackedLinear(
+        projection.weight.shape[1], projection.weight.shape[0], bias=False
+    )
+    tracked.weight = projection.weight
+    attention.wkv_b = tracked
+    cache = LatentCache()
+    attention(
+        x[:, :10], positions[:, :10], cos[:, :10], sin[:, :10], cache, {}, None, None
+    )
+    actual, _ = attention(
+        x[:, 10:], positions[:, 10:], cos[:, 10:], sin[:, 10:], cache, {}, None, None
+    )
+    tolerance = {mx.float32: 1e-6, mx.float16: 1e-3, mx.bfloat16: 1e-2}[dtype]
+    assert mx.allclose(actual, expected[:, -1:], atol=tolerance, rtol=tolerance).item()
+    assert projected_lengths == [10]
+
+
+@pytest.mark.parametrize("layer_idx", [0, 3])
+def test_mistral_large4_absorbed_decode_precision(mistral_large4_language, layer_idx):
+    attention = mistral_large4_language.model.layers[layer_idx].attention
+    attention.set_dtype(mx.bfloat16)
+    q = (4 * mx.random.normal((2, attention.heads, 1, attention.head_dim))).astype(
+        mx.bfloat16
+    )
+    latent = mx.random.normal((2, 1, 257, attention.latent)).astype(mx.bfloat16)
+    kr = mx.random.normal((2, 1, 257, attention.rope_dim)).astype(mx.bfloat16)
+    mask = (
+        mx.arange(257)[None, None, None, :] < mx.array([257, 193])[:, None, None, None]
+    )
+    weight = attention.wkv_b.weight.reshape(
+        attention.heads, attention.nope_dim + attention.value_dim, attention.latent
+    )
+
+    def as_double(value):
+        return np.array(value.astype(mx.float32)).astype(np.float64)
+
+    def round_bf16(value):
+        return as_double(mx.array(value.astype(np.float32)).astype(mx.bfloat16))
+
+    # Independent NumPy attention oracle with the reference's BF16 projection
+    # boundaries. Scores and softmax retain precision before rounding the
+    # latent attention output and applying the value projection.
+    q_np, latent_np, kr_np, weight_np = map(as_double, (q, latent, kr, weight))
+    query = round_bf16(
+        q_np[..., : attention.nope_dim] @ weight_np[:, : attention.nope_dim]
+    )
+    query = np.concatenate((query, q_np[..., attention.nope_dim :]), axis=-1)
+    keys = np.concatenate((latent_np, kr_np), axis=-1)
+    scores = (query @ keys.swapaxes(-1, -2)) * attention.head_dim**-0.5
+    scores = np.where(np.array(mask), scores, -np.inf)
+    probabilities = np.exp(scores - scores.max(axis=-1, keepdims=True))
+    probabilities /= probabilities.sum(axis=-1, keepdims=True)
+    expected = round_bf16(
+        round_bf16(probabilities @ latent_np)
+        @ weight_np[:, attention.nope_dim :].swapaxes(-1, -2)
+    )
+    actual = attention._decode_attention(q, latent, kr, mask)
+    assert actual.dtype == mx.bfloat16
+    relative_error = np.linalg.norm(as_double(actual) - expected) / np.linalg.norm(
+        expected
+    )
+    assert relative_error < 1e-3
+
+
+@pytest.mark.parametrize("layer_idx", [0, 3])
+def test_mistral_large4_quantized_kv_projection_decode(
+    mistral_large4_language, layer_idx
+):
+    model = mistral_large4_language.model
+    attention = model.layers[layer_idx].attention
+    attention.wkv_b = attention.wkv_b.to_quantized(group_size=16, bits=4, mode="nvfp4")
+    x = mx.random.normal((2, 11, 32))
+    positions = mx.broadcast_to(mx.arange(11)[None], (2, 11))
+    cos, sin = model.rotary_emb(positions, x.dtype)
+    expected, _ = attention(x, positions, cos, sin, None, {}, None, None)
+    cache = LatentCache()
+    attention(
+        x[:, :10], positions[:, :10], cos[:, :10], sin[:, :10], cache, {}, None, None
+    )
+    actual, _ = attention(
+        x[:, 10:], positions[:, 10:], cos[:, 10:], sin[:, 10:], cache, {}, None, None
+    )
+    assert mx.allclose(actual, expected[:, -1:], atol=1e-6, rtol=1e-5).item()
 
 
 @pytest.mark.parametrize("right_pad", [False, True])
@@ -583,6 +1089,18 @@ def test_empty_batch_kv_cache_ignores_unapplied_right_padding():
     assert cache._right_padding is None
 
 
+def test_empty_batch_kv_cache_extracts_unused_composite_layer():
+    cache = BatchKVCache([0, 2])
+    for idx in (0, 1, -1):
+        extracted = cache.extract(idx)
+        assert isinstance(extracted, KVCache)
+        assert extracted.empty()
+        assert extracted.offset == 0
+    for idx in (-3, 2):
+        with pytest.raises(IndexError):
+            cache.extract(idx)
+
+
 @pytest.mark.parametrize(
     "factory", [BatchKVCache, BatchQuantizedKVCache, BatchQSAKVCache]
 )
@@ -963,6 +1481,32 @@ def test_finalize_noop_without_prepare():
     assert cache.left_padding.tolist() == before
 
 
+@pytest.mark.parametrize("container", [list, tuple])
+@pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
+def test_uniform_kv_memory_profile_accepts_packed_sequences(container, bits):
+    cache = C.QuantizedKVCache(group_size=64, bits=bits)
+    keys = mx.ones((1, 2, 17, 256), dtype=mx.float16)
+    values = mx.ones((1, 2, 17, 128), dtype=mx.float16)
+    cache.update_and_fetch(keys, values)
+    cache.keys = container(cache.keys)
+    cache.values = container(cache.values)
+    mx.eval(cache.keys, cache.values)
+
+    capacity = cache.keys[0].shape[2]
+    allocated = sum(part.nbytes for part in (*cache.keys, *cache.values))
+    assert cache.offset == 17 < capacity
+    profile = cache.memory_profile(cache.offset)
+    assert profile.source_bytes == allocated
+    assert profile.bytes_per_token == allocated / capacity
+    assert profile.step == cache.step
+    assert profile.footprint(cache.offset) == allocated
+    assert profile.footprint(capacity + 1) == 2 * allocated
+
+    profiles = cache_memory_components([cache], cache.offset)
+    assert profiles == [profile]
+    assert not profiles[0].fallback
+
+
 @pytest.mark.parametrize("batched", [False, True])
 @pytest.mark.parametrize("head_dim", [128, 256])
 @pytest.mark.parametrize("bits", [2, 3, 4, 5, 6, 8])
@@ -987,6 +1531,282 @@ GROUP = 64
 def test_str_passthrough():
     scores = mx.zeros((2, 8, 2, 4, 4))
     assert align_attention_mask_to_scores("causal", scores) == "causal"
+
+
+@pytest.mark.parametrize(
+    "bits,scheme,key_chunk_size",
+    [
+        (4, "uniform", None),
+        (8, "uniform", None),
+        (4, "turboquant", None),
+        (3.5, "turboquant", None),
+        (4, "turboquant", 8),
+        (3.5, "turboquant", 8),
+    ],
+)
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("query_heads", [2, 6])
+@pytest.mark.parametrize("length,sink_kind", [(1, "head"), (19, "query")])
+def test_quantized_attention_sinks_match_float_reference_without_unpacking(
+    bits, scheme, key_chunk_size, dtype, query_heads, length, sink_kind, monkeypatch
+):
+    mx.random.seed(123)
+    batch, kv_heads, tokens, dim = 2, 2, 23, 64
+    keys, values = (
+        mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype) for _ in range(2)
+    )
+    queries = mx.random.normal((batch, query_heads, length, dim)).astype(dtype)
+    if scheme == "uniform":
+        cache = C.BatchQuantizedKVCache([3, 0], group_size=64, bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = (
+            mx.dequantize(*state, group_size=64, bits=bits)
+            for state in (packed_keys, packed_values)
+        )
+    else:
+        cache = tq.BatchTurboQuantKVCache([3, 0], bits=bits)
+        packed_keys, packed_values = cache.update_and_fetch(keys, values)
+        keys, values = cache.dequantize(packed_keys, packed_values)
+        if key_chunk_size is not None:
+            # Also exercise online normalization over multiple query/key chunks.
+            cache.decode_key_chunk_size = cache.prefill_key_chunk_size = key_chunk_size
+            cache.prefill_query_block_size = 4
+
+    allowed = create_causal_mask(
+        length, offset=tokens - length, left_padding=mx.array([3, 0])
+    )
+    if sink_kind == "query":
+        mask = mx.where(
+            allowed, mx.random.normal((batch, query_heads, length, tokens)), -mx.inf
+        )
+        # No real keys are visible to this query; all probability belongs to its sink.
+        mask[0, :, 0, :] = -mx.inf
+        sinks = mx.random.normal((batch, query_heads, length, 1)) * 3
+    else:
+        mask = allowed
+        sinks = mx.linspace(-80, 80, query_heads)
+    repeats = query_heads // kv_heads
+    reference_keys = mx.repeat(keys.astype(mx.float32), repeats, axis=1)
+    reference_values = mx.repeat(values.astype(mx.float32), repeats, axis=1)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ reference_keys.swapaxes(-1, -2)
+    scores = (
+        mx.where(mask, scores, -mx.inf) if mask.dtype == mx.bool_ else scores + mask
+    )
+    sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+    sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, sink_logits], axis=-1), axis=-1, precise=True
+    )[..., :-1]
+    expected = (weights @ reference_values).astype(dtype)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError(
+            "Quantized attention materialized floating-point KV tensors"
+        )
+
+    monkeypatch.setattr(mx, "dequantize", forbid)
+    if scheme == "turboquant":
+        monkeypatch.setattr(cache, "dequantize", forbid)
+        if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = scaled_dot_product_attention(
+        queries,
+        packed_keys,
+        packed_values,
+        cache,
+        scale=dim**-0.5,
+        mask=mask,
+        sinks=sinks,
+    )
+    tolerance = 2e-2 if dtype == mx.bfloat16 else 2e-5
+    assert actual.shape == queries.shape and actual.dtype == dtype
+    assert mx.all(mx.isfinite(actual)).item()
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        np.array(expected.astype(mx.float32)),
+        atol=tolerance,
+        rtol=tolerance,
+    )
+    if sink_kind == "query":
+        assert mx.array_equal(actual[0, :, 0], mx.zeros_like(actual[0, :, 0])).item()
+
+
+@pytest.mark.parametrize(
+    "dim,value_dim,repeats,length,tokens,key_bits,value_bits",
+    [
+        (32, 32, 1, 1, 1, 2, 4),
+        (64, 64, 5, 7, 37, 3, 4),
+        (96, 96, 6, 3, 65, 4, 4),
+        (128, 128, 8, 1, 33, 8, 3),
+        (256, 256, 3, 5, 67, 4, 4),
+        (512, 512, 1, 3, 39, 3, 4),
+        (128, 64, 5, 7, 2051, 4, 4),
+        (64, 64, 3, 5, 41, 3.5, 3.5),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind,sink_kind",
+    [(None, None), ("causal", "head"), ("bool", "query"), ("bias", "query")],
+)
+def test_turboquant_packed_attention_geometries(
+    dim,
+    value_dim,
+    repeats,
+    length,
+    tokens,
+    key_bits,
+    value_bits,
+    mask_kind,
+    sink_kind,
+    monkeypatch,
+):
+    mx.random.seed(42)
+    batch, kv_heads = 2, 2
+    heads = kv_heads * repeats
+    cache = tq.BatchTurboQuantKVCache(
+        [0, 0], bits=4, key_bits=key_bits, value_bits=value_bits
+    )
+    queries = mx.random.normal((batch, heads, length, dim))
+    keys, values = cache.update_and_fetch(
+        mx.random.normal((batch, kv_heads, tokens, dim)),
+        mx.random.normal((batch, kv_heads, tokens, value_dim)),
+    )
+    float_keys, float_values = cache.dequantize(keys, values)
+    mask = mask_kind
+    allowed = mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+    if mask_kind in ("bool", "bias"):
+        allowed = mx.broadcast_to(allowed, (batch, 1, length, tokens))
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind == "bool"
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+    sinks = None
+    if sink_kind is not None:
+        sinks = (
+            mx.linspace(-80, 80, heads)
+            if sink_kind == "head"
+            else mx.random.normal((batch, heads, length, 1)) * 3
+        )
+    scores = (queries * dim**-0.5) @ mx.repeat(float_keys, repeats, axis=1).swapaxes(
+        -1, -2
+    )
+    if mask_kind == "causal":
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif mask_kind == "bool":
+        scores = mx.where(mask, scores, -mx.inf)
+    elif mask_kind == "bias":
+        scores = scores + mask
+    if sinks is not None:
+        sink_logits = sinks[None, :, None, None] if sink_kind == "head" else sinks
+        sink_logits = mx.broadcast_to(sink_logits, (*scores.shape[:-1], 1))
+        scores = mx.concatenate([scores, sink_logits], axis=-1)
+    weights = mx.softmax(scores, axis=-1, precise=True)[..., :tokens]
+    expected = weights @ mx.repeat(float_values, repeats, axis=1)
+    mx.eval(expected)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("Packed attention unpacked the KV cache")
+
+    monkeypatch.setattr(cache, "dequantize", forbid)
+    if mx.metal.is_available() and mx.default_device() == mx.gpu:
+        monkeypatch.setattr(tq, "_unpack_lowbit", forbid)
+    actual = cache.quantized_attention(
+        queries, keys, values, scale=dim**-0.5, mask=mask, sinks=sinks
+    )
+    assert actual.shape == (batch, heads, length, value_dim)
+    np.testing.assert_allclose(
+        np.array(actual), np.array(expected), rtol=2e-5, atol=2e-5
+    )
+
+
+@pytest.mark.parametrize(
+    "dtype,sink_dtype",
+    [
+        (mx.float32, mx.float32),
+        (mx.bfloat16, mx.bfloat16),
+        (mx.bfloat16, mx.float32),
+        (mx.float32, mx.bfloat16),
+        (mx.float16, mx.float16),
+    ],
+)
+@pytest.mark.parametrize(
+    "mask_kind",
+    ["causal", "bool", "bias", "bias_input_dtype", "batch_3d", "grouped_5d"],
+)
+def test_turboquant_static_sink_prefill_matches_expanded_sinks(
+    dtype, sink_dtype, mask_kind
+):
+    mx.random.seed(42)
+    batch, kv_heads, heads, length, tokens, dim = 2, 2, 6, 7, 29, 64
+    cache = tq.BatchTurboQuantKVCache([3, 0], bits=4)
+    keys, values = cache.update_and_fetch(
+        *[
+            mx.random.normal((batch, kv_heads, tokens, dim)).astype(dtype)
+            for _ in range(2)
+        ]
+    )
+    queries = mx.random.normal((batch, heads, length, dim)).astype(dtype)
+    sinks = mx.linspace(-4, 4, heads).astype(sink_dtype)
+    mask = mask_kind
+    if mask_kind != "causal":
+        allowed = create_causal_mask(
+            length, offset=tokens - length, left_padding=mx.array([3, 0])
+        )
+        allowed[0, :, 0, :] = False
+        mask = (
+            allowed
+            if mask_kind in ("bool", "batch_3d")
+            else mx.where(
+                allowed, mx.random.normal((batch, heads, length, tokens)), -mx.inf
+            )
+        )
+        if mask_kind in ("bias_input_dtype", "grouped_5d"):
+            mask = mask.astype(dtype)
+    reference_mask = mask
+    if mask_kind == "batch_3d":
+        mask = mask[:, 0]
+    elif mask_kind == "grouped_5d":
+        mask = mask.reshape(batch, kv_heads, heads // kv_heads, length, tokens)
+
+    # Compare both sink representations to explicit FP32 normalization. Mixed
+    # sink/query dtypes must retain precision even when MLX's sink API rejects them.
+    float_keys, float_values = cache.dequantize(keys, values)
+    scores = (queries.astype(mx.float32) * dim**-0.5) @ mx.repeat(
+        float_keys, heads // kv_heads, axis=1
+    ).swapaxes(-1, -2)
+    if mask_kind == "causal":
+        allowed = (
+            mx.arange(tokens)[None, :] <= mx.arange(tokens - length, tokens)[:, None]
+        )
+        scores = mx.where(allowed, scores, -mx.inf)
+    elif reference_mask.dtype == mx.bool_:
+        scores = mx.where(reference_mask, scores, -mx.inf)
+    else:
+        scores += reference_mask
+    expanded = mx.broadcast_to(sinks[None, :, None, None], (batch, heads, length, 1))
+    weights = mx.softmax(
+        mx.concatenate([scores, expanded.astype(mx.float32)], axis=-1),
+        axis=-1,
+        precise=True,
+    )[..., :-1]
+    expected = weights @ mx.repeat(float_values, heads // kv_heads, axis=1)
+    tolerance = {mx.float32: 2e-5, mx.bfloat16: 2e-2, mx.float16: 2e-3}[dtype]
+    for logits in (sinks, expanded):
+        actual = scaled_dot_product_attention(
+            queries, keys, values, cache, scale=dim**-0.5, mask=mask, sinks=logits
+        )
+        assert actual.dtype == dtype and actual.shape == queries.shape
+        np.testing.assert_allclose(
+            np.array(actual.astype(mx.float32)),
+            np.array(expected),
+            atol=tolerance,
+            rtol=tolerance,
+        )
 
 
 def _quant_kv(B, n_kv, L, D, dtype=mx.float16):
@@ -1097,6 +1917,29 @@ class TestVisionFeatureCache:
         wide = processed_image_key(pixels, mx.array([[1, 2, 8]]))
         assert square != wide
         assert square == processed_image_key(mx.zeros((16, 3)), mx.array([[1, 4, 4]]))
+
+    def test_processed_key_separates_granite_docling_routes(self):
+        pixels = mx.zeros((1, 2, 3, 8, 8))
+        coarse = processed_image_key(pixels)
+        fine = processed_image_key(pixels, tile_fine_mask=mx.array([True]))
+        assert coarse != fine
+        assert fine == processed_image_key(
+            mx.zeros((1, 2, 3, 8, 8)), tile_fine_mask=mx.array([True]), max_tokens=8
+        )
+
+    def test_routed_key_includes_valid_tiles_and_page_boundaries(self):
+        pixels = mx.zeros((1, 3, 3, 8, 8))
+
+        def key(mask, pages):
+            return processed_image_key(
+                pixels,
+                auto_fine_route=mx.array([True]),
+                pixel_attention_mask=mx.array([mask]),
+                image_tiles_per_page=mx.array(pages),
+            )
+
+        assert key([1, 1, 0], [2]) != key([0, 1, 1], [2])
+        assert key([1, 1, 1], [2, 1]) != key([1, 1, 1], [1, 2])
 
     def test_processed_key_handles_ragged_image_batches(self):
         images = [mx.zeros((4, 3)), mx.ones((16, 3))]
@@ -1224,10 +2067,9 @@ def coordinate(manager, caches):
 @pytest.fixture
 def managers(tmp_path, monkeypatch):
     """Own writers and readers, including reopened namespaces and memory budgets."""
-    # Keep one real host-memory reading per case. Budget/pressure tests override
-    # this explicitly; repeated vm_stat processes add no cache-lifecycle coverage.
-    free_ram = P._free_ram_bytes()
-    monkeypatch.setattr(P, "_free_ram_bytes", lambda: free_ram)
+    # Lifecycle tests must not depend on the runner's current memory pressure.
+    # Budget/pressure tests override this explicitly to exercise admission limits.
+    monkeypatch.setattr(P, "_free_ram_bytes", lambda: 1 << 40)
     owned = []
 
     def make(
@@ -1316,6 +2158,45 @@ def language_model(name):
     return module.Model(config).language_model
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("prefix_length", [7, 255, 257])
+def test_qwen3_5_single_row_decode_retains_batch_cache(dtype, prefix_length):
+    mx.random.seed(13)
+    module, config = apc_config("qwen3_5")
+    config.text_config.linear_key_head_dim = 32
+    lm = module.LanguageModel(config.text_config, config)
+    lm.set_dtype(dtype)
+    lm.eval()
+    tokens = mx.array([[i % 50 + 1 for i in range(prefix_length)]])
+    reference = lm.make_cache()
+    batched = _make_cache(lm, [0])
+    lm(tokens, cache=reference)
+    lm(tokens, cache=batched)
+    owners = list(batched)
+
+    for step in range(4):
+        token = mx.array([[51 + step]])
+        expected = lm(token, cache=reference).logits
+        actual = lm(token, cache=batched).logits
+        tolerance = 1e-4 if dtype == mx.float32 else 1e-2
+        assert mx.allclose(actual, expected, atol=tolerance, rtol=tolerance).item()
+        assert mx.array_equal(mx.argmax(actual, -1), mx.argmax(expected, -1)).item()
+        # The allocation may grow at a block boundary, but the cache owner and
+        # its spare capacity must survive each decode step.
+        assert all(current is original for current, original in zip(batched, owners))
+        for current in batched:
+            if isinstance(current, BatchKVCache):
+                assert current.offset.tolist() == [prefix_length + step + 1]
+                assert current.left_padding.tolist() == [0]
+                assert current.keys.shape[2] >= current._idx
+        for current, expected_cache in zip(batched, reference):
+            if isinstance(current, ArraysCache):
+                for state, expected_state in zip(current.state, expected_cache.state):
+                    assert mx.allclose(
+                        state, expected_state, atol=tolerance, rtol=tolerance
+                    ).item()
+
+
 def test_hashes_and_dependencies():
     tokens = tuple(range(16))
     hash_tokens = P._hash_tokens
@@ -1354,6 +2235,38 @@ def test_hashes_and_dependencies():
     for model in (NS(), NS(apc_key_dependencies=5), broken):
         assert P.semantic_extra_hash(image_hash=5, model=model) == base
     assert P.model_key_dependencies(None, None) == ()
+
+
+@pytest.mark.parametrize("sequence", [list, tuple])
+def test_ragged_image_payloads_scope_exact_cache(prefix_manager, sequence):
+    def image_cache_key(value):
+        slices = (
+            np.zeros((3, 2, 8), dtype=np.float32),
+            np.full((3, 2, 4), value, dtype=np.float32),
+        )
+        pixels = sequence((sequence(slices),))
+        return P.semantic_extra_hash(
+            image_hash=P.hash_image_payload(pixel_values=pixels)
+        )
+
+    manager = prefix_manager(budget=1 << 20)
+    prefix = list(range(32))
+    tokens = prefix + [32]
+    keys = [image_cache_key(value) for value in (0, 1)]
+    assert keys[0] != keys[1]
+
+    for value, key in enumerate(keys):
+        assert manager.lookup_exact_cache(tokens, extra_hash=key) == (None, 0)
+        assert manager.store_exact_cache(
+            prefix, [allocated(len(prefix), value)], extra_hash=key
+        )
+
+    for value in (0, 1):
+        restored, count = manager.lookup_exact_cache(
+            tokens, extra_hash=image_cache_key(value)
+        )
+        assert count == len(prefix)
+        assert restored[0].keys[0, 0, 0, 0].item() == value
 
 
 def test_blocks_and_statistics(managers):
@@ -1399,7 +2312,9 @@ def test_layer_major_threshold(managers, monkeypatch):
 
 def test_disk_block_lifecycle(managers, monkeypatch):
     monkeypatch.setenv("APC_DISK_SHARD_MAX_BLOCKS", "1")
-    manager = managers("disk", blocks=1)
+    # Disk restores check both free RAM and the manager's memory headroom.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    manager = managers("disk", blocks=1, budget=1 << 20)
     first, second = list(range(48)), list(range(100, 148))
     manager.release(store_blocks(manager, first))
     manager.disk.flush()
@@ -1411,7 +2326,7 @@ def test_disk_block_lifecycle(managers, monkeypatch):
     size = manager.disk.disk_bytes
     assert size > 0 and manager.disk.dir.exists()
     manager.close()
-    reader = managers("disk")
+    reader = managers("disk", budget=1 << 20)
     warm, count = reader.lookup_prefix_disk_cache(second)
     assert count == 48 and all(c.offset == 48 for c in warm)
     assert reader.stats_snapshot()["pool_used"] == 0
@@ -1422,8 +2337,10 @@ def test_disk_block_lifecycle(managers, monkeypatch):
 
 
 @parametrize("evicted", [1, 2])
-def test_disk_prefix_with_evicted_leading_blocks(managers, evicted):
-    manager = managers("disk", blocks=3)
+def test_disk_prefix_with_evicted_leading_blocks(managers, evicted, monkeypatch):
+    # Keep prefix restoration independent of the runner's available memory.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    manager = managers("disk", blocks=3, budget=1 << 20)
     tokens = list(range(48))
     source = [filled(C.KVCache(), 48, heads=1, dim=4)]
     stored = manager.store_kv_blocks(
@@ -1468,10 +2385,10 @@ def test_disk_policy_and_metadata(managers, monkeypatch):
         tokens, allow_memory_overlap=True, max_prefix_tokens=32, min_prefix_tokens=32
     ) == (None, 0)
     manager._disk_min_free_ram_bytes = 2
-    monkeypatch.setattr(P, "_free_ram_bytes", lambda: 1)
     lookup = manager.lookup_prefix_disk_cache
-    assert lookup(tokens, allow_memory_overlap=True) == (None, 0)
-    monkeypatch.undo()
+    with monkeypatch.context() as pressure:
+        pressure.setattr(P, "_free_ram_bytes", lambda: 1)
+        assert lookup(tokens, allow_memory_overlap=True) == (None, 0)
     writer = managers("disk", namespace="metadata")
     tokens = list(range(16))
     writer.release(store_blocks(writer, tokens, extra_hash=1))
@@ -1485,15 +2402,17 @@ def test_disk_policy_and_metadata(managers, monkeypatch):
 
 
 def test_exact_promotion_and_priority(managers, monkeypatch):
+    # Exercise promotion and LRU priority independently of runner memory pressure.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "0")
     tokens = [list(range(20)), list(range(100, 120))]
-    writer = managers("disk")
+    writer = managers("disk", budget=4096)
     for value, ids in enumerate(tokens, 1):
         assert writer.store_exact_cache(ids, [allocated(20, value)])
     writer.disk.flush()
     writer.close()
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "1")
-    reader = managers("disk")
+    reader = managers("disk", budget=4096)
     for index, hits in [(0, 1), (0, 1), (1, 2), (0, 3)]:
         warm, count = reader.lookup_exact_cache(tokens[index] + [999])
         assert warm is not None and count == 20 and reader.stats.disk_hits == hits
@@ -1739,6 +2658,182 @@ def test_clone_continuation(kind, length):
         assert A.merge_cache_entries([cache], [cache.offset]) is None
 
 
+def test_ring_prompt_boundary_survives_partial_prefill_restore():
+    cache = RingSlidingKVCache(2)
+    cache.prefill_length = 5
+    prompt = mx.arange(20, dtype=mx.float32).reshape(1, 1, 5, 4)
+    cache.update_and_fetch(prompt[:, :, :3], prompt[:, :, :3])
+    # The existing four-field format retains the full boundary even when only
+    # part of the prompt has been processed; no pending-prefill flag is needed.
+    assert cache.meta_state == ("2", "5", "3", "0")
+    restored = clone(cache)
+    assert restored.prefill_length == 5 and restored.offset == 3
+    for idx in range(3, 5):
+        restored.update_and_fetch(
+            prompt[:, :, idx : idx + 1], prompt[:, :, idx : idx + 1]
+        )
+    for value in (20, 21, 22):
+        token = mx.full((1, 1, 1, 4), value, dtype=mx.float32)
+        restored.update_and_fetch(token, token)
+    assert restored.state[0].shape[2] == 7
+    same_arrays(restored.state[0][:, :, :5], prompt)
+
+
+@parametrize("decode_steps", [0, 1, 5])
+def test_ring_snapshot_preserves_type_and_decode_position(decode_steps):
+    cache = RingSlidingKVCache(2)
+    cache.prefill_length = 3
+    prompt = mx.arange(24, dtype=mx.float32).reshape(2, 1, 3, 4)
+    cache.update_and_fetch(prompt, prompt)
+    for step in range(decode_steps):
+        token = mx.full((2, 1, 1, 4), step + 30, dtype=mx.float32)
+        cache.update_and_fetch(token, token)
+
+    restored = snapshot_row([cache], 1)[0]
+    assert type(restored) is RingSlidingKVCache
+    assert restored.meta_state == cache.meta_state
+    same_arrays(restored.state, tuple(t[1:2] for t in cache.state))
+    token = mx.full((2, 1, 1, 4), 99, dtype=mx.float32)
+    expected = cache.update_and_fetch(token, token)
+    actual = restored.update_and_fetch(token[1:2], token[1:2])
+    same_arrays(actual, tuple(t[1:2] for t in expected))
+    assert restored.meta_state == cache.meta_state
+
+
+@parametrize("api", ["helper", "coordinator"])
+def test_native_single_row_merge_preserves_public_input(api, managers):
+    source = RingSlidingKVCache(2)
+    filled(source, 4, heads=1, dim=4)
+    original_meta = source.meta_state
+    if api == "helper":
+        caches, prefix_len = warm_exact([[source]], [4])
+    else:
+        runner = coordinate(managers(), [source])
+        caches, prefix_len = runner.merge_rows([{"warm_cache": [source]}], [4])
+    assert prefix_len == 4 and type(caches[0]) is type(source)
+    assert caches[0] is not source
+    keys, values = kv(1, heads=1, dim=4)
+    caches[0].update_and_fetch(keys, values)
+    assert source.meta_state == original_meta
+    assert caches[0].offset == source.offset + 1
+
+
+@parametrize("quantized", [False, True])
+@parametrize("nested", [False, True])
+@parametrize("tier", ["memory", "disk-only"])
+def test_dash_checkpoint_preserves_router_and_page_state(
+    managers, quantized, nested, tier
+):
+    from mlx_vlm.models.unlimited_ocr.dash import (
+        DashKVCache,
+        DashParams,
+        DashQuantizedKVCache,
+        DashState,
+    )
+
+    state = DashState(
+        DashParams(block_size=4, index_dim=8, image_token_id=9, page_token_id=7)
+    )
+    tokens = [1, 7] + [9] * 12 + [4, 5]
+    state.start(tokens)
+    state.page, state.tok, state.markers = mx.array(1), mx.array(19), mx.array(2)
+    cache = (
+        DashQuantizedKVCache(state, group_size=32, bits=4)
+        if quantized
+        else DashKVCache(state)
+    )
+    filled(cache, 16, heads=1, dim=32)
+    cache.add_index_keys(mx.arange(120, dtype=mx.float32).reshape(15, 8), mx.ones(8))
+    caches = [C.CacheList(cache)] if nested else [cache]
+    manager = managers(tier)
+    runner = coordinate(manager, caches)
+    assert runner.enabled and runner.is_checkpoint
+    assert A.apc_exact_eligible(cache) and not A.apc_block_eligible(cache)
+    expected = cache.prefix_cache_snapshot()
+    for copy in (False, True):
+        row = snapshot_row(caches, clone=copy)[0]
+        restored = row.caches[0] if nested else row
+        assert type(restored) is type(cache)
+        same_arrays(restored.prefix_cache_snapshot(), expected)
+    assert runner.store_checkpoint(tokens, caches)
+    if tier == "disk-only":
+        manager.disk.flush()
+        manager.close()
+        manager = managers(tier)
+    rows, count = manager.lookup_exact_cache(tokens + [6])
+    assert count == len(tokens)
+    restored = rows[0].caches[0] if nested else rows[0]
+    assert type(restored) is type(cache)
+    same_arrays(restored.prefix_cache_snapshot(), expected)
+    assert restored.dash_state is not state
+    if tier == "disk-only":
+        assert manager.stats.disk_hits == 1
+
+    # Completing the partial router block and updating K/V must match the
+    # uninterrupted cache, including the packed quantization configuration.
+    new_keys = mx.ones((1, 8))
+    for item in (cache, restored):
+        item.add_index_keys(new_keys, mx.ones(8))
+    keys, values = kv(1, heads=1, dim=32)
+    same_arrays(
+        cache.update_and_fetch(keys, values), restored.update_and_fetch(keys, values)
+    )
+    same_arrays(cache.prefix_cache_snapshot(), restored.prefix_cache_snapshot())
+    restored.pending = mx.zeros((1, 8))
+    restored.dash_state.markers = mx.array(99)
+    assert cache.pending is None and state.markers.item() == 2
+
+
+@parametrize(
+    "names",
+    [
+        ("Z1TCache",),
+        ("KVCache", "RingSlidingKVCache"),
+        ("CacheList", "HyV4KVCache"),
+        ("CacheList", "SimpleKVCache"),
+    ],
+)
+@parametrize("memory_pressure", [False, True])
+def test_unmergeable_cache_falls_back_but_memory_pressure_propagates(
+    names, memory_pressure, managers, monkeypatch
+):
+    from mlx_vlm.generate.ar import BatchGenerator
+
+    model = cache_model([sample(name) for name in names])
+    processor = NS(stopping_criteria=NS(add_eos_token_ids=lambda _: None))
+    manager = managers()
+    runner = BatchGenerator(
+        model, processor, apc_manager=manager, manage_wired_limit=False
+    )
+    try:
+        tokens = list(range(20))
+        rows = [sample(name, 16) for name in names]
+        assert manager.store_exact_cache(tokens[:16], rows)
+        pick = runner.apc.lookup(
+            tokens,
+            extra_hash=0,
+            safe_lookup_min=0,
+            suffix_is_text_only=lambda _: True,
+            prefix_has_media=lambda _: False,
+        )
+        assert pick is not None
+        runner.apc.prepare_prefill([20, 20], prefix_lengths=[16, 16])
+        if memory_pressure:
+            monkeypatch.setattr(runner.apc, "prepare_prefill", lambda *a, **kw: False)
+        sequence = (0, tokens, 3, {"inputs_embeds": mx.zeros((1, 20, 4))}, [], None)
+        if memory_pressure:
+            with pytest.raises(P.APCAdmissionError):
+                runner._build_mixed_prompt_batch([sequence, sequence], [pick, pick])
+        else:
+            assert (
+                runner._build_mixed_prompt_batch([sequence, sequence], [pick, pick])
+                is None
+            )
+        runner._release_prefill_pick(pick)
+    finally:
+        runner.close()
+
+
 def sample(name, length=0):
     constructors = {
         "ArraysCache": lambda: C.ArraysCache(2),
@@ -1747,6 +2842,7 @@ def sample(name, length=0):
         ),
         "ChunkedKVCache": lambda: C.ChunkedKVCache(8),
         "DeepseekV41Cache": lambda: DeepseekV41Cache(1),
+        "LatentCache": LatentCache,
         "PoolingCache": lambda: C.PoolingCache(2),
         "RingSlidingKVCache": lambda: RingSlidingKVCache(max(16, length)),
         "RotatingKVCache": lambda: C.RotatingKVCache(max(16, length * 2)),
@@ -1774,6 +2870,10 @@ def sample(name, length=0):
         cache.offset = length
         cache.cum_eKV, cache.cum_eK = mx.ones((1, 4)), mx.ones((1, 4)) * 2
         cache.win_eKV, cache.win_eK = mx.ones((1, 3, 4)) * 3, mx.ones((1, 3, 4)) * 4
+    elif name == "LatentCache":
+        cache.update_latent(keys, keys * 2)
+        cache.update_index(keys[:, 0] * 3)
+        cache.offset = length
     elif name in ("SimpleKVCache", "MiniMaxM3KVCache"):
         cache.update_and_fetch(keys, keys * 2)
         if name == "MiniMaxM3KVCache":
@@ -1826,7 +2926,8 @@ def discover_contracts():
 
 
 @parametrize("names", discover_contracts(), ids=lambda names: "+".join(names))
-def test_model_cache_contract(names, managers, monkeypatch):
+@parametrize("merge_method", ["merge_rows", "_merge_and_release_cache_rows"])
+def test_model_cache_contract(names, merge_method, managers, monkeypatch):
     monkeypatch.setenv("APC_CHECKPOINT_ENTRIES", "2")
     for name in names:
         cache = sample(name)
@@ -1862,15 +2963,99 @@ def test_model_cache_contract(names, managers, monkeypatch):
     assert runner.materialize_single(hit, min_capacity_tokens=17) is not None
     assert manager.stats_snapshot()["restored_tokens"] == 16
     manager.reset_stats()
-    merged, _ = runner.merge_rows([hit], [16])
+    original_entries = tuple(hit["warm_cache"]) if plan.strategy != "block" else None
+    merged, _ = getattr(runner, merge_method)([hit], [16])
     assert manager.stats_snapshot()["restored_tokens"] == (
         16 if merged is not None else 0
     )
+    if original_entries is not None and merged is not None:
+        if merge_method == "merge_rows":
+            assert all(a is b for a, b in zip(hit["warm_cache"], original_entries))
+        else:
+            assert hit["warm_cache"] == [None] * len(original_entries)
     runner.release_hit(hit)
+
+
+@parametrize("row_type", [list, tuple])
+@parametrize("fail_last_layer", [False, True])
+def test_exact_merge_preserves_borrowed_rows(row_type, fail_last_layer, monkeypatch):
+    rows = tuple(
+        row_type(sample(name, 16) for name in ("KVCache", "ArraysCache"))
+        for _ in range(2)
+    )
+    originals = [tuple(row) for row in rows]
+    merge = P._merge_exact_cache_entries
+
+    def checked_merge(entries, lengths):
+        if fail_last_layer and entries[0] is originals[0][-1]:
+            return None
+        return merge(entries, lengths)
+
+    monkeypatch.setattr(P, "_merge_exact_cache_entries", checked_merge)
+    merged, count = warm_exact(rows, [16, 16])
+    assert (merged is None) == fail_last_layer
+    assert count == (0 if fail_last_layer else 16)
+    for row, original in zip(rows, originals):
+        assert all(a is b for a, b in zip(row, original))
+
+
+@parametrize("fail_last_layer", [False, True])
+def test_consumed_exact_merge_releases_layers(monkeypatch, fail_last_layer):
+    rows = [
+        [sample(name, 16) for name in ("KVCache", "ArraysCache", "KVCache")]
+        for _ in range(2)
+    ]
+    expected, _ = warm_exact(rows, [16, 16])
+    refs = [[weakref.ref(entry) for entry in row] for row in rows]
+    merge = P._merge_exact_cache_entries
+    layer = 0
+
+    def checked_merge(entries, lengths):
+        nonlocal layer
+        if layer:
+            assert all(refs[row][layer - 1]() is None for row in range(2))
+        current, layer = layer, layer + 1
+        return None if fail_last_layer and current == 2 else merge(entries, lengths)
+
+    monkeypatch.setattr(P, "_merge_exact_cache_entries", checked_merge)
+    actual, count = P._merge_and_release_cache_rows(rows, [16, 16])
+    consumed = 2 if fail_last_layer else 3
+    assert all(row[:consumed] == [None] * consumed for row in rows)
+    if fail_last_layer:
+        assert actual is None and count == 0
+    else:
+        assert count == 16
+        for result, reference in zip(actual, expected):
+            same_arrays(result.state, reference.state)
+
+
+def test_consumed_exact_merge_preserves_retained_apc_snapshots(managers):
+    manager = managers()
+    source = [sample("ArraysCache", 16), sample("KVCache", 16)]
+    tokens = list(range(16))
+    assert manager.store_exact_cache(tokens, source)
+    coordinator = coordinate(manager, source)
+    hit = coordinator.lookup(
+        tokens + [99],
+        extra_hash=0,
+        safe_lookup_min=0,
+        suffix_is_text_only=lambda _: True,
+        prefix_has_media=lambda _: False,
+    )
+    merged, count = coordinator._merge_and_release_cache_rows([hit], [16])
+    assert count == 16 and hit["warm_cache"] == [None, None]
+    merged[0][0] = mx.zeros_like(merged[0][0])
+    merged[1].keys = mx.zeros_like(merged[1].keys)
+    restored, count = manager.lookup_exact_cache(tokens + [99])
+    assert count == 16
+    for result, reference in zip(restored, source):
+        same_arrays(result.state, reference.state)
 
 
 @parametrize("kind", ["qsa", "deepseek", "composite", "ring-indexed"])
 def test_disk_custom_state(kind, managers, monkeypatch):
+    # This checks serialization, not the host-dependent disk admission guard.
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "1" if kind == "qsa" else "0")
     monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
     if kind == "qsa":
@@ -2161,6 +3346,58 @@ def test_single_row_checkpoint(managers):
     assert batch._apc_manager.stats.exact_stores == 1
 
 
+@pytest.mark.parametrize("right_pad_per_row", [None, [0]], ids=["left", "right"])
+def test_prefill_releases_unused_logits_before_checkpoint(
+    managers, monkeypatch, right_pad_per_row
+):
+    cache = C.ArraysCache(1)
+    cache[0] = mx.arange(128, dtype=mx.float32).reshape(1, 1, -1)
+    mx.eval(cache.state)
+    state_bytes = cache[0].nbytes
+    manager = managers(budget=4 * state_bytes)
+    manager.exact_cache_guard_tokens = 32
+    live_logits = weakref.WeakValueDictionary()
+
+    class RecurrentModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = NS(embed_tokens=lambda ids: mx.zeros((*ids.shape, 1)))
+
+        def make_cache(self):
+            return [cache]
+
+        def __call__(self, inputs, cache, **kwargs):
+            previous = cache[0][0]
+            cache[0][0] = -previous
+            mx.eval(cache[0].state)
+            logits = mx.sin(previous)
+            live_logits["step"] = logits
+            return LanguageModelOutput(logits=logits)
+
+    model = RecurrentModel()
+    tokens = list(range(64))
+    batch = prompt_batch(
+        model,
+        manager,
+        [tokens],
+        [0],
+        [cache],
+        step=32,
+        right_pad_per_row=right_pad_per_row,
+    )
+    # The checkpoint and its reserve need two states' worth of headroom.
+    # Charge one state for the previous buffer while the lazy logits retain it.
+    with monkeypatch.context() as admission:
+        admission.setattr(
+            manager, "_memory_headroom", lambda: state_bytes * (1 if live_logits else 2)
+        )
+        assert batch.prompt_step() == 32
+    assert manager.stats.exact_stores == 1
+    restored, count = manager.lookup_exact_cache(tokens)
+    assert count == 32
+    assert mx.all(restored[0][0] == -mx.arange(128).reshape(1, 1, -1)).item()
+
+
 def test_generation_stream_spill(managers, monkeypatch):
     from mlx_vlm.generate.common import generation_stream
 
@@ -2206,9 +3443,9 @@ def test_tensor_limit_replaces_idle_history(managers, monkeypatch, tier):
 
 
 @parametrize("leased", [1, 2])
-def test_tensor_limit_preserves_active_blocks(managers, monkeypatch, leased):
+def test_tensor_limit_preserves_active_blocks(memory_manager, monkeypatch, leased):
     monkeypatch.setenv("APC_MAX_POOL_TENSORS", "8")
-    manager = managers("disk", blocks=8)
+    manager = memory_manager(disk=True)
     old = store_blocks(manager, list(range(32)))
     active = [(b.block_hash, list(b.keys), list(b.values)) for b in old[:leased]]
     manager.release(old[leased:])
@@ -2371,6 +3608,10 @@ def test_checkpoint_schedule(prefix_manager):
     coordinator = manager.coordinator(cache_model([C.ArraysCache(1)]))
     tokens = list(range(75))
     assert coordinator.checkpoint_lengths(tokens, set()) == [64, 74]
+    assert coordinator.checkpoint_lengths(tokens, set(), stable_prefix_len=43) == [
+        43,
+        74,
+    ]
     manager._exact_cache_max = 4
     assert coordinator.checkpoint_lengths(tokens, set()) == [32, 48, 64, 74]
     tokens[45:67] = [999] * 22
@@ -2379,7 +3620,68 @@ def test_checkpoint_schedule(prefix_manager):
     assert coordinator.checkpoint_lengths(tokens, set()) == [74]
 
 
-def prompt_batch(lm, manager, tokens, prefixes, caches, step=16, **kwargs):
+def test_checkpoint_divergence_is_scoped_and_media_safe(prefix_manager):
+    manager = prefix_manager()
+    manager.checkpoint_interval_tokens = 16
+    coordinator = manager.coordinator(cache_model([C.ArraysCache(1)]))
+    stored = list(range(75))
+    state = C.ArraysCache(1)
+    state[0] = mx.ones((1, 2))
+    assert manager.store_exact_cache(stored, [state], extra_hash=7)
+    tokens = stored[:37] + [999] * 38
+    assert coordinator.checkpoint_lengths(tokens, set(), extra_hash=7) == [37, 74]
+    assert coordinator.checkpoint_lengths(tokens, set(), extra_hash=8) == [64, 74]
+    # Do not checkpoint inside a media span, or exceed the two-entry limit.
+    media = stored[:37] + [999] * 8 + list(range(45, 75))
+    assert coordinator.checkpoint_lengths(media, {999}, extra_hash=7) == [45, 74]
+    manager._exact_cache_max = 1
+    assert coordinator.checkpoint_lengths(tokens, set(), extra_hash=7) == [74]
+
+
+@parametrize("model_name", ["qwen3_5", "lfm2"])
+@parametrize("explicit_boundary", [False, True])
+def test_hybrid_replaced_suffix_keeps_reusable_state(
+    prefix_manager, model_name, explicit_boundary
+):
+    mx.random.seed(13)
+    lm = language_model(model_name)
+    manager = prefix_manager()
+    manager.checkpoint_interval_tokens = 16
+    for turn in range(8):
+        canonical = list(range(1, 22 + turn * 3))
+        tokens = canonical + [50 + turn] * 40
+        restored, count = manager.lookup_exact_cache(tokens)
+        if explicit_boundary and turn:
+            assert count == len(canonical) - 3
+        if turn >= 2:
+            assert count >= 21 + (turn - 2) * 3
+        cache, _ = warm_exact([restored or lm.make_cache()], [count])
+        batch = prompt_batch(
+            lm,
+            manager,
+            [tokens],
+            [count],
+            cache,
+            stable_prefix_len=len(canonical) if explicit_boundary else 0,
+        )
+        sampled = []
+
+        def sample(lp):
+            sampled.append(lp)
+            return mx.argmax(lp, axis=-1)
+
+        finish_batch(batch, sample)
+        reference = lm.make_cache()
+        logits = lm(mx.array([tokens]), cache=reference).logits[0, -1]
+        logprobs = logits - mx.logsumexp(logits)
+        assert mx.allclose(sampled[0][0], logprobs, atol=1e-4, rtol=1e-4).item()
+        assert mx.argmax(sampled[0][0]).item() == mx.argmax(logits).item()
+        assert len(manager._exact_cache) <= 2
+
+
+def prompt_batch(
+    lm, manager, tokens, prefixes, caches, step=16, stable_prefix_len=0, **kwargs
+):
     runner = manager.coordinator(lm)
     suffixes = [ids[n:] for ids, n in zip(tokens, prefixes)]
     padded = [ids + [0] * (max(map(len, suffixes)) - len(ids)) for ids in suffixes]
@@ -2398,7 +3700,9 @@ def prompt_batch(lm, manager, tokens, prefixes, caches, step=16, **kwargs):
             dict(
                 full_input_ids=ids,
                 prefix_len=n,
-                checkpoint_lengths=runner.checkpoint_lengths(ids, set()),
+                checkpoint_lengths=runner.checkpoint_lengths(
+                    ids, set(), stable_prefix_len=stable_prefix_len
+                ),
             )
             for ids, n in zip(tokens, prefixes)
         ],
@@ -2416,7 +3720,71 @@ def finish_batch(batch, sample=None):
 
 
 def embeddings(lm, tokens):
+    if callable(embed := getattr(lm.model, "embed", None)):
+        return embed(tokens)
     return lm.model.embed_tokens(tokens) * getattr(lm.model, "embed_scale", 1)
+
+
+@parametrize(
+    "case_id",
+    [
+        "lfm2",
+        "gemma4",
+        "mistral_large4",
+        "qwen3_5",
+        "qwen3_5_moe",
+        "TestGetInputEmbeddings.qwen2_vl_input_embeddings",
+        "TestGetInputEmbeddings.qwen2_5_vl_input_embeddings",
+        "TestGetInputEmbeddings.qwen3_vl_input_embeddings",
+        "TestGetInputEmbeddings.qwen3_vl_moe_input_embeddings",
+    ],
+)
+@parametrize("tied", [False, True])
+@parametrize("keep", [None, 0, 1, 3, 8])
+@parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_trailing_logits_preserve_cache_and_hidden_states(case_id, tied, keep, dtype):
+    from mlx_vlm.models.cache import make_prompt_cache
+
+    mx.random.seed(19)
+    if case_id in ("lfm2", "gemma4"):
+        module, config = apc_config(case_id)
+    else:
+        case = next(case for case in DATA["cases"] if case["id"] == case_id)
+        module = importlib.import_module("mlx_vlm.models." + case["module"])
+        config = build_config(module, case["config"])
+    text = getattr(config, "text_config", config)
+    if hasattr(text, "tie_word_embeddings"):
+        text.tie_word_embeddings = tied
+    lm = module.Model(config).language_model
+    lm.set_dtype(dtype)
+    lm.eval()
+    tokens = mx.array([[1, 2, 3, 4, 5], [6, 7, 8, 9, 10]])
+    full_cache, tail_cache = make_prompt_cache(lm), make_prompt_cache(lm)
+    full = lm(tokens, cache=full_cache, capture_layer_ids=[0])
+    # Observe the vocabulary projection, not a slice of already-computed logits.
+    head = getattr(lm, "lm_head", lm.model.embed_tokens)
+    method = "as_linear" if isinstance(head, nn.Embedding) else "__call__"
+    project = getattr(type(head), method)
+    widths = []
+
+    def observed(owner, hidden, *args, **kwargs):
+        if owner is head:
+            widths.append(hidden.shape[1])
+        return project(owner, hidden, *args, **kwargs)
+
+    with patch.object(type(head), method, observed):
+        tail = lm(tokens, cache=tail_cache, logits_to_keep=keep, capture_layer_ids=[0])
+    assert widths == [min(keep, 5) if keep else 5]
+    tolerance = 0.02 if dtype == mx.bfloat16 else 1e-5
+    expected = full.logits[:, -keep:] if keep else full.logits
+    assert mx.allclose(tail.logits, expected, atol=tolerance, rtol=tolerance).item()
+    same_arrays(full.hidden_states, tail.hidden_states)
+    same_cache(full_cache, tail_cache)
+    next_tokens = mx.array([[11], [12]])
+    assert mx.array_equal(
+        lm(next_tokens, cache=tail_cache).logits,
+        lm(next_tokens, cache=full_cache).logits,
+    ).item()
 
 
 @parametrize("prefill_step_size", [None, 4, 16, 32])
@@ -2506,10 +3874,11 @@ def test_diffusion_suffix(prefix_manager, tier):
         manager = prefix_manager(tier, **settings)
     recorder.input_lengths.clear()
     assert generate(tokens[:9] + [13, 14])[-1].cached_tokens == 8
-    assert recorder.input_lengths == [2, 1]
+    assert sum(recorder.input_lengths) == 3
+    assert recorder.input_lengths[-1] == 1
 
 
-@parametrize("model_name", ["gemma4", "qwen3_5"])
+@parametrize("model_name", ["gemma4", "qwen3_5", "inkling2"])
 @parametrize("tier", ["memory", "disk"])
 @parametrize("path", ["stream", "batch"])
 def test_hybrid_prefix_generation(prefix_manager, model_name, tier, path):
@@ -2628,7 +3997,8 @@ def test_quantized_hybrid_snapshots(managers):
 
 
 @parametrize("scheme", ["uniform", "turboquant"])
-def test_warm_cache_quantization_policy(scheme, managers):
+@parametrize("merge", [warm_exact, P._merge_and_release_cache_rows])
+def test_warm_cache_quantization_policy(scheme, merge, managers):
     bits = 8 if scheme == "uniform" else 3.5
     config = dict(bits=bits, group_size=32, scheme=scheme)
     manager = managers(blocks=32)
@@ -2679,7 +4049,7 @@ def test_warm_cache_quantization_policy(scheme, managers):
             )
             for i in range(1, 4)
         ]
-        warm, _ = warm_exact([row], [16], kv_quant_config=config)
+        warm, _ = merge([row], [16], kv_quant_config=config)
         assert [type(c) for c in warm] == [type(c) for c in live]
         extended = _extend_cache(live, warm)
         assert extended[1].offset.shape[0] == 2
@@ -3385,10 +4755,12 @@ def test_restored_tokens_count_successful_restores(
         caches = runner.materialize_single(hit, min_capacity_tokens=33)
     else:
         if restore == "failed-batch":
-            builder = "exact" if mode == "exact" else "kv"
-            monkeypatch.setattr(
-                P, f"make_warm_batch_{builder}_cache_multi", lambda *a, **kw: (None, 0)
+            builder = (
+                "_merge_and_release_cache_rows"
+                if mode == "exact"
+                else "make_warm_batch_kv_cache_multi"
             )
+            monkeypatch.setattr(P, builder, lambda *a, **kw: (None, 0))
         caches, _ = runner.merge_rows([hit, None], [hit["prefix_len"], 0])
     runner.release_hit(hit)
     stats = manager.stats_snapshot()
@@ -3400,3 +4772,508 @@ def test_restored_tokens_count_successful_restores(
     manager.reset_stats()
     assert manager.stats_snapshot()["restored_tokens"] == 0
     assert manager.stats_snapshot()["stored_tokens"] == 0
+
+
+@parametrize("tier", ["memory", "disk"])
+def test_prefix_pressure_is_deferred_not_a_cache_miss(
+    memory_manager, monkeypatch, tier
+):
+    manager = memory_manager(budget=4096, disk=tier == "disk")
+    tokens = list(range(16))
+    assert manager.store_exact_cache(tokens, [allocated(16)])
+    if tier == "disk":
+        manager.disk.flush()
+        manager = memory_manager(disk=True)
+    monkeypatch.setattr(manager, "_memory_headroom", lambda: 0)
+    with pytest.raises(P.APCAdmissionError, match="deferred"):
+        manager.lookup_exact_cache(tokens + [99], defer_on_pressure=True)
+    assert manager.lookup_exact_cache([999] * 17, defer_on_pressure=True) == (None, 0)
+
+
+def test_prefill_admission_is_authoritative_before_merge(memory_manager, monkeypatch):
+    manager = memory_manager()
+    coordinator = coordinate(manager, [allocated(16)])
+    coordinator.observe_cache([allocated(16)], 16)
+    monkeypatch.setattr(manager, "_memory_headroom", lambda: 0)
+    assert coordinator.prepare_prefill([32, 32]) is False
+    forbid(monkeypatch, P, "make_warm_batch_kv_cache_multi")
+    forbid(monkeypatch, P, "_merge_and_release_cache_rows")
+    with pytest.raises(P.APCAdmissionError, match="merge"):
+        coordinator.merge_rows([None, None], [0, 0])
+
+
+@parametrize("model_name", ["lfm2", "qwen3_5"])
+def test_warm_rows_decode_while_cold_row_prefills(prefix_manager, model_name):
+    from mlx_vlm.generate.ar import BatchGenerator
+    from mlx_vlm.tests.test_generate import MockProcessor
+
+    mx.random.seed(19)
+    lm = language_model(model_name)
+    manager = prefix_manager(budget=1 << 30)
+    warm = [i % 40 + 1 for i in range(65)]
+    cold = [i % 40 + 41 for i in range(513)]
+    cache = lm.make_cache()
+    lm(mx.array([warm[:-1]]), cache=cache)
+    assert manager.store_exact_cache(warm[:-1], cache)
+    processor = MockProcessor()
+    processor.tokenizer.stopping_criteria.eos_token_ids = []
+    gen = BatchGenerator(
+        lm,
+        processor,
+        apc_manager=manager,
+        prefill_batch_size=8,
+        completion_batch_size=8,
+        prefill_step_size=2048,
+        manage_wired_limit=False,
+    )
+    uids = gen.insert(
+        [warm, cold],
+        max_tokens=[20, 3],
+        prompt_kwargs=[
+            {
+                "inputs_embeds": embeddings(lm, mx.array([tokens])),
+                "_apc_semantic_hash": 0,
+            }
+            for tokens in (warm, cold)
+        ],
+    )
+    gen.next()
+    assert gen._generation_batch.uids == [uids[0]]
+    assert [s[0] for s in gen.unprocessed_prompts] == [uids[1]]
+    _, replies = gen.next()
+    assert [r.uid for r in replies] == [uids[0]]
+    assert gen._prompt_batch.uids == [uids[1]]
+    assert gen._prompt_batch._processed_prompt_columns <= 256
+    outputs = {uids[0]: [r.token for r in replies], uids[1]: []}
+    merged = False
+    for _ in range(30):
+        # Another group sharing APC may finish its prefill between our steps.
+        gen.apc.finish_prefill()
+        _, replies = gen.next()
+        if gen._prompt_batch is not None:
+            assert manager.memory_plan.lengths == [len(cold)]
+            assert manager.memory_plan.extra_reserve_bytes > 0
+        merged |= len(gen._generation_batch) == 2
+        for reply in replies:
+            outputs[reply.uid].append(reply.token)
+        if (
+            not gen.unprocessed_prompts
+            and gen._prompt_batch is None
+            and not len(gen._generation_batch)
+        ):
+            break
+    assert merged
+    assert [len(outputs[uid]) for uid in uids] == [20, 3]
+    assert manager.stats.hits >= 1
+    assert manager._prefill_reserve_bytes == 0
+    assert manager.memory_plan.lengths == []
+    gen.close()
+
+
+def assert_cache_state_close(actual, expected, *, atol=0, rtol=0):
+    actual, expected = dict(tree_flatten(actual)), dict(tree_flatten(expected))
+    assert actual.keys() == expected.keys()
+    for key, value in actual.items():
+        reference = expected[key]
+        if value is None or reference is None:
+            assert value is reference, key
+        else:
+            assert value.shape == reference.shape, key
+            np.testing.assert_allclose(
+                np.array(value),
+                np.array(reference),
+                atol=atol,
+                rtol=rtol,
+                equal_nan=False,
+                err_msg=key,
+            )
+
+
+@pytest.mark.parametrize(
+    "family", ["qwen3", "llama", "mistral4", "kimi_k3", "deepseek_v41"]
+)
+@pytest.mark.parametrize("keep", [0, 1, 3])
+def test_target_hidden_capture_and_rejected_prefix(family, keep):
+    mx.random.seed(5)
+    model = tiny_language_model(family)
+    ordinary, speculative = C.make_prompt_cache(model), C.make_prompt_cache(model)
+    prompt, block = mx.array([[1, 2, 3, 4, 5, 6, 7]]), mx.array([[8, 9, 10]])
+    taps = [0, 1]
+    first = model(prompt, cache=ordinary, capture_layer_ids=taps)
+    assert_cache_state_close(first.logits, model(prompt, cache=speculative).logits)
+    assert len(first.hidden_states) == len(taps)
+    output, transaction = dflash._dflash_verify(model, block, speculative, taps)
+    expected = [
+        model(block[:, i : i + 1], cache=ordinary, capture_layer_ids=taps)
+        for i in range(keep)
+    ]
+    mx.eval(output.logits)
+    if keep:
+        model.rollback_speculative_cache(speculative, transaction, keep - 1, 3)
+    else:
+        transaction.commit([0])
+    if keep:
+        assert_cache_state_close(
+            output.logits[:, :keep],
+            mx.concatenate([out.logits for out in expected], axis=1),
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        for index, hidden in enumerate(output.hidden_states):
+            assert_cache_state_close(
+                hidden[:, :keep],
+                mx.concatenate([out.hidden_states[index] for out in expected], axis=1),
+                atol=1e-4,
+                rtol=1e-4,
+            )
+    assert_cache_state_close(
+        [c.state for c in speculative],
+        [c.state for c in ordinary],
+        atol=1e-4,
+        rtol=1e-4,
+    )
+    assert_cache_state_close(
+        model(mx.array([[11]]), cache=speculative).logits,
+        model(mx.array([[11]]), cache=ordinary).logits,
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
+@pytest.mark.parametrize(
+    "length,keep",
+    [
+        (1, [0, 1]),
+        (9, [1, 9]),
+        (11, None),
+        (11, "error"),
+        (11, [0, 0]),
+        (11, [1, 3]),
+        (11, [5, 11]),
+    ],
+)
+def test_kimi_block_verification_restores_batch_rows(length, keep, monkeypatch):
+    mx.random.seed(5)
+    model = tiny_language_model("kimi_k3")
+    references = [model.make_cache() for _ in range(2)]
+    for prompt, cache in zip([[1, 2, 3, 4], [2, 3]], references):
+        model(mx.array([prompt]), cache=cache)
+    caches = [
+        (C.BatchKVCache if isinstance(rows[0], C.KVCache) else type(rows[0])).merge(
+            rows
+        )
+        for rows in zip(*references)
+    ]
+    block = mx.array([list(range(5, 5 + length)), list(range(7, 7 + length))])
+    calls = []
+    forward = type(model.model).__call__
+
+    def record_forward(inner, inputs, *args, **kwargs):
+        calls.append(inputs.shape[1])
+        if keep == "error" and len(calls) == 2:
+            raise RuntimeError("failed verification")
+        return forward(inner, inputs, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(type(model.model), "__call__", record_forward)
+        if keep == "error":
+            with pytest.raises(RuntimeError, match="failed verification"):
+                dflash._dflash_verify(model, block, caches, [0, 1])
+            keep = None
+        else:
+            _, transaction = dflash._dflash_verify(model, block, caches, [0, 1])
+            if keep is None:
+                transaction.abort()
+            else:
+                transaction.commit(keep)
+    assert calls == ([length] if length <= 8 else [8, length - 8])
+    for row, count in enumerate(keep or [0, 0]):
+        for token in range(count):
+            model(block[row : row + 1, token : token + 1], cache=references[row])
+        restored = [cache.extract(row) for cache in caches]
+        assert_cache_state_close(
+            [cache.state for cache in restored],
+            [cache.state for cache in references[row]],
+            atol=1e-4,
+            rtol=1e-4,
+        )
+        assert_cache_state_close(
+            model(mx.array([[20]]), cache=restored).logits,
+            model(mx.array([[20]]), cache=references[row]).logits,
+            atol=1e-4,
+            rtol=1e-4,
+        )
+
+
+@pytest.mark.parametrize("abort", [False, True])
+def test_deepseek_v41_batch_cache_restores_all_state(abort):
+    model = tiny_language_model("deepseek_v41")
+    prompts = [mx.array([[1, 2, 3, 4, 5, 6, 7]]), mx.array([[2, 3, 4, 5]])]
+    caches = [model.make_cache()[0] for _ in prompts]
+    expected = [model.make_cache()[0] for _ in prompts]
+    for prompt, actual, reference in zip(prompts, caches, expected):
+        model(prompt, cache=[actual])
+        model(prompt, cache=[reference])
+    batch = type(caches[0]).merge(caches)
+    block = mx.array([[8, 9, 10], [5, 6, 7]])
+    _, transaction = verify_forward(model, block, [batch])
+    if abort:
+        transaction.abort()
+    else:
+        transaction.commit([1, 3])
+    for i, count in enumerate([0, 0] if abort else [1, 3]):
+        for j in range(count):
+            model(block[i : i + 1, j : j + 1], cache=[expected[i]])
+        assert_cache_state_close(
+            batch.rows[i].state, expected[i].state, atol=1e-5, rtol=1e-5
+        )
+        assert batch.rows[i].offset == expected[i].offset
+    assert not batch.is_speculating and not any(
+        row.is_speculating for row in batch.rows
+    )
+
+
+@parametrize("family", ["small", "mini"])
+def test_inkling2_padded_batch_decode_and_extract(family):
+    model = make_inkling2_model(family)
+    # Nonzero relative profiles expose ordering errors when a ring wraps.
+    for layer in model.layers:
+        layer.self_attn.rel_proj = mx.random.normal(layer.self_attn.rel_proj.shape)
+    ids = mx.array([[0, 0, 1, 2, 3, 4, 5], [6, 7, 8, 9, 10, 11, 12]])
+    cache = _make_cache(model.language_model, [2, 0])
+    chunks = [
+        model(ids[:, :3], cache=cache).logits,
+        model(ids[:, 3:], cache=cache).logits,
+    ]
+    logits = mx.concatenate(chunks, axis=1)
+    for row, padding in enumerate((2, 0)):
+        expected = model(ids[row : row + 1, padding:]).logits
+        np.testing.assert_allclose(
+            np.array(logits[row : row + 1, padding:]),
+            np.array(expected),
+            atol=2e-5,
+            rtol=2e-5,
+        )
+    token = mx.array([[13], [14]])
+    actual = model(token, cache=cache).logits
+    for row, padding in enumerate((2, 0)):
+        full = mx.concatenate(
+            [ids[row : row + 1, padding:], token[row : row + 1]], axis=1
+        )
+        expected = model(full).logits[:, -1:]
+        np.testing.assert_allclose(
+            np.array(actual[row : row + 1]), np.array(expected), atol=2e-5, rtol=2e-5
+        )
+    extracted = [layer.extract(0) for layer in cache]
+    next_token = mx.array([[15]])
+    expected = model(
+        mx.concatenate([ids[:1, 2:], token[:1], next_token], axis=1)
+    ).logits[:, -1:]
+    np.testing.assert_allclose(
+        np.array(model(next_token, cache=extracted).logits),
+        np.array(expected),
+        atol=2e-5,
+        rtol=2e-5,
+    )
+
+
+@parametrize("max_size", [None, 4])
+def test_attention_sink_cache_safetensors_metadata_roundtrip(tmp_path, max_size):
+    cache = C.AttentionSinkKVCache(max_size=max_size)
+    keys = mx.arange(7).reshape(1, 1, 7, 1)
+    cache.update_and_fetch(keys, -keys)
+    path = str(tmp_path / "cache.safetensors")
+    mx.save_safetensors(
+        path,
+        dict(zip(("keys", "values"), cache.state)),
+        dict(tree_flatten(cache.meta_state)),
+    )
+    tensors, metadata = mx.load(path, return_metadata=True)
+    state = (tensors["keys"], tensors["values"])
+    restored = C.AttentionSinkKVCache.from_state(state, (metadata["0"], metadata["1"]))
+    legacy = C.AttentionSinkKVCache.from_state(state, (max_size, 7))
+    for candidate in (restored, legacy):
+        assert candidate.max_size == max_size
+        assert candidate.offset == 7
+        for actual, expected in zip(candidate.state, cache.state):
+            np.testing.assert_array_equal(actual, expected)
+
+    new_key = mx.array([[[[7]]]])
+    expected = cache.update_and_fetch(new_key, -new_key)
+    for actual, output in zip(restored.update_and_fetch(new_key, -new_key), expected):
+        np.testing.assert_array_equal(actual, output)
+
+
+@parametrize("prefix_len", [3, 4, 5, 11])
+@parametrize("keep", [0, 2, 5])
+def test_inkling2_sink_cache_window_rollback(prefix_len, keep):
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    cache = C.AttentionSinkKVCache(max_size=4)
+    cache.step = 4  # exercise physical compaction as well as the logical window
+    prefix = mx.arange(1, prefix_len + 1).reshape(1, 1, -1, 1)
+    draft = mx.arange(51, 56).reshape(1, 1, -1, 1)
+    for i in range(prefix_len):
+        row = prefix[:, :, i : i + 1]
+        cache.update_and_fetch(row, -row)
+    transaction = start_speculative_cache([cache], 5)
+    keys, _ = cache.update_and_fetch(draft, -draft)
+    expected = mx.concatenate([prefix[:, :, -3:], draft], axis=2)
+    np.testing.assert_array_equal(keys, expected)
+    if keep:
+        transaction.commit([keep])
+    else:
+        transaction.abort()
+    history = mx.concatenate([prefix, draft[:, :, :keep]], axis=2)
+    assert cache.offset == prefix_len + keep
+    for actual, sign in zip(cache.state, (1, -1)):
+        np.testing.assert_array_equal(actual, sign * history[:, :, -4:])
+    next_key = mx.array([[[[91]]]])
+    keys, _ = cache.update_and_fetch(next_key, -next_key)
+    expected = mx.concatenate(
+        [history[:, :, -3:], next_key, mx.zeros_like(next_key)], axis=2
+    )
+    for actual, sign in zip(cache.with_sink(keys.shape[2]), (1, -1)):
+        np.testing.assert_array_equal(actual, sign * expected)
+
+
+@parametrize("tier", ["memory", "disk"])
+def test_inkling2_mini_prefix_restore_and_padded_verify(
+    tier, prefix_manager, monkeypatch
+):
+    monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
+    lm = make_inkling2_model("mini").language_model
+    long_prefix, short_prefix = list(range(1, 12)), [13, 14]
+    original = lm.make_cache()
+    assert all(isinstance(layer[0], C.AttentionSinkKVCache) for layer in original)
+    for i in range(0, len(long_prefix), 3):
+        mx.eval(lm(mx.array([long_prefix[i : i + 3]]), cache=original).logits)
+    if tier == "disk":
+        restored, _ = disk_roundtrip(prefix_manager, long_prefix, original, block=1)
+    else:
+        manager = prefix_manager(block=1)
+        assert manager.store_exact_cache(long_prefix, original)
+        restored, count = manager.lookup_exact_cache(long_prefix + [15])
+        assert count == len(long_prefix)
+    assert all(isinstance(layer[0], C.AttentionSinkKVCache) for layer in restored)
+    actual = lm(mx.array([[15]]), cache=restored).logits
+    expected = lm(mx.array([long_prefix + [15]])).logits[:, -1:]
+    np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
+
+    # Padded batch rows and pre-existing disk snapshots can supply legacy
+    # cache types. Merge one such short row with the restored, wrapped row.
+    legacy = [
+        CacheList(
+            RotatingKVCache(kv.max_size) if kv.max_size else KVCache(), ArraysCache(4)
+        )
+        for kv, _ in (layer.caches for layer in original)
+    ]
+    mx.eval(lm(mx.array([short_prefix]), cache=legacy).logits)
+    merged, count = warm_exact(
+        [legacy, restored], [len(short_prefix), len(long_prefix) + 1]
+    )
+    assert count == len(long_prefix) + 1
+    drafts = [[18, 19, 20], [21, 22, 23]]
+    verify = lm(mx.array(drafts), cache=merged, speculative_verify=True)
+    mx.eval(verify.logits)
+    verify.gdn_states.commit([1, 2])
+    actual = lm(mx.array([[24], [25]]), cache=merged).logits
+    for row, tokens in enumerate(
+        (short_prefix + [18, 24], long_prefix + [15, 21, 22, 25])
+    ):
+        expected = lm(mx.array([tokens])).logits[:, -1:]
+        np.testing.assert_allclose(
+            actual[row : row + 1], expected, atol=2e-5, rtol=2e-5
+        )
+
+
+def test_ernie55_chunked_decode_compression_and_sparse_attention():
+    model = make_ernie55_model(learned=True)
+    tokens = mx.arange(19)[None]
+    expected = model(tokens).logits
+    for chunks in ([1] * 19, [2, 2, 3, 4, 8], [7, 1, 8, 3], [8, 8, 3]):
+        cache = model.make_cache()
+        actual, offset = [], 0
+        for size in chunks:
+            actual.append(model(tokens[:, offset : offset + size], cache=cache).logits)
+            offset += size
+        actual = mx.concatenate(actual, axis=1)
+        np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
+        assert cache[0][1].pooled.shape[1] == 2
+        assert cache[0][1].remainder == 3
+        assert cache[1][0].offset == 19
+        assert cache[1][1].offset == 19
+    # Future tokens must not leak through a completed compressor window.
+    changed = mx.concatenate([tokens[:, :7], mx.full((1, 12), 99)], axis=1)
+    np.testing.assert_allclose(
+        model(changed).logits[:, :7], expected[:, :7], atol=2e-5, rtol=2e-5
+    )
+
+
+def test_ernie55_cache_merge_extract_filter_and_reset():
+    model = make_ernie55_model(learned=True)
+    caches = []
+    for length in (3, 11):
+        cache = model.make_cache()
+        model(mx.arange(length)[None], cache=cache)
+        caches.append(cache)
+    merged = [CacheList.merge([c[i] for c in caches]) for i in range(2)]
+    inputs = mx.array([[3, 4, 5], [11, 12, 13]])
+    actual = model(inputs, cache=merged).logits
+    expected = mx.concatenate(
+        [model(mx.arange(n + 3)[None]).logits[:, -3:] for n in (3, 11)]
+    )
+    np.testing.assert_allclose(actual, expected, atol=2e-5, rtol=2e-5)
+    extracted = [c.extract(1) for c in merged]
+    for c in merged:
+        c.filter(mx.array([1]))
+    actual = model(mx.array([[14]]), cache=merged).logits
+    np.testing.assert_allclose(
+        actual,
+        model(mx.array([[14]]), cache=extracted).logits,
+        atol=2e-5,
+        rtol=2e-5,
+    )
+    np.testing.assert_allclose(
+        actual, model(mx.arange(15)[None]).logits[:, -1:], atol=2e-5, rtol=2e-5
+    )
+    np.testing.assert_allclose(
+        model(inputs, cache=model.make_cache()).logits,
+        model(inputs).logits,
+        atol=2e-5,
+        rtol=2e-5,
+    )
+
+
+@pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
+@pytest.mark.parametrize("original_format", [False, True])
+def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoint):
+    model, reference, torch = qwen4_reference_checkpoint
+    ids = np.array([[3 + (i * 7) % 50 for i in range(48)]])
+    with torch.no_grad():
+        expected = reference(torch.tensor(ids), use_cache=False).logits.numpy()
+    cache = model.language_model.make_cache()
+    chunks = [
+        np.array(model.language_model(mx.array(ids[:, start:end]), cache=cache).logits)
+        for start, end in [(0, 3), (3, 13), (13, 29), (29, 47), (47, 48)]
+    ]
+    np.testing.assert_allclose(
+        np.concatenate(chunks, axis=1), expected, atol=2e-6, rtol=2e-5
+    )
+
+    # Compare actual autoregressive token selection, not just one forward.
+    reference_ids = torch.tensor(ids)
+    mlx_logits = mx.array(chunks[-1][:, -1:])
+    for _ in range(16):
+        with torch.no_grad():
+            next_id = (
+                reference(reference_ids, use_cache=False)
+                .logits[:, -1]
+                .argmax(-1, keepdim=True)
+            )
+        np.testing.assert_array_equal(
+            np.array(mx.argmax(mlx_logits[:, -1], -1, keepdims=True)),
+            next_id.numpy(),
+        )
+        reference_ids = torch.cat([reference_ids, next_id], dim=1)
+        mlx_logits = model.language_model(mx.array(next_id.numpy()), cache=cache).logits

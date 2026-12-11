@@ -33,6 +33,16 @@ def _pixel_kwargs(config):
 
 
 class Lfm3VlVideoProcessor(Qwen3VLVideoProcessor):
+    sample_frames_in_loader = True
+
+    def sample_frames(self, metadata, fps=None, max_frames=None):
+        """The reference rule: odd counts are kept and padded later by repeating
+        the last frame, rather than floored to the temporal patch size."""
+        total = metadata.total_num_frames
+        count = int(total / metadata.fps * (fps or self.fps))
+        count = min(max(count, self.min_frames), max_frames or self.max_frames, total)
+        return np.linspace(0, total - 1, count).round().astype(int)
+
     def _process_one(self, video):
         t, channels, height, width = video.shape
         p, m, temporal = self.patch_size, self.merge_size, self.temporal_patch_size
@@ -136,6 +146,11 @@ class Lfm3VlProcessor(Qwen2VLProcessor):
             )
         return expanded
 
+    @staticmethod
+    def group_seconds(groups, fps):
+        # as the reference: per-frame seconds first, so x.x5 rounds the same way
+        return (groups[:, 0] / fps + groups[:, -1] / fps) / 2
+
     def __call__(
         self,
         text=None,
@@ -149,7 +164,13 @@ class Lfm3VlProcessor(Qwen2VLProcessor):
     ):
         text = [text] if isinstance(text, str) else list(text or [])
         image_kwargs = dict(kwargs.pop("images_kwargs", {}))
-        for key in ("min_pixels", "max_pixels", "resized_height", "resized_width"):
+        for key in (
+            "size",
+            "min_pixels",
+            "max_pixels",
+            "resized_height",
+            "resized_width",
+        ):
             if key in kwargs:
                 image_kwargs[key] = kwargs.pop(key)
         if "size" in image_kwargs:
@@ -157,13 +178,16 @@ class Lfm3VlProcessor(Qwen2VLProcessor):
         data = {}
         if images is not None:
             data.update(self.image_processor(images=images, **image_kwargs))
-            counts = (
-                data["image_grid_thw"].prod(axis=-1)
-                // self.image_processor.merge_size**2
-            )
-            text = self._expand(
-                text, self.image_token, [self.image_token * int(n) for n in counts]
-            )
+            if text:
+                counts = (
+                    data["image_grid_thw"].prod(axis=-1)
+                    // self.image_processor.merge_size**2
+                )
+                text = self._expand(
+                    text,
+                    self.image_token,
+                    [self.image_token * int(n) for n in counts],
+                )
         video_kwargs = dict(kwargs.pop("videos_kwargs", {}))
         metadata = video_metadata or video_kwargs.pop("video_metadata", None)
         if kwargs.pop("do_sample_frames", video_kwargs.get("do_sample_frames", False)):
@@ -199,6 +223,8 @@ class Lfm3VlProcessor(Qwen2VLProcessor):
                     if isinstance(meta, dict)
                     else (meta.fps or 24.0)
                 )
+                # as the reference: drops float noise (torchcodec's 30.000000000000004)
+                fps = round(fps, 6)
                 indices = (
                     meta.get("frames_indices")
                     if isinstance(meta, dict)
@@ -215,7 +241,9 @@ class Lfm3VlProcessor(Qwen2VLProcessor):
                     )
                 group = self.video_processor.temporal_patch_size
                 indices.extend([indices[-1]] * (-len(indices) % group))
-                timestamps = np.asarray(indices).reshape(-1, group).mean(axis=1) / fps
+                timestamps = self.group_seconds(
+                    np.asarray(indices).reshape(-1, group), fps
+                )
                 if len(timestamps) != t:
                     raise ValueError(
                         "Video timestamps do not match the processed frame groups"
@@ -229,18 +257,20 @@ class Lfm3VlProcessor(Qwen2VLProcessor):
                         for timestamp in timestamps
                     )
                 )
-            text = self._expand(text, self.video_token, replacements)
+            if text:
+                text = self._expand(text, self.video_token, replacements)
         return_tensors = kwargs.pop("return_tensors", "mlx")
         kwargs.pop("return_mm_token_type_ids", None)
         kwargs.setdefault("return_token_type_ids", False)
-        data.update(
-            self.tokenizer(
-                text,
-                add_special_tokens=add_special_tokens,
-                padding_side=padding_side,
-                **kwargs,
+        if text:
+            data.update(
+                self.tokenizer(
+                    text,
+                    add_special_tokens=add_special_tokens,
+                    padding_side=padding_side,
+                    **kwargs,
+                )
             )
-        )
         if return_tensors == "mlx":
             return BatchFeature(data=to_mlx(data))
         return BatchFeature(data=data, tensor_type=return_tensors)

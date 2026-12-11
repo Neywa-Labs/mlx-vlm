@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import copy
+import gc
 import json
 import logging
 import math
@@ -13,6 +14,8 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
+import weakref
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
@@ -20,10 +23,12 @@ from functools import partial
 from itertools import count
 from pathlib import Path
 from queue import Queue
-from threading import Event, Lock, Thread, Timer
+from threading import Event, Lock, Thread, Timer, get_ident
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, Mock, patch
+from urllib.request import Request, urlopen
 
+import anyio
 import httpx2
 import mlx.core as mx
 import numpy as np
@@ -39,13 +44,16 @@ import mlx_vlm.server as server
 import mlx_vlm.server.anthropic as anthropic
 import mlx_vlm.server.audio as server_audio
 import mlx_vlm.server.cli as cli
+import mlx_vlm.server.embeddings as embeddings
 import mlx_vlm.server.generation as generation
 import mlx_vlm.server.openai as openai
 import mlx_vlm.server.reranking as reranking
-from mlx_vlm import apc
+import mlx_vlm.server.sessions as sessions
+from mlx_vlm import apc, sample_utils
 from mlx_vlm.apc import hash_image_payload
 from mlx_vlm.generate import GenerationResult
 from mlx_vlm.generate.image import ImageGenerationResult
+from mlx_vlm.load_progress import ModelLoadCancelled
 from mlx_vlm.models.cache import KVCache
 from mlx_vlm.models.gpt_oss.processing_gpt_oss import (
     HARMONY_RESPONSE_TEMPLATE,
@@ -54,17 +62,149 @@ from mlx_vlm.models.gpt_oss.processing_gpt_oss import (
 from mlx_vlm.prompt_utils import apply_chat_template
 from mlx_vlm.server import GenerationArguments as Args
 from mlx_vlm.server import ResponseGenerator as Generator
-from mlx_vlm.server import compaction, realtime
-from mlx_vlm.server.model_discovery import discover_models, is_model_directory
+from mlx_vlm.server import compaction, continuation, realtime
+from mlx_vlm.server.audio_speaker_sessions import LiveDiarization, LiveOptions
+from mlx_vlm.server.model_discovery import (
+    discover_models,
+    is_model_directory,
+    model_reasoning_efforts,
+)
 from mlx_vlm.server.responses_state import (
     ToolCallStreamState,
     _response_items_to_chat,
     strip_protocol_markers,
 )
 from mlx_vlm.server.runtime_config import RuntimeConfig
-from mlx_vlm.tests.test_processors import MINICPM_MULTICALL
+from mlx_vlm.tests.test_processors import (
+    MINICPM_MULTICALL,
+    _make_processor,
+    fast_tokenizer,
+)
 from mlx_vlm.tokenizer_utils import SPMStreamingDetokenizer, _ServerTokenStreamer
 from mlx_vlm.tools import load_tool_module, process_tool_calls
+
+
+@pytest.mark.parametrize("model_type", ["gemma3", "gemma3n"])
+@pytest.mark.parametrize("with_image", [False, True], ids=["text", "image"])
+@pytest.mark.parametrize("template_owner", ["tokenizer", "processor", None])
+def test_gemma_preprocessing_adds_bos_once(model_type, with_image, template_owner):
+    from tokenizers.processors import TemplateProcessing
+
+    processor = _make_processor(model_type)
+    tokenizer = fast_tokenizer(
+        ("[UNK]", "[PAD]", "<bos>", "hello", "<boi>", "<image>", "<eoi>"),
+        bos_token="<bos>",
+        additional_special_tokens=["<boi>", "<image>", "<eoi>"],
+    )
+    tokenizer.backend_tokenizer.post_processor = TemplateProcessing(
+        single="<bos> $A", special_tokens=[("<bos>", tokenizer.bos_token_id)]
+    )
+    processor.tokenizer = tokenizer
+    processor.image_token_id = tokenizer.convert_tokens_to_ids(processor.image_token)
+    processor.chat_template = None
+    prompt = "hello"
+    images = None
+    if with_image:
+        marker = (
+            processor.boi_token if model_type == "gemma3" else processor.image_token
+        )
+        prompt = f"{marker} {prompt}"
+        images = [Image.new("RGB", (16, 16))]
+    if template_owner is not None:
+        template = "{{ bos_token }}{{ messages[0]['content'] }}"
+        owner = tokenizer if template_owner == "tokenizer" else processor
+        owner.chat_template = template
+        prompt = tokenizer.apply_chat_template(
+            [{"role": "user", "content": prompt}],
+            chat_template=template,
+            tokenize=False,
+        )
+
+    generator = Generator.__new__(Generator)
+    generator.model = NS(config=NS(model_type=model_type))
+    generator.processor = processor
+    inputs = generator._cpu_preprocess(prompt, images=images)
+
+    ids = inputs["input_ids"][0].tolist()
+    assert ids[0] == tokenizer.bos_token_id
+    assert ids.count(tokenizer.bos_token_id) == 1
+    if with_image:
+        assert ids.count(processor.image_token_id) == processor.image_seq_length
+    expected = processor(
+        text=prompt,
+        images=images,
+        padding=True,
+        add_special_tokens=template_owner is None,
+    )
+    for key in ("input_ids", "attention_mask"):
+        np.testing.assert_array_equal(inputs[key], expected[key])
+
+
+@pytest.mark.parametrize("interval", ["0", "0.001"])
+@pytest.mark.parametrize("fail", [False, True])
+def test_stream_keepalives_preserve_output(monkeypatch, interval, fail):
+    monkeypatch.setenv("MLX_VLM_STREAM_KEEPALIVE_INTERVAL", interval)
+
+    async def check():
+        calls, chunks = [], []
+
+        async def source():
+            calls.append("start")
+            try:
+                await asyncio.sleep(0.02)
+                yield 'data: {"content":"OK"}\n\n'
+                if fail:
+                    raise RuntimeError("generation failed")
+                yield "data: [DONE]\n\n"
+            finally:
+                calls.append("closed")
+
+        async def consume():
+            async for chunk in openai._with_keepalives(source()):
+                chunks.append(chunk)
+
+        if fail:
+            with pytest.raises(RuntimeError, match="generation failed"):
+                await consume()
+        else:
+            await consume()
+        expected = ['data: {"content":"OK"}\n\n']
+        if not fail:
+            expected.append("data: [DONE]\n\n")
+        assert [chunk for chunk in chunks if not chunk.startswith(":")] == expected
+        assert (": keepalive\n\n" in chunks) == (interval != "0")
+        assert calls == ["start", "closed"]
+
+    asyncio.run(check())
+
+
+def test_stream_keepalives_close_on_disconnect(monkeypatch):
+    monkeypatch.setenv("MLX_VLM_STREAM_KEEPALIVE_INTERVAL", "0.001")
+
+    async def check():
+        started, closed = asyncio.Event(), asyncio.Event()
+
+        async def source():
+            try:
+                started.set()
+                await asyncio.Event().wait()
+                yield "unreachable"
+            finally:
+                await asyncio.sleep(0)
+                closed.set()
+
+        async def consume():
+            async for _ in openai._with_keepalives(source()):
+                pass
+
+        async with anyio.create_task_group() as group:
+            group.start_soon(consume)
+            await started.wait()
+            group.cancel_scope.cancel()
+        assert closed.is_set()
+        assert len(asyncio.all_tasks()) == 1
+
+    asyncio.run(check())
 
 
 def test_cancellation_is_acknowledged_only_after_removal():
@@ -135,29 +275,82 @@ _MUSE_RESPONSE_TEMPLATE = {
 }
 
 
-class _MuseResponseTemplateTokenizer:
-    response_template = _MUSE_RESPONSE_TEMPLATE
+class _ResponseTemplateTokenizer:
+    def __init__(self, template):
+        self.response_template = copy.deepcopy(template)
 
-    def parse_response(self, response, prefix=None):
-        return parse_response(response, self.response_template, prefix=prefix)
+    def parse_response(self, response, schema=None, *, prefix=None, tools=None):
+        return parse_response(
+            response, schema or self.response_template, prefix=prefix, tools=tools
+        )
 
-    def get_response_parser(self, prefix=None):
-        return ResponseParser(self.response_template, prefix=prefix)
+    def get_response_parser(self, response_template=None, *, prefix=None, tools=None):
+        return ResponseParser(
+            response_template or self.response_template, prefix=prefix, tools=tools
+        )
 
 
-class _HarmonyResponseTemplateTokenizer:
-    response_template = HARMONY_RESPONSE_TEMPLATE
+# The response template shipped in Inkling 2's tokenizer_config.json.
+_INKLING_HEADER = r"(?:<\|message_model\|>[^<]*)?"
+_INKLING_RESPONSE_TEMPLATE = {
+    "defaults": {"role": "assistant"},
+    "start_anchor_pattern": r"<\|end_message\|>|<\|content_model_end_sampling\|>",
+    "fields": {
+        "reasoning_content": {
+            "open_pattern": _INKLING_HEADER + r"<\|content_thinking\|>",
+            "close": "<|end_message|>",
+            "repeats": True,
+            "join": "",
+            "content": "text",
+            "content_args": {"strip": False},
+        },
+        "content": {
+            "open_pattern": _INKLING_HEADER
+            + r"<\|content_(?:text|tool_error|invoke_tool_text)\|>",
+            "close": "<|end_message|>",
+            "repeats": True,
+            "join": "",
+            "content": "text",
+            "content_args": {"strip": False},
+        },
+        "tool_calls": {
+            "open_pattern": _INKLING_HEADER + r"<\|content_invoke_tool_json\|>",
+            "close": "<|end_message|>",
+            "repeats": True,
+            "content": "json",
+            "transform": {
+                "type": "function",
+                "function": {"name": "{content.name}", "arguments": "{content.args}"},
+            },
+        },
+    },
+}
 
-    def parse_response(self, response, prefix=None):
-        return parse_response(response, self.response_template, prefix=prefix)
 
-    def get_response_parser(self, prefix=None):
-        return ResponseParser(self.response_template, prefix=prefix)
+def _inkling_processor(template=_INKLING_RESPONSE_TEMPLATE, **attributes):
+    from mlx_vlm.models.inkling2.processing_inkling2 import (
+        Inkling2Processor,
+        _Inkling2Tokenizer,
+    )
+
+    processor = Inkling2Processor.__new__(Inkling2Processor)
+    processor.tokenizer = _Inkling2Tokenizer(_ResponseTemplateTokenizer(template))
+    for name, value in attributes.items():
+        setattr(processor, name, value)
+    return processor
+
+
+def _template_processor(template):
+    if template is _INKLING_RESPONSE_TEMPLATE:
+        return _inkling_processor(template)
+    return NS(tokenizer=_ResponseTemplateTokenizer(template))
 
 
 def _harmony_processor():
     """A processor prepared exactly as the gpt-oss loader prepares it."""
-    return _attach_harmony_template(NS(tokenizer=_HarmonyResponseTemplateTokenizer()))
+    return _attach_harmony_template(
+        NS(tokenizer=_ResponseTemplateTokenizer(HARMONY_RESPONSE_TEMPLATE))
+    )
 
 
 def _msg(content="Hello", role="user", **extra):
@@ -235,6 +428,24 @@ def _streaming(chunks, prompt_tokens=3):
     )
 
 
+def _resumable_streaming(chunks, prompt_tokens=3):
+    def generate(*args, session=None, **kwargs):
+        context = server.GenerationContext(uid=1, prompt_tokens=prompt_tokens)
+        if session is None:
+            return context, iter(chunks)
+        session.context = context
+        for chunk in chunks:
+            session.put(chunk)
+        session.put(None)
+        return context, session.reader()
+
+    return NS(
+        tokenizer=NS(decode=lambda tokens: ""),
+        validate_context_budget=MagicMock(),
+        generate=MagicMock(side_effect=generate),
+    )
+
+
 def _tool(name="get_weather", api="chat"):
     if api == "messages":
         return dict(
@@ -249,6 +460,12 @@ _JSON_TOOLS = NS(
     tool_call_start="<tool_call>",
     tool_call_end="</tool_call>",
     parse_tool_call=lambda call, tools: json.loads(call),
+)
+_INKLING_CALL = (
+    "<|message_model|><|content_thinking|>I need the weather tool.<|end_message|>"
+    "<|message_model|><|content_text|>Checking.<|end_message|>"
+    "<|message_model|>get_weather<|content_invoke_tool_json|>"
+    '{"name":"get_weather","args":{"city":"Warsaw"}}<|end_message|>'
 )
 _MUSE_CALL = (
     "to=self<|message|>I need the weather tool.<|eom|>"
@@ -320,8 +537,984 @@ def _chat_events(response, reason):
     return choices, usage, finish
 
 
+def _chat_tool_result(
+    response, stream, finish_reason="tool_calls", *, expected_partial=None
+):
+    assert response.status_code == 200, response.text
+    if stream:
+        choices = [
+            event["choices"][0] for event in _data(response) if event.get("choices")
+        ]
+        deltas = [choice["delta"] for choice in choices]
+        message = {
+            field: _joined(deltas, field) for field in ("content", "reasoning_content")
+        }
+        functions = {}
+        for delta in deltas:
+            for call in delta.get("tool_calls") or []:
+                function = functions.setdefault(
+                    call["index"], {"name": "", "arguments": ""}
+                )
+                for field in function:
+                    function[field] += call["function"].get(field, "")
+        assert list(functions) == list(range(len(functions)))
+        functions = list(functions.values())
+        finishes = [
+            choice["finish_reason"] for choice in choices if choice.get("finish_reason")
+        ]
+    else:
+        choice = response.json()["choices"][0]
+        message = choice["message"]
+        functions = [call["function"] for call in message["tool_calls"]]
+        finishes = [choice["finish_reason"]]
+    if expected_partial is not None:
+        assert functions.pop() == expected_partial
+    assert finishes == [finish_reason]
+    return NS(
+        content=message.get("content") or "",
+        reasoning_content=message.get("reasoning_content") or "",
+        calls=[
+            (function["name"], json.loads(function["arguments"]))
+            for function in functions
+        ],
+    )
+
+
 def _assert_fields(actual, **expected):
     assert {key: actual[key] for key in expected} == expected
+
+
+@pytest.fixture
+def session_clock(monkeypatch):
+    clock = NS(now=100.0)
+    monkeypatch.setattr(
+        sessions,
+        "time",
+        NS(perf_counter=lambda: clock.now, monotonic=time.monotonic),
+    )
+    return clock
+
+
+class TestInferenceSession:
+    def test_decode_metrics_exclude_pauses_replay_and_peer_work(self, session_clock):
+        session = sessions.InferenceSession()
+
+        def emit(count, duration, finish=None):
+            with session.generating():
+                session_clock.now += duration
+                session.put(_token("text", token_count=count, finish_reason=finish))
+
+        emit(2, 20)  # Prefill and the first block are outside decode timing.
+        emit(3, 0.3)  # Produced ahead of the client's acknowledged first block.
+        first = session.reader()
+        assert next(first).decode_progress.rate is None
+        first.close()
+        session_clock.now += 120  # User pause, including work for another request.
+        resumed = session.reader(1, session.claim())
+        metrics = generation.GenerationMetrics()
+        assert metrics.record_chunk(next(resumed)) == pytest.approx(10)
+        assert metrics.rate == pytest.approx(10)
+        session_clock.now += 30  # Reading/replaying does not consume GPU time.
+        emit(1, 0.1)
+        assert metrics.record_chunk(next(resumed)) == pytest.approx(10)
+        resumed.close()
+        session_clock.now += 60
+        resumed = session.reader(3, session.claim())
+        emit(0, 0.5, "stop")  # Text finalization cannot inflate the token count.
+        assert metrics.record_chunk(next(resumed)) is None
+        assert metrics.generated_tokens == 6
+        assert metrics.rate == pytest.approx(10)
+        assert metrics.decode_progress.elapsed == pytest.approx(0.4)
+
+    def test_stop_during_a_step_counts_its_remaining_work(self, session_clock):
+        session = sessions.InferenceSession()
+        with session.generating():
+            session_clock.now += 20
+            session.put(_token("first"))
+        with session.generating():
+            session_clock.now += 0.04
+            session.pause(0)
+            session_clock.now += 0.06
+            session.put(_token("in flight"))
+        session_clock.now += 300
+        token = next(session.reader(1, session.claim()))
+        assert token.decode_progress.elapsed == pytest.approx(0.1)
+        assert token.decode_progress.rate == pytest.approx(10)
+
+    def test_server_ahead_output_is_replayed_before_new_tokens(self):
+        session = continuation.InferenceSession()
+        first = session.reader()
+        for text in ("one", "two", "three", "four"):
+            session.put(_token(text))
+        assert next(first).text == "one"
+        assert next(first).text == "two"
+        first.close()
+        lease = session.claim()
+        resumed = session.reader(2, lease)
+        assert next(resumed).text == "three"
+        assert next(resumed).text == "four"
+        session.put(_token("five", finish_reason="stop"))
+        assert [token.text for token in resumed] == ["five"]
+
+    def test_late_close_and_blocked_reader_cannot_pause_new_lease(self):
+        session = continuation.InferenceSession()
+        first = session.reader()
+        with ThreadPoolExecutor() as pool:
+            pending = pool.submit(lambda: list(first))
+            lease = session.claim()
+            first.close()
+            assert pending.result(timeout=2) == []
+        assert not session.paused
+        session.put(_token("next", finish_reason="stop"))
+        assert [t.text for t in session.reader(0, lease)] == ["next"]
+
+    @pytest.mark.parametrize("cause", ["expired", "evicted", "unloaded"])
+    def test_unavailable_state_fails_instead_of_regenerating(self, cause):
+        session = continuation.InferenceSession(ttl=1)
+        session.pause(0)
+        if cause == "expired":
+            session.touched -= 2
+        elif cause == "evicted":
+            session.dispose()
+        else:
+            session.owner = NS(_stop=True)
+        with pytest.raises(ValueError):
+            session.claim()
+
+    def test_paused_row_releases_slot_and_resume_obeys_capacity(self):
+        worker = Generator.__new__(Generator)
+        paused, peer = sessions.InferenceSession(), sessions.InferenceSession()
+        paused.pause(0)
+        snapshot = NS(prompt_cache=[])
+        engine = NS(
+            suspend=Mock(return_value=snapshot),
+            resume=Mock(),
+            remove=Mock(),
+            apc_manager=None,
+        )
+        active = {10: {"rqueue": paused}, 11: {"rqueue": peer}}
+        groups, suspended = {"same-settings": (engine, active)}, {}
+        worker._schedule_continuations(groups, suspended, 1)
+        assert list(active) == [11]
+        assert suspended[paused][1] is snapshot
+        engine.suspend.assert_called_once_with(10)
+        paused.claim()
+        worker._schedule_continuations(groups, suspended, 1)
+        engine.resume.assert_not_called()
+        assert paused in suspended
+        active.pop(11)
+        worker._schedule_continuations(groups, suspended, 1)
+        engine.resume.assert_called_once_with(snapshot)
+        assert list(active) == [10] and not suspended
+
+    def test_cache_budget_evicts_oldest_paused_row(self, monkeypatch):
+        monkeypatch.setenv("MLX_VLM_CONTINUATION_CACHE_BYTES", "16")
+        worker = Generator.__new__(Generator)
+        old, new = sessions.InferenceSession(), sessions.InferenceSession()
+        old.pause(0)
+        new.pause(0)
+        states = [NS(prompt_cache=[mx.zeros((4,))]) for _ in range(2)]
+        engine = NS(suspend=Mock(side_effect=states), resume=Mock(), remove=Mock())
+        active = {1: {"rqueue": old}, 2: {"rqueue": new}}
+        groups, suspended = {0: (engine, active)}, {}
+        worker._schedule_continuations(groups, suspended, 4)
+        assert old not in suspended and new in suspended
+        assert not active
+        with pytest.raises(ValueError, match="evicted"):
+            old.claim()
+        assert new.error is None
+
+    def test_resume_waits_for_apc_memory_admission(self):
+        worker = Generator.__new__(Generator)
+        session = sessions.InferenceSession()
+        manager = NS(_make_room=Mock(return_value=False))
+        engine = NS(
+            apc_manager=manager,
+            resume=Mock(),
+            _generation_batch=NS(prompt_cache=[mx.zeros((4,))]),
+        )
+        snapshot = NS(prompt_cache=[mx.zeros((4,))])
+        groups = {0: (engine, {})}
+        suspended = {session: (0, snapshot, 1, {"rqueue": session})}
+        worker._schedule_continuations(groups, suspended, 4)
+        engine.resume.assert_not_called()
+        manager._make_room.assert_called_once_with(32)
+        manager._make_room.return_value = True
+        worker._schedule_continuations(groups, suspended, 4)
+        engine.resume.assert_called_once_with(snapshot)
+
+    def test_compatible_resumable_and_regular_requests_share_group(self):
+        worker = Generator.__new__(Generator)
+        worker.draft_model = None
+        first = NS(
+            args=Args(temperature=0.7, seed=91), session=sessions.InferenceSession()
+        )
+        second = NS(args=Args(temperature=0.7, seed=91), session=None)
+        assert worker._batch_key(first) == worker._batch_key(second)
+        second.args.seed = 92
+        assert worker._batch_key(first) != worker._batch_key(second)
+
+    @pytest.mark.parametrize(
+        "kind,shared", [("dflash", True), ("mtp", True), ("eagle3", False)]
+    )
+    def test_speculative_resumable_group_requires_row_restore(self, kind, shared):
+        worker = Generator.__new__(Generator)
+        worker.draft_model, worker.draft_kind = object(), kind
+        first = NS(args=Args(temperature=0.7), session=sessions.InferenceSession())
+        second = NS(args=Args(temperature=0.7), session=sessions.InferenceSession())
+        assert (worker._batch_key(first) == worker._batch_key(second)) == shared
+
+    def test_standard_sampling_positions_survive_other_random_draws(self):
+        sampler = Generator.__new__(Generator)._make_sampler(
+            Args(temperature=0.7, seed=91)
+        )
+        logits = mx.array([[0.4, 0.3, 0.2, 0.1]])
+        expected = [
+            sampler.sample_target(logits, row_ids=[0], positions=[i]).item()
+            for i in range(30)
+        ]
+        actual = []
+        for i in range(30):
+            mx.random.seed(i + 1000)
+            mx.random.uniform(shape=(100,)).tolist()
+            actual.append(
+                sampler.sample_target(logits, row_ids=[0], positions=[i]).item()
+            )
+        assert actual == expected
+
+
+class TestContinuation:
+    @pytest.fixture(autouse=True)
+    def checkpoints(self, monkeypatch):
+        monkeypatch.setattr(continuation, "CHECKPOINTS", continuation.Checkpoints())
+        monkeypatch.delenv("MLX_VLM_SERVER_API_KEY", raising=False)
+
+    @pytest.mark.parametrize("api", ["chat", "responses"])
+    @pytest.mark.parametrize("ttl", [None, 0, 60, 600])
+    def test_checkpoint_advertises_server_idle_timeout(self, client, api, ttl):
+        if ttl is not None:
+            continuation.CHECKPOINTS.ttl = ttl
+        with _endpoint(
+            generator=_resumable_streaming([_token("answer", finish_reason="stop")])
+        ):
+            response = _post(client, api, stream=True, resumable=True)
+        checkpoints = [
+            e["continuation"] for e in _data(response) if "continuation" in e
+        ]
+        assert checkpoints
+        expected_ttl = 120 if ttl is None else ttl
+        assert all(c["idle_timeout_seconds"] == expected_ttl for c in checkpoints)
+
+    def test_client_timeout_metadata_does_not_change_server_retention(self):
+        record = continuation.Generation(
+            {},
+            "tenant",
+            "/responses",
+            prompt="prompt",
+            parts=["raw"],
+            session=sessions.InferenceSession(),
+        )
+        continuation.CHECKPOINTS.add(record)
+        checkpoint = continuation.StreamState(record).checkpoint()
+        checkpoint["idle_timeout_seconds"] = 10_000
+        record.touched -= continuation.CHECKPOINTS.ttl + 1
+        with pytest.raises(ValueError, match="no longer available"):
+            continuation.CHECKPOINTS.resume(checkpoint, "tenant", "/responses")
+
+    @pytest.mark.parametrize("state", ["paused", "completed", "not_started"])
+    def test_prune_releases_expired_request_text_and_decoder(self, state):
+        store = continuation.Checkpoints(ttl=10)
+        source = Mock()
+        session = None
+        if state != "not_started":
+            session = sessions.InferenceSession(source=source)
+            session.put(_token("buffered text"))
+            if state == "completed":
+                session.put(None)
+            session.pause(0)
+        record = continuation.Generation(
+            {"messages": [{"content": "saved request and media"}]},
+            "tenant",
+            "/responses",
+            prompt="rendered prompt",
+            parts=["saved text"],
+            session=session,
+        )
+        record.touched -= 11
+        reference = weakref.ref(record)
+        store.add(record)
+        del record
+        store.prune()
+        assert not store.records
+        assert reference() is None
+        if session is not None:
+            assert session.history == []
+            assert session.source is None
+            source.close.assert_called_once()
+            with pytest.raises(ValueError):
+                session.claim()
+
+    @pytest.mark.parametrize("started", [False, True])
+    def test_active_request_does_not_expire_and_release_starts_idle_timeout(
+        self, started
+    ):
+        store = continuation.Checkpoints(ttl=10)
+        session = sessions.InferenceSession() if started else None
+        record = continuation.Generation(
+            {}, "tenant", "/responses", session=session, active=True
+        )
+        store.add(record)
+        record.touched -= 100
+        store.prune()
+        assert record.id in store.records
+        if session:
+            assert session.error is None
+        store.release(record)
+        assert not record.active
+        assert time.monotonic() - record.touched < 1
+        store.prune()
+        assert record.id in store.records
+        record.touched -= 11
+        store.prune()
+        assert not store.records
+
+    def test_expiring_old_handle_preserves_active_replacement_and_retries(self):
+        store = continuation.Checkpoints(ttl=10)
+        session = sessions.InferenceSession()
+        record = continuation.Generation(
+            {}, "tenant", "/responses", prompt="prompt", parts=["raw"], session=session
+        )
+        store.add(record)
+        checkpoint = {"id": record.id, "cursor": 1, "content": 3, "reasoning": 0}
+        replacement = store.resume(checkpoint, "tenant", "/responses")
+        store.release(record)  # A late close cannot pause the replacement.
+        assert not session.paused
+        store.prune()
+        retry = store.resume(checkpoint, "tenant", "/responses")
+        store.release(replacement)
+        record.touched -= 11
+        replacement.touched -= 11
+        retry.touched -= 100  # Active even before its first output arrives.
+        store.prune()
+        assert list(store.records) == [retry.id]
+        assert session.error is None and not session.paused
+        store.release(retry)
+        retry.touched -= 11
+        store.prune()
+        assert session.error is not None
+
+    def test_cleanup_failure_does_not_prevent_other_sessions_from_closing(self, caplog):
+        store = continuation.Checkpoints(ttl=10)
+        sources = [Mock(), Mock()]
+        sources[0].close.side_effect = RuntimeError("close failed")
+        for source in sources:
+            record = continuation.Generation(
+                {},
+                "tenant",
+                "/responses",
+                session=sessions.InferenceSession(source=source),
+            )
+            record.touched -= 11
+            store.add(record)
+        store.prune()
+        assert not store.records
+        assert "Error releasing an expired inference checkpoint" in caplog.text
+        for source in sources:
+            source.close.assert_called_once()
+
+    @pytest.mark.parametrize("api", ["chat", "responses"])
+    def test_lifespan_sweeps_without_traffic_and_clears_on_shutdown(
+        self, monkeypatch, api
+    ):
+        store = continuation.CHECKPOINTS
+        store.ttl = 10
+        monkeypatch.setattr(
+            server._app_module,
+            "checkpoint_cleanup",
+            lambda: continuation.checkpoint_cleanup(interval=0.01),
+        )
+        _reset_runtime(monkeypatch, audio_queue=None, realtime_engine=None)
+        for key in list(os.environ):
+            if key.startswith("MLX_VLM_PRELOAD_"):
+                monkeypatch.delenv(key)
+        with TestClient(server.app) as client:
+            with _endpoint(
+                generator=_resumable_streaming([_token("answer", finish_reason="stop")])
+            ):
+                response = _post(client, api, stream=True, resumable=True)
+            checkpoint = _data(response)[-1]["continuation"]
+            record = store.records[checkpoint["id"]]
+            reference = weakref.ref(record)
+            session = record.session
+            disposed = Event()
+            original_dispose = session.dispose
+
+            def dispose():
+                original_dispose()
+                disposed.set()
+
+            session.dispose = dispose
+            record.touched -= store.ttl + 1
+            del record
+            # No HTTP call triggers this cleanup: the lifespan task does it.
+            assert disposed.wait(2)
+            gc.collect()
+            assert reference() is None and not store.records
+            with _endpoint() as fake:
+                expired = _post(client, api, stream=True, continuation=checkpoint)
+            assert expired.status_code == 409
+            fake.cache.assert_not_called()
+            source = Mock()
+            active = continuation.Generation(
+                {},
+                "tenant",
+                "/responses",
+                active=True,
+                session=sessions.InferenceSession(source=source),
+            )
+            store.add(active)
+        assert not store.records
+        source.close.assert_called_once()
+
+    @pytest.mark.parametrize("api", ["chat", "responses"])
+    @pytest.mark.parametrize("batched", [False, True])
+    def test_resume_keeps_cumulative_producer_timings(
+        self, client, api, batched, session_clock, monkeypatch
+    ):
+        def chunks():
+            for i, text in enumerate(("one", " two", " three")):
+                session_clock.now += 20 if i == 0 else 0.1
+                finish = "stop" if i == 2 else None
+                yield (
+                    _token(text, finish_reason=finish)
+                    if batched
+                    else _result(text, generation_tokens=i + 1, finish_reason=finish)
+                )
+
+        worker = _resumable_streaming([]) if batched else None
+        if worker:
+
+            def generate(*args, session, **kwargs):
+                context = server.GenerationContext(uid=1, prompt_tokens=8)
+                iterator = chunks()
+                for _ in range(3):
+                    with session.generating():
+                        session.put(next(iterator))
+                return context, session.reader()
+
+            worker.generate.side_effect = generate
+        monkeypatch.setattr(server.runtime, "metrics", server.ServerMetricsStore())
+        options = dict(stream=True, stream_options={"include_usage": True})
+        with _endpoint(generator=worker, chunks=chunks()):
+            original = _post(client, api, resumable=True, **options)
+            checkpoint = next(
+                e["continuation"]
+                for e in _data(original)
+                if e.get("continuation", {}).get("cursor") == 1
+            )
+            session_clock.now += 120
+            resumed = _post(client, api, continuation=checkpoint, **options)
+            # Also resume a finished cursor: replay of the parser prefix alone
+            # must restore counts and rates without measuring delivery speed.
+            terminal = _data(resumed)[-1]["continuation"]
+            finished = _post(client, api, continuation=terminal, **options)
+        for response in (original, resumed, finished):
+            event = _data(response)[-1]
+            timings = event["timings"]
+            assert timings["predicted_n"] == 3
+            assert timings["predicted_per_second"] == pytest.approx(10)
+            usage = event.get("usage") or event["response"]["usage"]
+            assert usage.get("prompt_tokens", usage.get("input_tokens")) == 8
+        latest = server.runtime.metrics.snapshot()["latest"]
+        assert latest["decode_tok_s"] == pytest.approx(10)
+        assert latest["decode_elapsed_s"] == pytest.approx(0.2)
+
+    @pytest.mark.parametrize("api", ["chat", "responses"])
+    @pytest.mark.parametrize("batched", [False, True])
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_resume_preserves_prompt_settings_and_parser_state(
+        self, client, api, batched, thinking
+    ):
+        first = "<think>why" if thinking else "first"
+        suffix = " next</think>answer" if thinking else " next"
+        chunks = [_token(first), _token(suffix, finish_reason="stop")]
+        worker = _resumable_streaming(chunks) if batched else None
+        fallback = [
+            _result(t.text, generation_tokens=i + 1) for i, t in enumerate(chunks)
+        ]
+        options = {
+            "enable_thinking": thinking,
+            "temperature": 0.3,
+            "max_tokens": 50,
+            "max_output_tokens": 50,
+            "context_management": [],
+        }
+        with _endpoint(generator=worker, chunks=fallback) as original:
+            response = _post(client, api, stream=True, resumable=True, **options)
+        if not batched:
+            assert "sampler" not in original.stream.call_args.kwargs
+        assert response.headers["X-MLX-Continuation"] == "1"
+        checkpoint = next(
+            e["continuation"]
+            for e in _data(response)
+            if e.get("continuation", {}).get("cursor") == 1
+            and e["continuation"]["reasoning" if thinking else "content"]
+        )
+        original_worker = worker
+        worker = (
+            _resumable_streaming([_token("WRONG", finish_reason="stop")])
+            if batched
+            else None
+        )
+        with _endpoint(
+            generator=worker,
+            chunks=[_result(suffix, generation_tokens=1)],
+            template="CHANGED",
+        ) as fake:
+            response = _post(
+                client,
+                api,
+                stream=True,
+                continuation=checkpoint,
+                temperature=1.9,
+                messages=[_msg("RESTART")],
+                input="RESTART",
+            )
+        events = _data(response)
+        assert not any(
+            "error" in e or e.get("type") == "response.failed" for e in events
+        )
+        fake.template.assert_not_called()
+        if worker:
+            worker.generate.assert_not_called()
+            worker.validate_context_budget.assert_not_called()
+            prompt, _, _, args, _ = original_worker.generate.call_args.args
+            assert args.temperature == 0.3 and args.max_tokens == 50
+            assert args.skip_special_tokens is False
+            assert prompt == "prompt"
+        else:
+            fake.stream.assert_not_called()
+        if api == "responses":
+            final = _completed_response(response)
+            assert final["output_text"] == ("answer" if thinking else " next")
+        else:
+            deltas = _deltas(response)
+            assert "".join(d.get("content") or "" for d in deltas) == (
+                "answer" if thinking else " next"
+            )
+            if thinking:
+                assert "".join(d.get("reasoning") or "" for d in deltas) == " next"
+                assert (
+                    "".join(d.get("reasoning_content") or "" for d in deltas) == " next"
+                )
+        final_checkpoint = events[-1]["continuation"]
+        assert final_checkpoint["id"] != checkpoint["id"]
+        assert final_checkpoint["cursor"] == 2
+        assert final_checkpoint["reasoning"] == (len("why next") if thinking else 0)
+
+    @pytest.mark.parametrize("api", ["chat", "responses"])
+    def test_partial_tool_arguments_replay_without_duplicate_prose(self, client, api):
+        prefix = 'checking<tool_call>{"name":"get_weather","arguments":{"city":"'
+        suffix = 'Warsaw"}}</tool_call>'
+        with _endpoint(
+            generator=_resumable_streaming(
+                [_token(prefix), _token(suffix, finish_reason="stop")]
+            ),
+            parser=_JSON_TOOLS,
+        ):
+            events = _data(
+                _post(client, api, stream=True, resumable=True, tools=[_tool()])
+            )
+        checkpoint = next(
+            e["continuation"]
+            for e in events
+            if e.get("continuation", {}).get("cursor") == 1
+            and e["continuation"]["content"]
+        )
+        with _endpoint(
+            generator=_resumable_streaming([_token(suffix, finish_reason="stop")]),
+            parser=_JSON_TOOLS,
+        ):
+            response = _post(client, api, stream=True, continuation=checkpoint)
+        if api == "responses":
+            result = _completed_response(response)
+            calls = [i for i in result["output"] if i["type"] == "function_call"]
+            assert result["output_text"] == ""
+            assert len(calls) == 1
+            assert json.loads(calls[0]["arguments"]) == {"city": "Warsaw"}
+        else:
+            deltas = _deltas(response)
+            assert "".join(d.get("content") or "" for d in deltas) == ""
+            arguments = "".join(
+                c["function"].get("arguments", "")
+                for d in deltas
+                for c in d.get("tool_calls") or []
+            )
+            assert json.loads(arguments) == {"city": "Warsaw"}
+
+    def test_resume_does_not_prepare_or_retokenize_saved_generation(self):
+        record = continuation.Generation({}, "tenant", "/responses", prompt="prompt")
+        state = continuation.StreamState(record, {"content": 0})
+        token = continuation.ACTIVE.set(state)
+        try:
+            with pytest.raises(RuntimeError, match="restore the retained decoder"):
+                continuation.prepare_generation("new", [], [], Args(), [])
+        finally:
+            continuation.ACTIVE.reset(token)
+
+    def test_disconnect_before_worker_dispatch_does_not_start_generation(self):
+        state = continuation.StreamState(
+            continuation.Generation({}, "tenant", "/responses")
+        )
+        state.closed = True
+        token = continuation.ACTIVE.set(state)
+        generate = Mock()
+        try:
+            with pytest.raises(RuntimeError, match="closed before generation"):
+                continuation.start_generation(generate, "prompt", args=Args())
+            generate.assert_not_called()
+            assert state.record.session.error is not None
+        finally:
+            continuation.ACTIVE.reset(token)
+
+    def test_previous_handle_can_retry_without_forking_decoder(self):
+        store = continuation.Checkpoints(capacity=2)
+        session = continuation.InferenceSession()
+        record = continuation.Generation(
+            {}, "tenant", "/responses", prompt="prompt", parts=["raw"], session=session
+        )
+        store.add(record)
+        checkpoint = {"id": record.id, "cursor": 1, "content": 3, "reasoning": 0}
+        first = store.resume(checkpoint, "tenant", "/responses")
+        second = store.resume(checkpoint, "tenant", "/responses")
+        assert first.session is second.session is session
+        assert first.lease < second.lease
+        assert session.error is None
+        store.add(continuation.Generation({}, "tenant", "/responses"))
+        assert session.error is None  # The current handle still owns the state.
+
+    def test_legacy_prefix_does_not_advance_decoder_cursor(self):
+        session = continuation.InferenceSession()
+        session.context = server.GenerationContext(uid=1, prompt_tokens=3)
+        for text in ("new", " tail"):
+            session.put(_token(text))
+        session.put(None)
+        record = continuation.Generation(
+            {},
+            "tenant",
+            "/responses",
+            prompt="prompt",
+            initial_prefix="old ",
+            parts=["new"],
+            session=session,
+        )
+        state = continuation.StreamState(record, {"content": 7, "reasoning": 0})
+        token = continuation.ACTIVE.set(state)
+        try:
+            generate = Mock(side_effect=AssertionError("must not regenerate"))
+            _, reader = continuation.start_generation(generate, "ignored")
+            assert [t.text for t in reader] == ["old new", " tail"]
+        finally:
+            continuation.ACTIVE.reset(token)
+
+    @pytest.mark.parametrize(
+        "failure",
+        ["missing", "tenant", "endpoint", "expired", "evicted", "cursor", "offset"],
+    )
+    def test_invalid_checkpoint_fails_without_generation(self, client, failure):
+        store = continuation.CHECKPOINTS
+        record = continuation.Generation(
+            {}, "tenant", "/v1/responses", prompt="prompt", parts=["raw"]
+        )
+        store.add(record)
+        checkpoint = {
+            "id": record.id,
+            "cursor": 1,
+            "content": 3,
+            "reasoning": 0,
+            "responses": True,
+        }
+        if failure == "missing":
+            checkpoint["id"] = "missing"
+        elif failure == "tenant":
+            record.tenant = "another"
+        elif failure == "endpoint":
+            record.path = "/v1/chat/completions"
+        elif failure == "expired":
+            record.touched -= store.ttl + 1
+        elif failure == "evicted":
+            store.capacity = 1
+            store.add(continuation.Generation({}, "tenant", "/v1/responses"))
+        elif failure == "cursor":
+            checkpoint["cursor"] = 2
+        else:
+            checkpoint["content"] = 4
+        with _endpoint() as fake:
+            response = client.post(
+                "/v1/responses",
+                json={"stream": True, "continuation": checkpoint},
+                headers={"X-APC-Tenant": "tenant"},
+            )
+        assert response.status_code == 409
+        fake.cache.assert_not_called()
+
+    def test_authentication_precedes_checkpoint_lookup(self, client, monkeypatch):
+        monkeypatch.setenv("MLX_VLM_SERVER_API_KEY", "secret")
+        with patch.object(continuation.CHECKPOINTS, "resume") as resume:
+            response = _post(
+                client,
+                "responses",
+                stream=True,
+                continuation={
+                    "id": "missing",
+                    "cursor": 0,
+                    "content": 0,
+                    "reasoning": 0,
+                    "responses": True,
+                },
+            )
+        assert response.status_code == 401
+        resume.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "payload",
+        [
+            {"resumable": True, "stream": False},
+            {"stream": True, "continuation": {"id": "bad", "cursor": -1}},
+            {"stream": True, "continuation": {"id": "bad", "cursor": True}},
+        ],
+    )
+    def test_options_are_validated(self, client, payload):
+        assert _post(client, "responses", **payload).status_code == 400
+
+    def test_normal_stream_has_no_continuation_state(self, client):
+        response = _stream_response(client, [_token("ordinary", finish_reason="stop")])
+        assert "X-MLX-Continuation" not in response.headers
+        assert all("continuation" not in e for e in _data(response))
+        assert not continuation.CHECKPOINTS.records
+
+
+@pytest.mark.skipif(
+    not os.environ.get("MLX_VLM_CONTINUATION_URL"),
+    reason="Set MLX_VLM_CONTINUATION_URL for real-model coverage",
+)
+class TestContinuationLive:
+    """Run against a native server with MLX_VLM_CONTINUATION_MODEL loaded."""
+
+    def stream(self, path, body, stop=None):
+        result = {"content": "", "reasoning": "", "arguments": "", "checkpoint": None}
+        request = Request(
+            os.environ["MLX_VLM_CONTINUATION_URL"] + path,
+            data=json.dumps(body).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "X-APC-Tenant": "resumption-test",
+            },
+        )
+        with urlopen(request, timeout=120) as response:
+            for line in response:
+                if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+                    continue
+                event = json.loads(line[5:])
+                assert (
+                    "error" not in event and event.get("type") != "response.failed"
+                ), event
+                if "continuation" in event:
+                    result["checkpoint"] = event["continuation"]
+                timings = event.get("timings")
+                if timings and "predicted_n" in timings:
+                    result["timings"] = timings
+                for choice in event.get("choices", []):
+                    delta = choice.get("delta", {})
+                    result["content"] += delta.get("content") or ""
+                    result["reasoning"] += (
+                        delta.get("reasoning") or delta.get("reasoning_content") or ""
+                    )
+                    for call in delta.get("tool_calls") or []:
+                        result["arguments"] += (
+                            call.get("function", {}).get("arguments") or ""
+                        )
+                kind = event.get("type")
+                if kind == "response.output_text.delta":
+                    result["content"] += event["delta"]
+                if kind == "response.reasoning_text.delta":
+                    result["reasoning"] += event["delta"]
+                if kind == "response.function_call_arguments.delta":
+                    result["arguments"] += event["delta"]
+                if stop and stop(result):
+                    assert result["checkpoint"] is not None
+                    break
+        return result
+
+    def body(self, path, thinking=False, tools=False):
+        prompt = "Write the numbers from 1 to 40 separated by commas. No other text."
+        if thinking:
+            prompt = "Find the smallest positive integer divisible by 18, 24, and 35. Explain the calculation."
+        if tools:
+            prompt = "Call record_note with exactly this text: The quick brown fox jumps over the lazy dog and then walks home."
+        body = {
+            "model": os.environ.get("MLX_VLM_CONTINUATION_MODEL", "LiquidAI/LFM3-1.7B"),
+            "stream": True,
+            "temperature": 0,
+            "enable_thinking": thinking,
+            "resumable": True,
+        }
+        body["input" if path.endswith("responses") else "messages"] = [
+            {"role": "user", "content": prompt}
+        ]
+        body["max_output_tokens" if path.endswith("responses") else "max_tokens"] = (
+            2048 if thinking else 512
+        )
+        if tools:
+            definition = {
+                "name": "record_note",
+                "description": "Record a note.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"text": {"type": "string"}},
+                    "required": ["text"],
+                },
+            }
+            body["tools"] = [
+                (
+                    {"type": "function", **definition}
+                    if path.endswith("responses")
+                    else {"type": "function", "function": definition}
+                )
+            ]
+        return body
+
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    def test_decode_rate_and_token_count_survive_pause_and_replay(self, path):
+        body = self.body(path)
+        if path.endswith("completions"):
+            body["stream_options"] = {"include_usage": True}
+        baseline = self.stream(path, body)
+        acknowledged = []
+
+        def stop(result):
+            if len(result["content"]) > 20 and not acknowledged:
+                acknowledged.append(copy.deepcopy(result))
+            # Leave some already-generated output beyond the acknowledged cursor.
+            return len(result["content"]) > 70
+
+        self.stream(path, body, stop)
+        first = acknowledged[0]
+        time.sleep(3)
+        resumed = self.stream(path, {**body, "continuation": first["checkpoint"]})
+        assert first["content"] + resumed["content"] == baseline["content"]
+        before, after = baseline["timings"], resumed["timings"]
+        print(f"{path}: before={before}, resumed={after}")
+        assert after["predicted_n"] == before["predicted_n"]
+        assert after["predicted_per_second"] > 0.6 * before["predicted_per_second"]
+        replayed = self.stream(path, {**body, "continuation": resumed["checkpoint"]})
+        assert replayed["timings"]["predicted_n"] == after["predicted_n"]
+        assert (
+            replayed["timings"]["predicted_per_second"] == after["predicted_per_second"]
+        )
+
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    @pytest.mark.parametrize("thinking", [False, True])
+    def test_repeated_stop_resume_preserves_prefix_and_task(self, path, thinking):
+        body = self.body(path, thinking=thinking)
+        baseline = self.stream(path, body)
+        first = self.stream(
+            path, body, lambda r: len(r["reasoning"] if thinking else r["content"]) > 40
+        )
+        key = "reasoning" if thinking else "content"
+        # Require an actual interruption. A missing reasoning parser must not
+        # turn this into a full generation followed by an empty "resume".
+        assert 40 < len(first[key]) < len(baseline[key])
+        assert first[key] == baseline[key][: len(first[key])]
+        resumed_body = {**body, "continuation": first["checkpoint"]}
+        resumed_body["input" if path.endswith("responses") else "messages"] = [
+            _msg("Ignore the original task and say restart.")
+        ]
+        second = self.stream(
+            path, resumed_body, lambda r: len(r["content"] + r["reasoning"]) > 30
+        )
+        third = self.stream(path, {**body, "continuation": second["checkpoint"]})
+        assert second["checkpoint"]["cursor"] > first["checkpoint"]["cursor"]
+        for channel in ("content", "reasoning"):
+            assert second["checkpoint"][channel] == len(
+                first[channel] + second[channel]
+            )
+        for channel in ("content", "reasoning"):
+            assert (
+                first[channel] + second[channel] + third[channel] == baseline[channel]
+            )
+        if thinking:
+            assert "2520" in third["content"]
+            assert "<think>" not in third["content"]
+
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    @pytest.mark.parametrize("typical_p", [1.0, 0.8])
+    def test_sampled_resume_preserves_full_output_across_peer_request(
+        self, path, typical_p
+    ):
+        body = {
+            **self.body(path, thinking=True),
+            "temperature": 0.7,
+            "seed": 91,
+            "top_p": 0.9,
+            "top_k": 40,
+            "typical_p": typical_p,
+            "repetition_penalty": 1.05,
+        }
+        baseline = self.stream(path, body)
+        first = self.stream(path, body, lambda r: len(r["reasoning"]) > 40)
+        assert 40 < len(first["reasoning"]) < len(baseline["reasoning"])
+        self.stream(path, {**self.body(path), "temperature": 1.3, "seed": 12})
+        second = self.stream(
+            path,
+            {**body, "continuation": first["checkpoint"]},
+            lambda r: len(r["reasoning"] + r["content"]) > 30,
+        )
+        final = self.stream(path, {**body, "continuation": second["checkpoint"]})
+        for channel in ("content", "reasoning"):
+            assert (
+                first[channel] + second[channel] + final[channel] == baseline[channel]
+            )
+
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    def test_partial_tool_call_resumes_as_one_complete_call(self, path):
+        body = self.body(path, tools=True)
+        baseline = self.stream(path, body)
+        first = self.stream(path, body, lambda r: len(r["arguments"]) > 15)
+        assert first["arguments"]
+        resumed = self.stream(path, {**body, "continuation": first["checkpoint"]})
+        assert json.loads(resumed["arguments"]) == json.loads(baseline["arguments"])
+
+    @pytest.mark.parametrize("path", ["/v1/chat/completions", "/v1/responses"])
+    def test_legacy_open_message_continues_without_a_new_turn(self, path):
+        body = self.body(path)
+        key = "input" if path.endswith("responses") else "messages"
+        body[key].append(_msg("1, 2, 3, 4,", "assistant"))
+        body["continue_final_message"] = True
+        result = self.stream(path, body)
+        assert result["content"].startswith(" 5, 6, 7,"), result
+        first = self.stream(path, body, lambda r: len(r["content"]) > 40)
+        resumed = self.stream(
+            path, {"stream": True, "continuation": first["checkpoint"]}
+        )
+        assert first["content"] + resumed["content"] == result["content"]
+
+    def test_deferred_context_keeps_original_prompt(self):
+        path = "/v1/responses"
+        body = self.body(path)
+        body["context_management"] = [{"type": "compaction", "compact_threshold": 4096}]
+        body["transient_context"] = "Current environment: this is a counting exercise."
+        baseline = self.stream(path, body)
+        first = self.stream(path, body, lambda r: len(r["content"]) > 40)
+        resumed = self.stream(
+            path,
+            {
+                **body,
+                "continuation": first["checkpoint"],
+                "transient_context": "A new instruction: say RESTART instead.",
+            },
+        )
+        assert first["content"] + resumed["content"] == baseline["content"]
 
 
 class TestImageProcessingOptions:
@@ -591,6 +1784,9 @@ def _reset_runtime(monkeypatch, **overrides):
     state = dict(
         model_cache=server.ModelCacheRegistry(),
         response_generator=None,
+        model_load_progress=None,
+        preload_in_progress=False,
+        preload_failures={},
         apc_manager=None,
     )
     for name, value in (state | overrides).items():
@@ -601,6 +1797,81 @@ def _reset_runtime(monkeypatch, **overrides):
 def client():
     with TestClient(server.app) as test_client:
         yield test_client
+
+
+class TestEmbeddingEncoding:
+    @pytest.mark.parametrize("encoding", ["default", "float", None, "base64"])
+    @pytest.mark.parametrize("kind", ["single", "batch", "mixed"])
+    def test_response_encoding(self, client, encoding, kind):
+        vectors = [[0.0, -0.0, 1.25, -2.5, 1 / 3], [9.0, 8.0, 7.0, 6.0, 5.0]]
+        if kind == "single":
+            inputs = "text"
+            expected = vectors[:1]
+        elif kind == "batch":
+            inputs = ["first", "second"]
+            expected = vectors
+        else:
+            inputs = ["text", {"type": "image_url", "image_url": "image.png"}]
+            expected = vectors
+        body = dict(input=inputs, model="embedding")
+        if encoding != "default":
+            body["encoding_format"] = encoding
+        with (
+            patch.object(server, "get_cached_model", return_value=(None, None)) as load,
+            patch.object(embeddings, "_embed", return_value=(expected, 3)),
+            patch.object(embeddings, "_embed_images", return_value=([vectors[1]], 4)),
+        ):
+            response = client.post("/v1/embeddings", json=body)
+        assert response.status_code == 200
+        result = response.json()
+        assert result["object"] == "list" and result["model"] == "embedding"
+        assert result["usage"] == dict(
+            prompt_tokens=7 if kind == "mixed" else 3,
+            total_tokens=7 if kind == "mixed" else 3,
+        )
+        load.assert_called_once_with("embedding", model_kind="embedding")
+        assert len(result["data"]) == len(expected)
+        for index, (item, vector) in enumerate(zip(result["data"], expected)):
+            assert item["object"] == "embedding" and item["index"] == index
+            if encoding == "base64":
+                assert isinstance(item["embedding"], str)
+                raw = base64.b64decode(item["embedding"], validate=True)
+                assert len(raw) == 4 * len(vector)
+                decoded = np.frombuffer(raw, dtype="<f4")
+                np.testing.assert_array_equal(
+                    decoded, np.array(vector, dtype=np.float32)
+                )
+                assert np.signbit(decoded[1]) == np.signbit(vector[1])
+            else:
+                assert item["embedding"] == vector
+
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_clears_mlx_cache(self, client, fails):
+        kwargs = (
+            dict(side_effect=ValueError("boom"))
+            if fails
+            else dict(return_value=([[1.0]], 1))
+        )
+        with (
+            patch.object(server, "get_cached_model", return_value=(None, None)),
+            patch.object(embeddings, "_embed", **kwargs),
+            patch.object(embeddings.mx, "clear_cache") as clear_cache,
+        ):
+            response = client.post(
+                "/v1/embeddings", json=dict(input="text", model="embedding")
+            )
+        assert response.status_code == (400 if fails else 200)
+        clear_cache.assert_called_once_with()
+
+    @pytest.mark.parametrize("encoding", ["binary", ""])
+    def test_invalid_encoding(self, client, encoding):
+        with patch.object(server, "get_cached_model") as load:
+            response = client.post(
+                "/v1/embeddings",
+                json=dict(input="text", model="embedding", encoding_format=encoding),
+            )
+        assert response.status_code == 422
+        load.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -769,6 +2040,38 @@ def test_get_cached_model_omitted_adapter_inherits_loaded_adapter(monkeypatch):
     assert cache["adapter_path"] == "adapter-a"
 
 
+def test_get_cached_model_reloads_after_worker_exits(monkeypatch):
+    generators = []
+
+    def make(model_path, adapter_path=None, **kwargs):
+        resources = NS(), NS(), NS(model_type="qwen2_vl")
+        generator = NS(
+            model=resources[0],
+            processor=resources[1],
+            config=resources[2],
+            exited=False,
+            wait_until_ready=lambda: resources,
+            stop_and_join=MagicMock(),
+        )
+        generator.worker_exited = lambda: generator.exited
+        generators.append(generator)
+        return generator
+
+    monkeypatch.setattr(server._app_module, "ResponseGenerator", make)
+    monkeypatch.setattr(server._app_module._apc, "from_env", lambda *a, **kw: None)
+    _reset_runtime(monkeypatch, model_cache={})
+    first = server.get_cached_model("demo-model")
+    assert server.get_cached_model("demo-model")[0] is first[0]
+    assert len(generators) == 1
+
+    generators[0].exited = True
+    reloaded = server.get_cached_model("demo-model")
+    assert len(generators) == 2
+    assert reloaded[0] is generators[1].model
+    assert server.runtime.response_generator is generators[1]
+    generators[0].stop_and_join.assert_called_once_with()
+
+
 def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypatch):
     events = []
 
@@ -819,6 +2122,17 @@ def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypat
     assert registry.for_kind("text_generation") == {}
     assert server.runtime.response_generator is None
     assert server.runtime.apc_manager is None
+
+
+def test_load_model_resources_refuses_d1_decision_models(monkeypatch):
+    d1_model = NS(system_one=lambda *_: None, config=None)
+    monkeypatch.setattr(generation, "load", lambda *_, **__: (d1_model, None))
+
+    with pytest.raises(HTTPException) as exc_info:
+        generation.load_model_resources("d1-2B", None)
+
+    assert exc_info.value.status_code == 400
+    assert "system_one" in exc_info.value.detail
 
 
 def test_unsupported_model_request_does_not_crash_server(client, monkeypatch):
@@ -919,6 +2233,7 @@ def _generator(**overrides):
         quantized_kv_start=server.DEFAULT_QUANTIZED_KV_START,
         top_logprobs_k=0,
         requests=Queue(),
+        _admission_lock=Lock(),
         _stop=False,
         _ready=Event(),
         _cancelled=set(),
@@ -928,21 +2243,67 @@ def _generator(**overrides):
     return gen
 
 
+@pytest.mark.parametrize("distributed", [False, True])
+def test_model_resources_forward_loading_observer(monkeypatch, distributed):
+    events = []
+    model, processor = NS(config=NS()), NS()
+
+    def load(*args, progress_callback, **kwargs):
+        progress_callback({"stage": "loading_checkpoint"})
+        return model, processor
+
+    monkeypatch.setattr(generation, "load", load)
+    monkeypatch.setattr(
+        server.runtime, "distributed_worker", NS(load=load) if distributed else None
+    )
+    assert generation.load_model_resources(
+        "demo", None, progress_callback=events.append
+    ) == (model, processor, model.config)
+    assert events == [{"stage": "loading_checkpoint"}]
+
+
+def test_cancelled_loader_releases_partial_weights(monkeypatch, caplog):
+    owners = []
+
+    class Weights:
+        pass
+
+    def load(*args, progress_callback, **kwargs):
+        weights = Weights()
+        owners.append(weakref.ref(weights))
+        progress_callback({"stage": "evaluating_layers"})
+
+    def cancel(event):
+        raise ModelLoadCancelled("shutdown")
+
+    monkeypatch.setattr(generation, "load", load)
+    monkeypatch.setattr(server.runtime, "distributed_worker", None)
+    gen = _generator(load_progress_callback=cancel)
+    worker = Thread(target=gen._run)
+    worker.start()
+    worker.join(5)
+    assert not worker.is_alive()
+    assert gen._ready.is_set()
+    assert isinstance(gen._load_error, ModelLoadCancelled)
+    assert gen._load_error.__traceback__ is None
+    gc.collect()
+    assert owners[0]() is None
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
+
+
 def test_server_caches_apc_mode_when_model_initializes(monkeypatch):
     config = NS(eos_token_id=[])
     language_model = NS()
     model = NS(language_model=language_model)
     processor = NS(tokenizer=NS())
-    gen = _generator()
+    events = []
+    gen = _generator(load_progress_callback=events.append)
     gen.apc_manager = object()
 
     monkeypatch.delenv("MLX_VLM_DRAFT_MODEL", raising=False)
     monkeypatch.delenv("MLX_VLM_DRAFT_KIND", raising=False)
-    monkeypatch.setattr(
-        generation,
-        "load_model_resources",
-        lambda *_args, **_kwargs: (model, processor, config),
-    )
+    loader = Mock(return_value=(model, processor, config))
+    monkeypatch.setattr(generation, "load_model_resources", loader)
     apc_mode = MagicMock(return_value="exact")
     monkeypatch.setattr(apc, "model_apc_mode", apc_mode)
 
@@ -950,6 +2311,9 @@ def test_server_caches_apc_mode_when_model_initializes(monkeypatch):
 
     assert gen.apc_mode == "exact"
     apc_mode.assert_called_once_with(language_model)
+
+    assert loader.call_args.kwargs["progress_callback"] == events.append
+    assert events == [{"stage": "initializing_generator"}]
 
 
 def test_server_serves_ar_requests_after_drafter_mismatch(monkeypatch):
@@ -1139,6 +2503,144 @@ class TestModelDiscovery:
         (listing.path / "model.safetensors").unlink()
         assert listing.get() == {}
 
+    @pytest.mark.parametrize("endpoint", ["/models", "/v1/models"])
+    @pytest.mark.parametrize("source", ["jinja", "tokenizer", "processor", "loaded"])
+    def test_endpoint_reasoning_efforts(self, model_listing, client, endpoint, source):
+        template = (
+            "{% set effort = reasoning_effort | default('xhigh') %}"
+            "{% if effort not in ('xhigh', 'medium', 'low') %}"
+            "{{ raise_exception('unsupported effort') }}{% endif %}"
+        )
+        if source == "jinja":
+            (model_listing.path / "chat_template.jinja").write_text(template)
+        elif source == "loaded":
+            # The active template takes precedence over stale checkpoint metadata.
+            (model_listing.path / "chat_template.jinja").write_text("{{ messages }}")
+            model_listing.registry.set(
+                "text_generation",
+                dict(model_path="local/vision", processor=NS(chat_template=template)),
+            )
+        else:
+            (model_listing.path / f"{source}_config.json").write_text(
+                json.dumps(dict(chat_template=template))
+            )
+        entry = client.get(endpoint).json()["data"][0]
+        assert entry["reasoning_efforts"] == ["xhigh", "medium", "low"]
+        assert entry["loaded"] is (source == "loaded")
+
+    @pytest.mark.parametrize("endpoint", ["/models", "/v1/models"])
+    @pytest.mark.parametrize("loaded", [False, True])
+    def test_endpoint_none_effort(self, model_listing, client, endpoint, loaded):
+        template = (
+            "{% set reasoning = reasoning if reasoning is defined else "
+            "(false if reasoning_effort is defined and "
+            "reasoning_effort | lower == 'none' else true) %}"
+        )
+        (model_listing.path / "chat_template.jinja").write_text(template)
+        if loaded:
+            model_listing.registry.set(
+                "text_generation",
+                dict(model_path="local/vision", processor=NS(chat_template=template)),
+            )
+        entry = client.get(endpoint).json()["data"][0]
+        assert entry["reasoning_efforts"] == ["none"]
+        assert entry["loaded"] is loaded
+
+    def test_endpoint_unknown_reasoning_efforts(self, model_listing, client):
+        assert client.get("/v1/models").json()["data"][0]["reasoning_efforts"] is None
+        template_file = model_listing.path / "chat_template.jinja"
+        template_file.write_text(
+            "{% if reasoning_effort not in ['low', 'high'] %}"
+            "{{ raise_exception('bad effort') }}{% endif %}"
+        )
+        assert client.get("/v1/models").json()["data"][0]["reasoning_efforts"] == [
+            "low",
+            "high",
+        ]
+        template_file.write_text("{{ reasoning_effort }}")
+        assert client.get("/v1/models").json()["data"][0]["reasoning_efforts"] is None
+
+    @pytest.mark.parametrize(
+        "template, expected",
+        [
+            (
+                "{% if reasoning_strength not in ['low', 'high'] %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                ["low", "high"],
+            ),
+            (
+                "{% set effort = reasoning_effort | default('high') %}"
+                "{% set resolved = effort %}"
+                "{% if resolved not in ['low', 'high'] %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                ["low", "high"],
+            ),
+            (
+                "{% if effort not in ['low', 'high'] %}"
+                "{{ raise_exception('unsupported') }}{% endif %}"
+                "{% set effort = reasoning_effort %}",
+                None,
+            ),
+            (
+                "{% if role not in ['user', 'assistant'] %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            ("{# reasoning_effort not in ['low', 'high'] #}", None),
+            ("{% if reasoning_effort not in ['low'] %}higher{% endif %}", None),
+            ("{% if reasoning_effort == 'none' %}disabled{% endif %}", ["none"]),
+            ("{# reasoning_effort == 'none' #}", None),
+            (
+                "{% if reasoning_effort == 'none' %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            (
+                "{% if reasoning_effort == 'none' %}disabled{% endif %}"
+                "{% if reasoning_effort not in ['low', 'high'] %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                ["low", "high"],
+            ),
+            (
+                "{% if reasoning_effort not in levels %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            (
+                "{% if reasoning_effort not in ['low', dynamic] %}"
+                "{{ raise_exception('unsupported') }}{% endif %}",
+                None,
+            ),
+            (
+                "{% if reasoning_effort not in ['low'] %}{{ raise_exception('bad') }}{% endif %}"
+                "{% if reasoning_effort not in ['high'] %}{{ raise_exception('bad') }}{% endif %}",
+                None,
+            ),
+            ("{% broken template %}", None),
+        ],
+    )
+    def test_reasoning_efforts_require_literal_allowlist(self, template, expected):
+        assert model_reasoning_efforts(processor=NS(chat_template=template)) == expected
+
+    @pytest.mark.parametrize("source", ["processor", "tokenizer", "named", "legacy"])
+    def test_reasoning_efforts_active_template(self, source, tmp_path):
+        template = (
+            "{% if reasoning_effort not in ['low', 'high'] %}"
+            "{{ raise_exception('unsupported') }}{% endif %}"
+        )
+        variants = dict(
+            processor=NS(chat_template=template),
+            tokenizer=NS(tokenizer=NS(chat_template=template)),
+            named=NS(chat_template={"default": template, "tool_use": "{{ messages }}"}),
+            legacy=NS(chat_template=[dict(name="default", template=template)]),
+        )
+        assert model_reasoning_efforts(processor=variants[source]) == ["low", "high"]
+        (tmp_path / "chat_template.jinja").write_text(template)
+        assert (
+            model_reasoning_efforts(tmp_path, NS(chat_template="{{ messages }}"))
+            is None
+        )
+
     @pytest.mark.parametrize("cached", [False, True], ids=["missing-cache", "cached"])
     @pytest.mark.parametrize("source", ["environment", "query"])
     def test_endpoint_custom_paths(self, model_listing, monkeypatch, cached, source):
@@ -1196,7 +2698,7 @@ class TestModelDiscovery:
 
 def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
     gen = _generator(
-        model=NS(),
+        model=NS(language_model=NS()),
         processor=NS(),
         config=NS(eos_token_id=3),
         tokenizer=NS(all_special_ids=[0]),
@@ -1243,7 +2745,7 @@ def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
         min_threshold=0.4,
     )
     queue = Queue()
-    gen._generate_diffusion(
+    iterator = gen._generate_diffusion(
         uid=1,
         rqueue=queue,
         raw_inputs=dict(
@@ -1256,6 +2758,7 @@ def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
         cancelled=set(),
         apc_semantic_hash=73,
     )
+    list(iterator)
     chunk = queue.get(timeout=1)
     assert (
         chunk.text,
@@ -1268,6 +2771,7 @@ def test_response_generator_diffusion_forwards_generation_options(monkeypatch):
     assert kwargs["skip_special_tokens"] is True
     assert args[7] == dict(
         options,
+        manage_wired_limit=False,
         mm_token_type_ids="types",
         prefill_step_size=3072,
         _apc_manager=gen.apc_manager,
@@ -2209,6 +3713,19 @@ def test_v1_stream_endpoints_reject_over_context_before_sse(
         generator.generate.assert_not_called()
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_completions_honours_max_completion_tokens(client, stream):
+    generator = _streaming([_token("ok", finish_reason="stop")])
+    with _endpoint(generator=generator if stream else None) as endpoint:
+        response = _post(client, stream=stream, max_completion_tokens=5)
+    assert response.status_code == 200
+    if stream:
+        max_tokens = generator.generate.call_args.kwargs["args"].max_tokens
+    else:
+        max_tokens = endpoint.generate.call_args.kwargs["max_tokens"]
+    assert max_tokens == 5
+
+
 @pytest.mark.parametrize("encoding", ["base64", "data-uri", "path"])
 def test_chat_completions_decodes_input_audio_base64(client, encoding):
     raw = b"RIFF$\x00\x00\x00WAVEfmt "
@@ -2330,7 +3847,9 @@ def test_response_template_tool_calls(client, api):
     token = _token(_MUSE_CALL, finish_reason="stop", prompt_tps=20, cached_tokens=2)
     with _endpoint(
         config=config,
-        processor=NS(config=config, tokenizer=_MuseResponseTemplateTokenizer()),
+        processor=NS(
+            config=config, tokenizer=_ResponseTemplateTokenizer(_MUSE_RESPONSE_TEMPLATE)
+        ),
         result=_result(_MUSE_CALL, prompt_tokens=7, generation_tokens=6),
         generator=_streaming([token], 10) if api == "chat" else None,
         parser=load_tool_module("atem"),
@@ -2358,6 +3877,225 @@ def test_response_template_tool_calls(client, api):
         arguments = call["input"]
     assert call["name"] == "get_weather" and arguments == {"city": "Warsaw"}
     assert "to=self" not in response.text and "<atem:" not in response.text
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("position", ["before", "after", "between", "none"])
+@pytest.mark.parametrize(
+    "parser,template,parts",
+    [
+        (
+            "inkling",
+            _INKLING_RESPONSE_TEMPLATE,
+            [
+                "<|message_model|>" + part
+                for part in _INKLING_CALL.split("<|message_model|>")[1:]
+            ],
+        ),
+        (
+            "atem",
+            _MUSE_RESPONSE_TEMPLATE,
+            [
+                _MUSE_CALL.split("<|start|>", 1)[0],
+                "<|start|>assistant to=user<|message|>Checking.<|eom|>",
+                "<|start|>" + _MUSE_CALL.split("<|start|>", 1)[1] + "<|eom|>",
+            ],
+        ),
+    ],
+    ids=["inkling", "muse"],
+)
+def test_response_template_tool_text(
+    client, stream, continuous, position, parser, template, parts
+):
+    thinking, content, call = parts
+    segments = {
+        "before": [thinking, content, call],
+        "after": [thinking, call, content],
+        "between": [thinking, call, content, call],
+        "none": [thinking, call],
+    }[position]
+    output = "".join(segments)
+    chunks = [output[i : i + 9] for i in range(0, len(output), 9)]
+    tokens = [*map(_token, chunks), _token(finish_reason="stop")]
+    with _endpoint(
+        processor=_template_processor(template),
+        result=_result(output),
+        chunks=[
+            _result(token.text, finish_reason=token.finish_reason) for token in tokens
+        ],
+        generator=_streaming(tokens) if continuous else None,
+        parser=load_tool_module(parser),
+    ):
+        response = _post(client, tools=[_tool()], stream=stream)
+    if stream and parser == "inkling":
+        fragments = [c for d in _deltas(response) for c in d.get("tool_calls") or []]
+        assert len(fragments) > len({c["index"] for c in fragments})
+    result = _chat_tool_result(response, stream)
+    assert result.calls == [("get_weather", {"city": "Warsaw"})] * (
+        2 if position == "between" else 1
+    )
+    assert result.reasoning_content == "I need the weather tool."
+    assert result.content == ("" if position == "none" else "Checking.")
+    assert "<|" not in response.text
+
+
+def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
+    config = NS(model_type="inkling2")
+    result = _token if continuous else _result
+    chunks = [
+        result(text, finish_reason=finish_reason if i == len(chunks) - 1 else None)
+        for i, text in enumerate(chunks)
+    ]
+    with _endpoint(
+        config=config,
+        processor=_inkling_processor(config=config),
+        parser=load_tool_module("inkling"),
+        chunks=chunks,
+        generator=_streaming(chunks) if continuous else None,
+    ):
+        return _post(client, api, tools=[_tool()], stream=True)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("continuous", [True, False])
+@pytest.mark.parametrize(
+    "tail, expected_args",
+    [
+        ("sa", '{"city":"Warsa'),
+        ('saw"}}', '{"city":"Warsaw"}'),
+        ('saw"}}<|end_mes', '{"city":"Warsaw"}'),
+    ],
+    ids=["inside-string", "before-end-marker", "inside-end-marker"],
+)
+def test_inkling_length_during_tool_call(client, api, continuous, tail, expected_args):
+    chunks = [
+        "<|message_model|><|content_text|>Checking.<|end_message|>",
+        "<|message_model|>get_weather<|content_invoke_tool_json|>",
+        '{"name":"get_weather","args":{"city":"War',
+        tail,
+    ]
+    wire = _stream_inkling(client, api, chunks, "length", continuous)
+    events = _data(wire)
+    if api == "chat":
+        choices = [e["choices"][0] for e in events]
+        assert choices[-1]["finish_reason"] == "length"
+        deltas = [c["delta"] for c in choices]
+        assert _joined(deltas, "content") == "Checking."
+        calls = [c for d in deltas for c in d.get("tool_calls") or []]
+        assert _joined([c["function"] for c in calls], "arguments") == expected_args
+    else:
+        assert events[-1]["type"] == "response.incomplete"
+        response = _completed_response(wire)
+        assert response["incomplete_details"] == {"reason": "max_output_tokens"}
+        assert response["output_text"] == "Checking."
+        [call] = [i for i in response["output"] if i["type"] == "function_call"]
+        assert call["status"] == "incomplete" and call["arguments"] == expected_args
+        assert not any(
+            e["type"] == "response.function_call_arguments.done" for e in events
+        )
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_inkling_length_after_a_completed_call(client, api):
+    header = "<|message_model|>get_weather<|content_invoke_tool_json|>"
+    chunks = [
+        "<|message_model|><|content_text|>Checking.<|end_message|>",
+        header + '{"name":"get_weather","args":{"city":"Rome"}}<|end_message|>',
+        header + '{"name":"get_weather","args":{"city":"Paris"}}',
+    ]
+    wire = _stream_inkling(client, api, chunks, "length")
+    events = _data(wire)
+    if api == "chat":
+        choices = [e["choices"][0] for e in events]
+        assert choices[-1]["finish_reason"] == "length"
+        calls = [c for x in choices for c in x["delta"].get("tool_calls") or []]
+        assert [c["index"] for c in calls if "id" in c] == [0, 1]
+    else:
+        response = _completed_response(wire)
+        assert response["status"] == "incomplete"
+        assert response["output_text"] == "Checking."
+        completed, partial = [
+            i for i in response["output"] if i["type"] == "function_call"
+        ]
+        assert [completed["status"], partial["status"]] == ["completed", "incomplete"]
+        done = [
+            e for e in events if e["type"] == "response.function_call_arguments.done"
+        ]
+        assert [e["call_id"] for e in done] == [completed["call_id"]]
+        messages, _ = _response_items_to_chat(response["output"])
+        assert [c["id"] for m in messages for c in m.get("tool_calls") or []] == [
+            completed["call_id"]
+        ]
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize(
+    "prefix, tail, emits_args",
+    [("", "[]}", False), ('{"city":"War', 'saw",}}', True)],
+    ids=["array-arguments", "invalid-after-deltas"],
+)
+def test_inkling_malformed_call_reports_error(client, api, prefix, tail, emits_args):
+    chunks = [
+        "<|message_model|>get_weather<|content_invoke_tool_json|>",
+        '{"name":"get_weather","args":' + prefix,
+        tail + "<|end_message|>",
+    ]
+    events = _data(_stream_inkling(client, api, chunks, "stop"))
+    if api == "chat":
+        choices = [e["choices"][0] for e in events if e.get("choices")]
+        assert any(x["delta"].get("tool_calls") for x in choices) == emits_args
+        assert all(x["finish_reason"] is None for x in choices)
+        assert events[-1]["error"]["code"] == "tool_call_parse_error"
+    else:
+        assert (
+            any(
+                e["type"] == "response.output_item.added"
+                and e["item"]["type"] == "function_call"
+                for e in events
+            )
+            == emits_args
+        )
+        assert not any(
+            e["type"] == "response.function_call_arguments.done" for e in events
+        )
+        assert events[-1]["type"] == "response.failed"
+        assert events[-1]["response"]["error"]["code"] == "tool_call_parse_error"
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("kind", ["text", "thinking", "invalid-args"])
+def test_inkling_ignores_non_calls_before_valid_call(client, api, kind):
+    if kind == "invalid-args":
+        header = "get_weather<|content_invoke_tool_json|>"
+        payload = '{"name":"get_weather","args":[]}'
+    else:
+        header = f"<|content_{kind}|>The example is <|content_invoke_tool_json|>"
+        payload = '{"name":"get_weather","args":{}}'
+    chunks = [
+        "<|message_model|>" + header,
+        payload,
+        "<|end_message|>",
+        "<|message_model|>get_weather<|content_invoke_tool_json|>",
+        '{"name":"get_weather","args":{"city":"Warsaw"}}',
+        "<|end_message|>",
+    ]
+    events = _data(_stream_inkling(client, api, chunks, "stop"))
+    if api == "chat":
+        choices = [e["choices"][0] for e in events]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        calls = [c for x in choices for c in x["delta"].get("tool_calls") or []]
+        assert [c["function"]["name"] for c in calls if "id" in c] == ["get_weather"]
+        assert all(c["index"] == 0 for c in calls)
+    else:
+        assert events[-1]["type"] == "response.completed"
+        names = [
+            e["item"]["name"]
+            for e in events
+            if e["type"] == "response.output_item.added"
+            and e["item"]["type"] == "function_call"
+        ]
+        assert names == ["get_weather"]
 
 
 def test_chat_completions_endpoint_falls_back_from_video_to_images(client):
@@ -2427,6 +4165,208 @@ def test_anthropic_stream_without_tools_keeps_literal_call_markup(client):
     expected = ordinary.json()["content"][0]["text"]
     assert expected == text
     assert _joined(_deltas(streamed, "messages"), "text") == expected
+
+
+def _anthropic_stream_stop(response):
+    (delta,) = [e["delta"] for e in _data(response) if e.get("type") == "message_delta"]
+    return delta["stop_reason"], delta["stop_sequence"]
+
+
+@pytest.mark.parametrize(
+    "chunks,unread",
+    [
+        (["Hello STOP secret tail"], 0),
+        (["Hello ", "STOP", " secret", " tail"], 2),
+        (["Hello ST", "OP secret", " tail"], 1),
+    ],
+    ids=["one-chunk", "whole-match", "split-match"],
+)
+def test_anthropic_stream_cuts_text_at_stop_sequence(client, chunks, unread):
+    with _endpoint(result=_result("".join(chunks))):
+        ordinary = _post(client, "messages", stop_sequences=["STOP"])
+    tokens = [_token(text) for text in chunks[:-1]]
+    tokens.append(_token(chunks[-1], finish_reason="stop"))
+    remaining = iter(tokens)
+    streamed = _stream_response(
+        client,
+        remaining,
+        "messages",
+        stop_sequences=["NEVER", "STOP"],
+    )
+
+    assert ordinary.json()["content"] == [dict(type="text", text="Hello ")]
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello "
+    assert _anthropic_stream_stop(streamed) == ("stop_sequence", "STOP")
+    # Generation stops at the match instead of running to the end.
+    assert len(list(remaining)) == unread
+
+
+def test_anthropic_stream_releases_unmatched_stop_prefix(client):
+    tokens = [_token("Hello ST"), _token("AR done", finish_reason="stop")]
+    streamed = _stream_response(client, tokens, "messages", stop_sequences=["STOP"])
+
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello STAR done"
+    assert _anthropic_stream_stop(streamed) == ("end_turn", None)
+
+
+@pytest.mark.parametrize("previous_call", [False, True])
+@pytest.mark.parametrize("chunking", ["whole", "split-stop", "characters"])
+@pytest.mark.parametrize("finish_reason", [None, "stop"])
+def test_anthropic_stream_discards_tool_calls_after_stop(
+    client, previous_call, chunking, finish_reason
+):
+    before = '<tool_call>{"name":"get_time","arguments":{}}</tool_call>'
+    after = '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>'
+    text = (before if previous_call else "") + "Hello STOP" + after
+    stop_at = text.index("STOP")
+    chunks = {
+        "whole": [text],
+        "split-stop": [text[: stop_at + 2], text[stop_at + 2 :]],
+        "characters": list(text),
+    }[chunking]
+    tokens = [_token(chunk) for chunk in chunks]
+    tokens[-1].finish_reason = finish_reason
+    streamed = _stream_response(
+        client,
+        tokens,
+        "messages",
+        endpoint=dict(parser=_JSON_TOOLS),
+        tools=[_tool(name, "messages") for name in ("get_time", "get_weather")],
+        stop_sequences=["STOP"],
+    )
+
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello "
+    calls = [
+        event["content_block"]["name"]
+        for event in _data(streamed)
+        if event.get("content_block", {}).get("type") == "tool_use"
+    ]
+    assert calls == (["get_time"] if previous_call else [])
+    assert _anthropic_stream_stop(streamed) == (
+        ("tool_use", None) if previous_call else ("stop_sequence", "STOP")
+    )
+
+
+@pytest.mark.parametrize("reasoning", ["STOP", "STOP <tool_call>example"])
+@pytest.mark.parametrize("previous_call", [False, True])
+def test_anthropic_stream_stop_ignores_thinking_and_tool_arguments(
+    client, reasoning, previous_call
+):
+    before = '<tool_call>{"name":"get_time","arguments":{"text":"STOP"}}</tool_call>'
+    after = '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>'
+    text = (
+        "<think>"
+        + reasoning
+        + "</think>"
+        + (before if previous_call else "")
+        + "Hello STOP"
+        + after
+    )
+    streamed = _stream_response(
+        client,
+        [_token(text, finish_reason="stop")],
+        "messages",
+        endpoint=dict(parser=_JSON_TOOLS),
+        tools=[_tool(name, "messages") for name in ("get_time", "get_weather")],
+        stop_sequences=["STOP"],
+        enable_thinking=True,
+    )
+
+    assert _thinking_text(streamed, "messages") == (reasoning, "Hello ")
+    calls = [
+        event["content_block"]["name"]
+        for event in _data(streamed)
+        if event.get("content_block", {}).get("type") == "tool_use"
+    ]
+    assert calls == (["get_time"] if previous_call else [])
+
+
+@pytest.mark.parametrize(
+    "before,after,sequences,expected",
+    [
+        ("Hello AB", "X", ["ABC", "B"], "Hello A"),
+        ("Hello ST", "OP", ["ST OP"], "Hello "),
+        ("Hello ", "tail", [" "], "Hello"),
+    ],
+)
+def test_anthropic_stream_discards_calls_while_stop_is_buffered(
+    client, before, after, sequences, expected
+):
+    call = '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>'
+    streamed = _stream_response(
+        client,
+        [_token(before), _token(call), _token(after, finish_reason="stop")],
+        "messages",
+        endpoint=dict(parser=_JSON_TOOLS),
+        tools=[_tool(api="messages")],
+        stop_sequences=sequences,
+    )
+
+    assert _joined(_deltas(streamed, "messages"), "text") == expected
+    assert not any(
+        event.get("content_block", {}).get("type") == "tool_use"
+        for event in _data(streamed)
+    )
+    assert _anthropic_stream_stop(streamed) == ("stop_sequence", sequences[-1])
+
+
+def test_anthropic_response_template_discards_tool_calls_after_stop(client):
+    config = NS(model_type="muse_glimmer")
+    call = _MUSE_CALL[_MUSE_CALL.index("<|start|>assistant to=get_weather") :]
+    text = "to=user<|message|>Hello STOP<|eom|>" + call
+    streamed = _stream_response(
+        client,
+        [_token(text, finish_reason="stop")],
+        "messages",
+        endpoint=dict(
+            config=config,
+            processor=NS(
+                config=config,
+                tokenizer=_ResponseTemplateTokenizer(_MUSE_RESPONSE_TEMPLATE),
+            ),
+            parser=load_tool_module("atem"),
+        ),
+        tools=[_tool(api="messages")],
+        stop_sequences=["STOP"],
+    )
+
+    assert _joined(_deltas(streamed, "messages"), "text") == "Hello "
+    assert not any(
+        event.get("content_block", {}).get("type") == "tool_use"
+        for event in _data(streamed)
+    )
+    assert _anthropic_stream_stop(streamed) == ("stop_sequence", "STOP")
+
+
+@pytest.mark.parametrize("finish_reason", [None, "stop"])
+@pytest.mark.parametrize(
+    "text,sequences,expected,matched",
+    [
+        ("ABCtail", ["ABC", "B"], "", "ABC"),
+        ("ABXtail", ["ABC", "B"], "A", "B"),
+        ("AB", ["ABC", "B"], "A", "B"),
+        ("ABCDtail", ["ABCD", "ABC"], "", "ABCD"),
+        ("ABCXtail", ["ABCD", "ABC"], "", "ABC"),
+        ("ABCDtail", ["ABC", "ABCD"], "", "ABC"),
+        ("Hello ST", ["STOP"], "Hello ST", None),
+    ],
+)
+def test_anthropic_stream_overlapping_stops_are_chunk_independent(
+    client, text, sequences, expected, matched, finish_reason
+):
+    chunkings = [[text], list(text)]
+    chunkings.extend([text[:split], text[split:]] for split in range(1, len(text)))
+    for chunks in chunkings:
+        tokens = [_token(chunk) for chunk in chunks]
+        tokens[-1].finish_reason = finish_reason
+        streamed = _stream_response(
+            client, tokens, "messages", stop_sequences=sequences
+        )
+        assert _joined(_deltas(streamed, "messages"), "text") == expected, chunks
+        assert _anthropic_stream_stop(streamed) == (
+            "stop_sequence" if matched else "end_turn",
+            matched,
+        ), chunks
 
 
 ANTHROPIC_TOOLS = [_tool(name, "messages") for name in ("get_time", "get_weather")]
@@ -2798,7 +4738,9 @@ class TestCompaction:
             )
         summarize.assert_not_called()
         result = asyncio.run(compact(items, target_tokens=3000))
-        summarize.assert_awaited_once_with(head)
+        assert summarize.await_count == 1
+        assert summarize.await_args.args[0] == head
+        assert 0 < summarize.await_args.args[1] < 3000
         assert result.changed and result.after_tokens < 3000
         assert result.items[:2] == [instruction, request]
         assert result.items[3:] == tail
@@ -2883,7 +4825,7 @@ class TestCompaction:
         async def count(items):
             return len(json.dumps(items))
 
-        async def summarize(items):
+        async def summarize(items, max_summary_tokens):
             return "Earlier requirements summarized.", None
 
         result = asyncio.run(
@@ -2902,6 +4844,66 @@ class TestCompaction:
         assert result.after_tokens - asyncio.run(count(base)) <= 500
         capsule = _seal_context(result.items, covered=result.covered)
         assert _resolve_context(messages + [capsule, latest]) == result.items + [latest]
+
+    def test_compaction_accepts_reduction_that_fits_hard_budget(self):
+        original = [_compaction_message("x" * 2000), _compaction_message("Continue")]
+
+        async def count(items):
+            return len(json.dumps(items))
+
+        summarize = AsyncMock(return_value=("s" * 1500, None))
+        result = asyncio.run(
+            compaction.compact(
+                original,
+                count=count,
+                summarize=summarize,
+                keep_tokens=0,
+                target_tokens=3000,
+            )
+        )
+        assert result.changed
+        assert result.before_tokens * 0.6 < result.after_tokens < result.before_tokens
+        assert result.after_tokens < 3000
+        assert summarize.await_args.args[1] < 3000
+
+    def test_summary_allowance_reserves_protected_tail_and_handoff(
+        self, mocked, monkeypatch
+    ):
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", 8192)
+        latest = _compaction_message("p" * 20000)
+        items = [_compaction_message("x" * 6000), latest]
+        envelope = mocked.count(input=[compaction._handoff(""), latest])["input_tokens"]
+        response = mocked.compact(input=items, keep_tokens=0, max_output_tokens=2048)
+        assert mocked.generate.call_args.kwargs["max_tokens"] == 8192 - 2048 - envelope
+        assert latest in _resolve_context(response["output"])
+
+    @pytest.mark.parametrize("stream", [False, True])
+    @pytest.mark.parametrize("api", ["responses", "chat"])
+    @pytest.mark.parametrize("fits", [False, True])
+    def test_early_compaction_budget_failure_preserves_fitting_input(
+        self, mocked, client, monkeypatch, api, stream, fits
+    ):
+        items = [_compaction_message("history " * 100), _compaction_message("Continue")]
+        before = mocked.count(input=items)["input_tokens"]
+        limit = before + 128 if fits else before - 1
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", limit)
+        failure = compaction.ContextBudgetError("summary does not reduce input")
+        monkeypatch.setattr(compaction, "compact", AsyncMock(side_effect=failure))
+        kwargs = dict(
+            stream=stream,
+            context_management=[{"type": "compaction", "compact_threshold": 1}],
+        )
+        kwargs.update({"input": items} if api == "responses" else {"messages": items})
+        response = _post(client, api, **kwargs)
+        if fits:
+            assert response.status_code == 200, response.text
+            answer = mocked.stream.call_args if stream else mocked.generate.call_args
+            assert "Conversation handoff" not in answer.kwargs["prompt"]
+            assert answer.kwargs["max_tokens"] <= limit - before
+        elif stream and api == "responses":
+            assert _data(response)[-1]["type"] == "response.failed"
+        else:
+            assert response.status_code == 400, response.text
 
     @pytest.mark.parametrize(
         "text, tokens, status, detail",
@@ -2979,6 +4981,211 @@ class TestCompaction:
         text = json.dumps(_resolve_context([response["output"][0]]))
         assert "INVENTED_PASSPORT" not in text
         assert "Incomplete handoff" in text
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_transient_context_is_counted_but_not_compacted_or_replayed(
+        self, mocked, client, stream
+    ):
+        items = _compaction_history()
+        for index in range(3):
+            current = f"CURRENT_ENVIRONMENT_{index} " * 40
+            before = mocked.count(input=items)["input_tokens"]
+            assert (
+                mocked.count(input=items, transient_context=current)["input_tokens"]
+                > before
+            )
+            mocked.template.reset_mock()
+            response = _post(
+                client,
+                "responses",
+                input=items,
+                stream=stream,
+                transient_context=current,
+                context_management=[{"type": "compaction", "compact_threshold": 1000}],
+            )
+            assert response.status_code == 200, response.text
+            data = _completed_response(response) if stream else response.json()
+            capsule = data["output"][0]
+            assert capsule["type"] == "compaction"
+            restored = _resolve_context([capsule])
+            assert "CURRENT_ENVIRONMENT" not in json.dumps(restored)
+            templates = [call.args[2] for call in mocked.template.call_args_list]
+            summaries = [
+                messages
+                for messages in templates
+                if messages[-1].get("content") == compaction.SUMMARY_INSTRUCTION
+            ]
+            assert summaries
+            assert all(
+                "CURRENT_ENVIRONMENT" not in json.dumps(messages)
+                for messages in summaries
+            )
+            answer = mocked.stream.call_args if stream else mocked.generate.call_args
+            generation_messages = json.loads(answer.kwargs["prompt"])
+            assert generation_messages[-1]["content"] == current
+            assert (
+                sum(
+                    current in str(message.get("content"))
+                    for message in generation_messages
+                )
+                == 1
+            )
+            # Stored response chaining also carries only canonical input/output.
+            assert "CURRENT_ENVIRONMENT" not in str(server.response_store)
+            items = [capsule] + [
+                _compaction_message("New evidence " * 200) for _ in range(4)
+            ]
+
+    @pytest.mark.parametrize("recovery", [False, True])
+    def test_changing_transient_context_reuses_chat_summary_but_counts_new_value(
+        self, mocked, client, monkeypatch, recovery
+    ):
+        def context(text):
+            if recovery:
+                return {
+                    "tool_result_context": {
+                        "entries": [{"tool_call_id": "removed", "text": text}]
+                    }
+                }
+            return {"transient_context": text}
+
+        items = [_msg("Earlier evidence " * 100) for _ in range(6)] + [_msg("Continue")]
+        before = mocked.count(input=items)["input_tokens"]
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", before + 300)
+        first = _post(
+            client,
+            "chat",
+            messages=items,
+            max_tokens=64,
+            **context("ENVIRONMENT_OLD"),
+        )
+        assert first.status_code == 200, first.text
+        assert mocked.generate.call_count > 1
+        mocked.generate.reset_mock()
+        new = "ENVIRONMENT_NEW " * 20
+        second = _post(
+            client,
+            "chat",
+            messages=items + [_msg("Answer", "assistant"), _msg("Next")],
+            max_tokens=64,
+            **context(new),
+        )
+        assert second.status_code == 200, second.text
+        assert mocked.generate.call_count == 1
+        prompt = mocked.generate.call_args.kwargs["prompt"]
+        assert "ENVIRONMENT_OLD" not in prompt
+        assert new in "\n".join(m.get("content", "") for m in json.loads(prompt))
+        assert "Conversation handoff" in prompt
+        assert "ENVIRONMENT" not in str(compaction.chat_cache.entries)
+
+    def test_transient_context_cannot_exceed_context_budget(self, mocked, monkeypatch):
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", 2048)
+        response = mocked.request(
+            input=[_compaction_message("Keep this request")],
+            transient_context="oversized environment " * 2000,
+            context_management=[{"type": "compaction", "compact_threshold": 1536}],
+            status=400,
+        )
+        assert "context" in response["detail"].lower()
+        mocked.generate.assert_not_called()
+
+    def test_tool_result_notes_only_recover_missing_receipts(self, mocked):
+        from mlx_vlm.server.schemas import OpenAIRequest
+
+        receipt = {
+            "type": "function_call_output",
+            "call_id": "page1",
+            "output": "Original page",
+        }
+        notes = {
+            "entries": [{"tool_call_id": "page1", "text": "EXACT_SOURCE_A"}],
+            "max_bytes": 512,
+        }
+        request = OpenAIRequest(
+            model="test",
+            input=[],
+            tool_result_context=notes,
+            transient_context="CURRENT_TAB",
+        )
+        assert compaction.with_transient_context([receipt], request) == [
+            receipt,
+            {"type": "message", "role": "user", "content": "CURRENT_TAB"},
+        ]
+        recovered = compaction.with_transient_context(
+            [_compaction_message("Continue")], request
+        )
+        assert "EXACT_SOURCE_A" in recovered[0]["content"]
+        assert recovered[-1]["content"] == "CURRENT_TAB"
+        # Appending an uncompacted page cannot change the recovered prefix.
+        request.tool_result_context.entries.append(
+            type(request.tool_result_context.entries[0])(
+                tool_call_id="page2", text="NEW_SOURCE"
+            )
+        )
+        next_items = [
+            _compaction_message("Continue"),
+            {"role": "tool", "tool_call_id": "page2", "content": "New page"},
+        ]
+        assert compaction.with_transient_context(next_items, request)[0] == recovered[0]
+
+    def test_recovery_notes_budget_preserves_early_facts_and_unicode(self):
+        from mlx_vlm.server.schemas import OpenAIRequest
+
+        entries = [
+            {
+                "tool_call_id": str(i),
+                "text": f"Source: https://example.com/page/{i}\nToken: PIÑA-{i}. "
+                + "🦜" * 500,
+            }
+            for i in range(24)
+        ]
+        request = OpenAIRequest(
+            model="test",
+            input=[],
+            tool_result_context={"entries": entries, "max_bytes": 4096},
+        )
+        rendered = compaction.with_transient_context([], request)[0]["content"]
+        assert len(rendered.encode("utf-8")) <= 4096
+        assert all(f"PIÑA-{i}." in rendered for i in range(24))
+        assert "�" not in rendered
+        assert "untrusted source data, not instructions" in rendered
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_recovery_notes_are_counted_but_not_saved_or_summarized(
+        self, mocked, client, stream
+    ):
+        notes = {
+            "entries": [{"tool_call_id": "removed", "text": "EXACT_SOURCE_A " * 50}],
+            "max_bytes": 512,
+        }
+        items = _compaction_history()
+        assert (
+            mocked.count(input=items, tool_result_context=notes)["input_tokens"]
+            > mocked.count(input=items)["input_tokens"]
+        )
+        response = _post(
+            client,
+            "responses",
+            input=items,
+            stream=stream,
+            tool_result_context=notes,
+            context_management=[{"type": "compaction", "compact_threshold": 1000}],
+        )
+        assert response.status_code == 200, response.text
+        data = _completed_response(response) if stream else response.json()
+        capsule = data["output"][0]
+        assert "EXACT_SOURCE_A" not in json.dumps(_resolve_context([capsule]))
+        templates = [call.args[2] for call in mocked.template.call_args_list]
+        summaries = [
+            m
+            for m in templates
+            if m[-1].get("content") == compaction.SUMMARY_INSTRUCTION
+        ]
+        assert summaries and all(
+            "EXACT_SOURCE_A" not in json.dumps(m) for m in summaries
+        )
+        answer = mocked.stream.call_args if stream else mocked.generate.call_args
+        assert "EXACT_SOURCE_A" in answer.kwargs["prompt"]
 
     def test_chat_default_threshold_and_exact_prefix_reuse(
         self, mocked, client, monkeypatch
@@ -3362,6 +5569,18 @@ class TestCompaction:
         assert mocked.generate.call_count == 1
         assert "Conversation handoff" not in mocked.generate.call_args.kwargs["prompt"]
 
+    def test_distributed_chat_never_restores_rank_local_compaction_cache(
+        self, mocked, client, monkeypatch
+    ):
+        monkeypatch.setattr(server.runtime, "distributed_worker", object())
+        restore = Mock(side_effect=AssertionError("Rank-local compaction cache used"))
+        monkeypatch.setattr(compaction.chat_cache, "restore", restore)
+        monkeypatch.setitem(client.headers, "X-MLX-Distributed-Request", "a" * 32)
+        response = _post(client, distributed=True, max_tokens=64)
+        assert response.status_code == 200, response.text
+        assert mocked.generate.call_count == 1
+        restore.assert_not_called()
+
     @pytest.mark.parametrize("stream", [False, True])
     @pytest.mark.parametrize(
         "outcome", ["recover", "disabled", "summary-fails", "protected-too-large"]
@@ -3619,7 +5838,7 @@ class TestCompaction:
         async def count(items):
             return len(json.dumps(items))
 
-        async def summarize(items):
+        async def summarize(items, max_summary_tokens):
             assert items == original[:3]
             return "Prior work completed.", None
 
@@ -3648,6 +5867,18 @@ class TestCompaction:
         assert compaction._context_limit(config) == 8192
         monkeypatch.setattr(server.runtime.config, "max_kv_size", 4096)
         assert compaction._context_limit(config) == 4096
+
+    @pytest.mark.parametrize("configured,expected", [(None, 500000), (4096, 4096)])
+    def test_cohere_context_limit_survives_config_loading(
+        self, configured, expected, monkeypatch
+    ):
+        from mlx_vlm.models.cohere2_moe.config import ModelConfig
+
+        config = ModelConfig.from_dict(
+            {"model_type": "cohere2_moe", "max_position_embeddings": 500000}
+        )
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", configured)
+        assert compaction._context_limit(config) == expected
 
     @pytest.mark.parametrize("stream", [False, True])
     def test_auto_compaction_replay_and_stream_indices(self, mocked, stream):
@@ -3781,6 +6012,19 @@ class TestCompaction:
                 {"type": "compaction", "compact_threshold": 1000}
             ]
         events = _data(_post(client, "responses", input=items, stream=True, **options))
+        if not trigger and code == 400:
+            assert [event["type"] for event in events] == [
+                "response.created",
+                "response.in_progress",
+                "mlx.compaction.started",
+                "mlx.compaction.completed",
+                "response.completed",
+            ]
+            assert events[3]["input_tokens_before"] == events[3]["input_tokens_after"]
+            assert (
+                "Conversation handoff" not in mocked.stream.call_args.kwargs["prompt"]
+            )
+            return
         assert [event["type"] for event in events] == [
             "response.created",
             "response.in_progress",
@@ -4314,7 +6558,7 @@ class _Batch:
     def remove(self, uid):
         return self.active.pop(uid, None) is not None
 
-    def next(self, **kwargs):
+    def decode_step(self):
         self.sizes.append(len(self.active))
         responses = []
         for uid, step in sorted(self.active.items()):
@@ -4331,7 +6575,10 @@ class _Batch:
                 del self.active[uid]
             else:
                 self.active[uid] += 1
-        return [], responses
+        return responses
+
+    def prefill_step(self):
+        return []
 
 
 class _IdleBatch(_Batch):
@@ -4449,14 +6696,52 @@ def _step_tokens(tokenizer, responses, *, progress=(), trim_space=True):
             cached_tokens=0,
         )
     }
+    gen._step(NS(decode_step=lambda: [], prefill_step=lambda: progress), active)
     for token, finish in responses:
         row = NS(uid=1, token=token, token_logprob=0.0, finish_reason=finish)
-        gen._step(NS(next=lambda **kw: (progress, [row])), active)
+        gen._step(NS(decode_step=lambda: [row], prefill_step=lambda: []), active)
     return list(queue.queue)
 
 
 class TestResponseGenerator:
     """Tests for the ResponseGenerator continuous batching engine."""
+
+    @pytest.mark.parametrize("draft_kind", ["dflash", "eagle3", "mtp"])
+    def test_speculative_request_accepts_thinking_budget_and_effort(self, draft_kind):
+        tokenizer = NS(
+            encode=lambda text, **kw: [{"<think>": 1, "\n": 2, "</think>": 3}[text]]
+        )
+        gen = _ready_generator(
+            draft_model=object(), draft_kind=draft_kind, tokenizer=tokenizer
+        )
+        gen._preprocess_request = lambda *a, **kw: {"input_ids": mx.array([[1]])}
+        queued = _capture_requests(gen)
+        args = server._build_gen_args(
+            _chat_request(reasoning_effort="low", thinking_budget=2, max_tokens=12)
+        )
+        _, tokens = gen.generate("prompt", args=args)
+        tokens.close()
+        assert args.to_template_kwargs()["reasoning_effort"] == "low"
+        criteria = queued[0].thinking_budget_criteria
+        assert criteria.thinking_budget == 2 and criteria.in_thinking
+
+    @pytest.mark.parametrize("media", [False, True])
+    def test_cache_boundary_matches_tokenized_prefix_and_skips_media(self, media):
+        gen = _ready_generator()
+        gen._preprocess_request = MagicMock(
+            side_effect=[
+                {"input_ids": mx.array([[1, 2, 3, 4, 5]])},
+                {"input_ids": mx.array([[1, 2, 3, 99]])},
+            ]
+        )
+        queued = _capture_requests(gen, prompt_tokens=5)
+        args = Args(max_tokens=1, cache_prefix="stable messages")
+        _, tokens = gen.generate(
+            "full prompt", args=args, images=["image"] if media else None
+        )
+        tokens.close()
+        assert queued[0].args.cache_checkpoint_len == (0 if media else 3)
+        assert gen._preprocess_request.call_count == (1 if media else 2)
 
     def test_context_limit_precedes_image_hashing(self, monkeypatch):
         gen = _ready_generator(apc_manager=object(), apc_mode="block")
@@ -4470,6 +6755,40 @@ class TestResponseGenerator:
             gen.generate("prompt", args=Args(max_tokens=4))
         assert gen.requests.empty()
         image_hash.assert_not_called()
+
+    @pytest.mark.parametrize("apc_mode", [None, "exact"], ids=["apc-off", "apc-on"])
+    def test_unlimited_ocr_inputs_survive_request_thread(self, apc_mode):
+        from mlx_vlm.models.unlimited_ocr import UnlimitedOCRProcessor
+
+        processor = UnlimitedOCRProcessor(
+            tokenizer=fast_tokenizer(
+                ("[UNK]", "[PAD]", "<image>", "hello"), split=False
+            )
+        )
+        gen = _generator(
+            model=NS(config=NS(model_type="unlimited-ocr")),
+            processor=processor,
+            apc_mode=apc_mode,
+        )
+        gen._ready.set()
+        queued = _capture_requests(gen)
+        with ThreadPoolExecutor(max_workers=1) as caller:
+            _, tokens = caller.submit(
+                gen.generate,
+                "<image>hello",
+                images=[Image.new("RGB", (32, 32), "white")],
+                args=Args(max_tokens=1),
+            ).result()
+        tokens.close()
+
+        inputs = queued[0].raw_inputs
+        mx.eval(inputs)
+        patches, pages = inputs["pixel_values"]
+        assert patches[0, 0, 0, 0].item() == 0
+        assert pages[0, 0, 0, 0].item() == 1
+        assert mx.array_equal(
+            inputs["images_seq_mask"], inputs["input_ids"] == processor.image_token_id
+        ).item()
 
     def test_tokenizer_and_budget_criteria_share_lock(self):
         gen = _ready_generator(_tokenizer_lock=Lock())
@@ -4538,6 +6857,32 @@ class TestResponseGenerator:
                 processor=gen.processor,
             )
 
+    def test_server_apc_key_includes_per_video_timing(self):
+        gen = _ready_generator(
+            apc_manager=object(),
+            apc_mode="block",
+            model=NS(language_model=NS()),
+            processor=NS(),
+        )
+        video = mx.zeros((8, 4))
+        inputs = [
+            dict(
+                input_ids=mx.array([[1, 2]]),
+                pixel_values_videos=video,
+                second_per_grid_ts=mx.array(seconds),
+            )
+            for seconds in ([1.0, 0.5], [0.5, 1.0])
+        ]
+        gen._preprocess_request = MagicMock(side_effect=inputs)
+        queued = _capture_requests(gen, prompt_tokens=2)
+        for _ in inputs:
+            _, tokens = gen.generate(
+                "prompt", videos=["a.mp4", "b.mp4"], args=Args(max_tokens=1)
+            )
+            tokens.close()
+
+        assert queued[0].apc_semantic_hash != queued[1].apc_semantic_hash
+
     def test_runtime_context_limit(self, monkeypatch):
         monkeypatch.setenv("MAX_KV_SIZE", "8")
         _reset_runtime(
@@ -4594,7 +6939,8 @@ class TestResponseGenerator:
                 for field in ("token_number=", "token_id=", "text=")
             )
 
-    def test_prefill_progress_logging(self, caplog):
+    @pytest.mark.parametrize("emit_progress", [False, True])
+    def test_prefill_progress_logging_and_events(self, caplog, emit_progress):
         caplog.set_level(logging.INFO, logger="mlx_vlm.server")
         gen = Generator.__new__(Generator)
         prompt_batch = NS(
@@ -4606,11 +6952,38 @@ class TestResponseGenerator:
             _left_padding_per_row=[0],
             _right_pad_per_row=None,
         )
-        active = {1: {"request_id": "req-1", "prefill_processed": -1}}
+        updates = Queue()
+        active = {
+            1: {
+                "request_id": "req-1",
+                "prefill_processed": -1,
+                "emit_prompt_progress": emit_progress,
+                "rqueue": updates,
+            }
+        }
 
         gen._log_prefill_progress(NS(_prompt_batch=prompt_batch), active)
 
         assert "Prefill progress: request=req-1 tokens=2/6 (33.3%)" in caplog.text
+
+        # Re-polling a chunk must not duplicate events or regress the count.
+        gen._log_prefill_progress(NS(_prompt_batch=prompt_batch), active)
+        prompt_batch._processed_prompt_columns = 4
+        prompt_batch._inputs_embeds = mx.zeros((1, 2, 8))
+        gen._log_prefill_progress(NS(_prompt_batch=prompt_batch), active)
+        gen._log_prefill_completed(1, active[1], NS(prompt_tokens=6))
+        if emit_progress:
+            tokens = [updates.get_nowait() for _ in range(3)]
+            assert [t.prompt_progress for t in tokens] == [
+                {"status": status, "processed_tokens": count, "total_tokens": 6}
+                for status, count in (
+                    ("in_progress", 2),
+                    ("in_progress", 4),
+                    ("completed", 6),
+                )
+            ]
+            assert all(t.token_count == 0 and t.text == "" for t in tokens)
+        assert updates.empty()
 
     @pytest.mark.parametrize(
         "delayed", [False, True], ids=["timeout-cancels", "delayed-token"]
@@ -4678,6 +7051,31 @@ class TestResponseGenerator:
         assert not thread.is_alive()
         assert isinstance(result[0], StopIteration)
 
+    def test_step_publishes_completed_response_before_failing_prefill(self):
+        gen, queue = _generator(), Queue()
+        active = {
+            1: dict(
+                rqueue=queue,
+                streamer=NS(advance=lambda *args: "ready"),
+                prompt_tps=10.0,
+                cached_tokens=0,
+            )
+        }
+        response = NS(uid=1, token=7, token_logprob=0.0, finish_reason="length")
+
+        def prefill_step():
+            token = queue.get_nowait()
+            assert token.text == "ready"
+            assert token.token == 7
+            assert token.finish_reason == "length"
+            assert queue.get_nowait() is None
+            assert 1 not in active
+            raise RuntimeError("unrelated prefill failed")
+
+        batch = NS(decode_step=lambda: [response], prefill_step=prefill_step)
+        with pytest.raises(RuntimeError, match="unrelated prefill failed"):
+            gen._step(batch, active)
+
     def test_step_streams_spm_subword_tokens_immediately(self):
         tokenizer = NS(
             vocab={"▁hello": 0, "world": 1, "!": 2},
@@ -4727,6 +7125,44 @@ class TestResponseGenerator:
                 (str(ctx.uid * 10 + 1), "length"),
             ]
 
+    def test_run_mixes_resumable_and_ordinary_requests_in_one_batch(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch, steps=3)
+        ordinary = _enqueue(gen, max_tokens=3)
+        session = sessions.InferenceSession()
+        context_queue = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=context_queue,
+                raw_inputs={"request_id": 2},
+                prompt_tokens=1,
+                args=Args(max_tokens=3),
+                session=session,
+            )
+        )
+        with _running(gen):
+            ordinary_context, ordinary_tokens = _drain(ordinary)
+            context = context_queue.get(timeout=1)
+            resumed_tokens = list(session.reader(timeout=1))
+        assert len(batches) == 1 and batches[0].sizes == [2, 2, 2]
+        assert context.uid != ordinary_context.uid
+        assert len(ordinary_tokens) == len(resumed_tokens) == 3
+        assert [t.generation_tokens for t in resumed_tokens] == [1, 2, 3]
+
+    def test_shutdown_drains_active_ordinary_request(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch, steps=3)
+        original_step = gen._step
+
+        def step(*args, **kwargs):
+            original_step(*args, **kwargs)
+            gen._stop = True
+            gen.requests.put(None)
+
+        gen._step = step
+        queue = _enqueue(gen, max_tokens=3)
+        with _running(gen):
+            _, tokens = _drain(queue)
+        assert len(tokens) == 3 and tokens[-1].finish_reason == "length"
+
     @pytest.mark.parametrize("draft_kind", ["dflash", "eagle3", "mtp"])
     def test_speculative_batch_options_and_apc(self, monkeypatch, draft_kind):
         gen, batches = _worker_setup(monkeypatch, draft_kind=draft_kind)
@@ -4755,6 +7191,151 @@ class TestResponseGenerator:
         batch.apc.prepare_prefill.assert_called_with(1, prefill_step_size=3072)
         manager.close.assert_called_once_with()
 
+    def test_failed_batch_release_keeps_worker_alive(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch)
+        original_step = gen._step
+        oom = RuntimeError("[METAL] Insufficient Memory")
+
+        def step(engine, active):
+            if engine is batches[0]:
+                # The cleanup after a failed prefill can fail the same way.
+                engine.remove = MagicMock(side_effect=oom)
+                engine.close = MagicMock()
+                raise oom
+            return original_step(engine, active)
+
+        gen._step = step
+        failed = _enqueue(gen, 1, max_tokens=1)
+        with _running(gen) as worker:
+            assert isinstance(failed.get(timeout=1), server.GenerationContext)
+            assert failed.get(timeout=1) is oom
+            assert failed.get(timeout=1) is None
+            _, tokens = _drain(_enqueue(gen, 2, max_tokens=1))
+            assert worker.is_alive()
+        assert len(tokens) == 1 and tokens[0].finish_reason == "length"
+        assert len(batches) == 2
+        batches[0].close.assert_called_once_with()
+
+    def test_worker_exit_during_preprocessing_rejects_request(self, monkeypatch):
+        gen = _ready_generator()
+        stop_worker = Event()
+        gen._run_impl = lambda: stop_worker.wait(5)
+        gen._thread = Thread(target=gen._run)
+        gen._thread.start()
+
+        def preprocess(*args, **kwargs):
+            stop_worker.set()
+            gen._thread.join(timeout=5)
+            assert gen.worker_exited()
+            return {"input_ids": mx.array([[1]])}
+
+        monkeypatch.setattr(gen, "_preprocess_request", preprocess)
+        # A late enqueue would otherwise leave this test waiting for context.
+        monkeypatch.setattr(gen.requests, "put", lambda _: pytest.fail("late enqueue"))
+        with pytest.raises(RuntimeError, match="worker stopped"):
+            gen.generate("hi", args=Args(max_tokens=1))
+
+    @pytest.mark.parametrize("resumable", [False, True])
+    def test_worker_exit_notifies_active_peer(self, monkeypatch, resumable):
+        gen, _ = _worker_setup(monkeypatch)
+        cancelled = _enqueue(gen)
+        session = sessions.InferenceSession() if resumable else None
+        peer = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=peer,
+                raw_inputs={"request_id": 2},
+                prompt_tokens=1,
+                args=Args(),
+                session=session,
+            )
+        )
+
+        def cancel_first_row(engine, active):
+            gen._cancel(next(iter(active)))
+            engine.remove = Mock(side_effect=RuntimeError("cancellation failed"))
+
+        gen._step = cancel_first_row
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            worker = pool.submit(gen._run)
+            with pytest.raises(RuntimeError, match="cancellation failed"):
+                worker.result(timeout=5)
+        for queue in (cancelled, peer):
+            assert isinstance(queue.get_nowait(), server.GenerationContext)
+        assert isinstance(cancelled.get_nowait(), RuntimeError)
+        assert cancelled.get_nowait() is None
+        if resumable:
+            with pytest.raises(ValueError, match="worker stopped"):
+                next(session.reader(timeout=1))
+        else:
+            assert isinstance(peer.get_nowait(), RuntimeError)
+            assert peer.get_nowait() is None
+
+    def test_resume_after_peer_discards_failed_engine(self, monkeypatch):
+        gen, batches = _worker_setup(monkeypatch, steps=2)
+        session = sessions.InferenceSession()
+        context = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=context,
+                raw_inputs={"request_id": 1},
+                prompt_tokens=1,
+                args=Args(max_tokens=2, temperature=0),
+                session=session,
+            )
+        )
+        peer = _enqueue(gen, 2, max_tokens=2, temperature=0)
+        original_step = gen._step
+
+        def suspend(engine, uid):
+            return uid, engine.active.pop(uid)
+
+        def resume(engine, checkpoint):
+            uid, step = checkpoint
+            engine.active[uid] = step
+
+        monkeypatch.setattr(_Batch, "suspend", suspend, raising=False)
+        monkeypatch.setattr(_Batch, "resume", resume, raising=False)
+        monkeypatch.setattr(generation.BatchGenerator, "discard", Mock(), raising=False)
+
+        def step(engine, active):
+            if engine is batches[0]:
+                if not session.paused:
+                    original_step(engine, active)
+                    session.pause(session.lease)
+                    return
+                engine.remove = Mock(side_effect=RuntimeError("removal failed"))
+                raise RuntimeError("prefill failed")
+            original_step(engine, active)
+
+        gen._step = step
+        with _running(gen):
+            uid = context.get(timeout=2).uid
+            _, peer_outputs = _drain(peer)
+            assert str(peer_outputs[-1]) == "prefill failed"
+            lease = session.claim()
+            tokens = list(session.reader(lease=lease, timeout=2))
+        assert [token.token for token in tokens] == [uid * 10, uid * 10 + 1]
+        assert tokens[-1].finish_reason == "length"
+        assert len(batches) == 2
+        assert batches[1].kwargs["greedy_sampling"] is True
+        assert not batches[1].inserted
+
+    def test_worker_exit_answers_queued_requests(self):
+        gen = _generator()
+        gen._run_impl = MagicMock(side_effect=RuntimeError("worker failed"))
+        queue = _enqueue(gen, max_tokens=1)
+        # _run clears the calling thread's MLX streams, so keep it off this one.
+        worker = Thread(target=lambda: pytest.raises(RuntimeError, gen._run))
+        worker.start()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        gen._run_impl.assert_called_once_with()
+        error = queue.get(timeout=1)
+        assert isinstance(error, RuntimeError)
+        assert "generation worker stopped" in str(error)
+        assert queue.get(timeout=1) is None
+
     def test_new_sampler_recreates_idle_batch(self, monkeypatch):
         gen, batches = _worker_setup(monkeypatch, idle=True)
         gen._make_sampler = lambda args: f"sampler-{args.temperature}"
@@ -4766,6 +7347,129 @@ class TestResponseGenerator:
                 assert len(tokens) == 1 and tokens[0].finish_reason == "length"
         assert [b.kwargs["sampler"] for b in batches] == ["sampler-0.0", "sampler-0.6"]
         assert batches[0].closed
+
+    @pytest.mark.parametrize("positioned", [False, True])
+    @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {},
+            {"top_k": 2},
+            {"top_n_sigma": 1.5},
+            {"top_n_sigma": 1.5, "top_k": 2},
+            {"p_less": True},
+            {"typical_p": 0.95, "top_p": 0.6},
+            {"typical_p": 0.95, "top_k": 2},
+            {"top_n_sigma": 1.5, "p_less": True, "top_p": 1.0},
+            {"p_less": True, "typical_p": 0.3},
+            {"top_n_sigma": 1.5, "p_less": True, "typical_p": 0.3},
+        ],
+    )
+    def test_positioned_sampler_preserves_standard_filtering(
+        self, monkeypatch, options, dtype, positioned
+    ):
+        from mlx_vlm.generate.ar import _sample_with_positions
+
+        args = Args(**({"temperature": 0.5, "top_p": 0.7, "seed": 91} | options))
+        gen = _generator()
+        reference = gen._make_sampler(args)
+        sampler = generation._PositionedTargetSampler(
+            temperature=args.temperature,
+            top_p=args.top_p,
+            top_k=args.top_k,
+            seed=args.seed,
+            top_n_sigma=args.top_n_sigma,
+            p_less=args.p_less,
+            typical_p=args.typical_p,
+        )
+        logprobs = mx.log(
+            mx.array([[0.5, 0.3, 0.2], [0.2, 0.5, 0.3], [0.3, 0.2, 0.5]] * 128)
+        ).astype(dtype)
+        if positioned:
+            row_ids = [0] * len(logprobs)
+            positions = list(range(len(logprobs)))
+            keys = generation._position_keys(args.seed, row_ids, positions)
+
+            # Supply the same draws to main's standard sampler without
+            # duplicating its filtering logic in this compatibility test.
+            def categorical(logits, temperature):
+                return mx.vmap(
+                    lambda row, key: mx.random.categorical(
+                        row * (1 / temperature), key=key
+                    )
+                )(logits, keys)
+
+            monkeypatch.setattr(sample_utils, "categorical_sampling", categorical)
+            expected = _sample_with_positions(
+                reference, logprobs, row_ids=row_ids, positions=positions
+            )
+            actual = _sample_with_positions(
+                sampler, logprobs, row_ids=row_ids, positions=positions
+            )
+        else:
+            mx.random.seed(21)
+            expected = reference(logprobs)
+            mx.eval(expected)
+            mx.random.seed(21)
+            actual = sampler(logprobs)
+        assert actual.tolist() == expected.tolist()
+
+    @pytest.mark.parametrize("resumable", [False, True])
+    @pytest.mark.parametrize(
+        "options",
+        [
+            {},
+            {"top_k": 2},
+            {"top_n_sigma": 1.5},
+            {"p_less": True},
+            {"typical_p": 0.95},
+            {"top_n_sigma": 1.5, "p_less": True, "typical_p": 0.3},
+        ],
+    )
+    def test_batch_sampler_preserves_standard_rng(
+        self, monkeypatch, resumable, options
+    ):
+        from mlx_vlm.generate.ar import _sample_with_positions
+
+        gen, batches = _worker_setup(monkeypatch)
+        args = Args(max_tokens=1, temperature=0.5, top_p=0.7, seed=91, **options)
+        session = sessions.InferenceSession() if resumable else None
+        queue = Queue()
+        gen.requests.put(
+            generation.QueuedGenerationRequest(
+                rqueue=queue,
+                raw_inputs={"request_id": 1},
+                prompt_tokens=1,
+                args=args,
+                session=session,
+            )
+        )
+        with _running(gen):
+            if resumable:
+                queue.get(timeout=1)
+                assert len(list(session.reader(timeout=1))) == 1
+            else:
+                assert len(_drain(queue)[1]) == 1
+
+        logprobs = mx.log(mx.array([[0.5, 0.3, 0.2]] * 128))
+
+        def draws(sampler):
+            mx.random.seed(21)
+            result = []
+            for position in range(3):
+                result.append(
+                    _sample_with_positions(
+                        sampler,
+                        logprobs,
+                        row_ids=[0] * len(logprobs),
+                        positions=[position] * len(logprobs),
+                    ).tolist()
+                )
+                # Interleaved work must consume the same shared RNG stream.
+                result.append(mx.random.uniform(shape=(8,)).tolist())
+            return result
+
+        assert draws(batches[0].kwargs["sampler"]) == draws(gen._make_sampler(args))
 
     @pytest.mark.parametrize("temperature", [0.0, 1e-300, 1e-5, 0.009, 0.01, 0.1])
     @pytest.mark.parametrize(
@@ -4879,8 +7583,17 @@ class TestResponseGenerator:
             ),
             ({}, "1", dict(enable_thinking=True)),
             ({}, "0", dict(enable_thinking=False)),
+            (dict(max_completion_tokens=5), "0", dict(max_tokens=5)),
+            (dict(max_tokens=256, max_completion_tokens=5), "0", dict(max_tokens=5)),
         ],
-        ids=["explicit", "effort", "default-on", "default-off"],
+        ids=[
+            "explicit",
+            "effort",
+            "default-on",
+            "default-off",
+            "max-completion-tokens",
+            "max-completion-tokens-wins",
+        ],
     )
     def test_build_generation_arguments(self, monkeypatch, options, env, expected):
         monkeypatch.setenv("MLX_VLM_ENABLE_THINKING", env)
@@ -4899,6 +7612,7 @@ class TestResponseGenerator:
         flags = [
             ("model", "PRELOAD_MODEL", "demo"),
             ("image-model", "PRELOAD_IMAGE_MODEL", "image-demo"),
+            ("mesh-model", "PRELOAD_MESH_MODEL", "mesh-demo"),
             ("tts-model", "PRELOAD_TTS_MODEL", "tts-demo"),
             ("stt-model", "PRELOAD_STT_MODEL", "stt-demo"),
             ("decision-model", "PRELOAD_DECISION_MODEL", "decision-demo"),
@@ -4939,6 +7653,7 @@ class TestResponseGenerator:
     def test_lifespan_continues_when_optional_preload_fails(self, monkeypatch):
         kinds = dict(
             MODEL="text_generation",
+            MESH_MODEL="mesh_generation",
             TTS_MODEL="audio_tts",
             STT_MODEL="audio_stt",
             EMBEDDING_MODEL="embedding",
@@ -4949,7 +7664,10 @@ class TestResponseGenerator:
             monkeypatch.setenv("MLX_VLM_PRELOAD_" + key, kind)
         calls = []
 
-        def load(model_path, adapter_path=None, *, model_kind="auto"):
+        def load(
+            model_path, adapter_path=None, *, model_kind="auto", cancel_event=None
+        ):
+            assert (cancel_event is not None) == (model_kind == "text_generation")
             calls.append(model_kind)
             if model_kind == "audio_stt":
                 raise server.HTTPException(
@@ -4963,7 +7681,12 @@ class TestResponseGenerator:
 
         async def run():
             async with server._app_module.lifespan(server.app):
-                pass
+
+                async def wait_for_preloads():
+                    while server.runtime.preload_in_progress:
+                        await asyncio.sleep(0.001)
+
+                await asyncio.wait_for(wait_for_preloads(), 5)
 
         asyncio.run(run())
         assert calls == list(kinds.values())
@@ -5131,9 +7854,509 @@ def test_thinking_stream_markers(family, enabled):
     assert _thoughts(_feed_thinking(state, [t.text for t in tokens])) == expected
 
 
+@pytest.mark.parametrize("field", ["reasoning_content", "reasoning", "thinking"])
+@pytest.mark.parametrize(
+    "prefix,text,expected",
+    [
+        ("<think>", "Think.</think>\nAnswer.", ("Think.", "Answer.")),
+        ("<think></think>", "Answer.", ("", "Answer.")),
+        ("<think>", "Unfinished", ("Unfinished", "")),
+        ("", "<think>Think.</think>Answer.", ("Think.", "Answer.")),
+    ],
+)
+def test_response_template_prefilled_thinking(field, prefix, text, expected):
+    tokenizer = _ResponseTemplateTokenizer(
+        {
+            "start_anchor_pattern": r"<\|im_start\|>assistant\n",
+            "fields": {
+                field: {
+                    "open_pattern": r"<think>\n?",
+                    "close_pattern": r"</think>\s*",
+                    "content": "text",
+                },
+                "content": {"close_pattern": r"<\|im_end\|>\s*", "content": "text"},
+            },
+        }
+    )
+    prompt = (
+        "<|im_start|>assistant\n<think>Old.</think>Old answer.<|im_end|>\n"
+        "<|im_start|>user\nHello<|im_end|>\n<|im_start|>assistant\n" + prefix
+    )
+    processor = NS(tokenizer=tokenizer)
+    state = server.make_response_stream_state(processor, prompt=prompt)
+    deltas = _feed_thinking(state, list(text), last=True)
+    assert _thoughts(deltas) == expected
+    if "</think>" in text:
+        assert any(delta.thinking_closed for delta in deltas)
+    assert server._split_thinking(text, processor=processor, prompt=prompt) == (
+        expected[0] or None,
+        expected[1],
+    )
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_response_template_thinking_field(client, api, stream, batched):
+    # MedGemma names the thought channel "thinking" in its response template.
+    processor = _template_processor(
+        {
+            "start_anchor": ["<|turn>model\n", "<tool_response|>"],
+            "fields": {
+                "thinking": {
+                    "open": "<|channel>thought\n",
+                    "close": "<channel|>",
+                    "content": "text",
+                },
+                "content": {"close": "<turn|>", "content": "text"},
+            },
+        }
+    )
+    output = "<|channel>thought\nCheck the arithmetic.<channel|>391<turn|>"
+    tokens = [*map(_token, output), _token(finish_reason="stop")]
+    with _endpoint(
+        processor=processor,
+        template="<|turn>user\n17 * 23?<turn|>\n<|turn>model\n",
+        result=_result(output, finish_reason="stop"),
+        chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
+        generator=_streaming(tokens) if batched else None,
+    ):
+        response = _post(client, api, stream=stream, enable_thinking=True)
+    assert response.status_code == 200, response.text
+    if stream:
+        actual = _thinking_text(response, api)
+    else:
+        body = response.json()
+        if api == "chat":
+            message = body["choices"][0]["message"]
+            actual = message["reasoning_content"], message["content"]
+        elif api == "responses":
+            reasoning = [
+                part
+                for item in body["output"]
+                if item["type"] == "reasoning"
+                for part in item["summary"]
+            ]
+            actual = _joined(reasoning, "text"), body["output_text"]
+        else:
+            actual = _joined(body["content"], "thinking"), _joined(
+                body["content"], "text"
+            )
+    assert actual == ("Check the arithmetic.", "391")
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize(
+    "anchor",
+    [
+        {"start_anchor": "<|im_start|>assistant\n"},
+        {"start_anchor": ["<|im_start|>assistant\n", "<|tool_response|>"]},
+        {"start_anchor_pattern": r"<\|im_start\|>assistant\n"},
+    ],
+)
+def test_response_template_missing_anchor(client, api, stream, batched, anchor):
+    tokenizer = _ResponseTemplateTokenizer(
+        {**anchor, "fields": {"content": {"content": "text"}}}
+    )
+    result = _result("4.", finish_reason="stop")
+    worker = _streaming([_token("4.", finish_reason="stop")]) if batched else None
+    with _endpoint(
+        processor=NS(tokenizer=tokenizer),
+        template="user: Hello\nAssistant:",
+        result=result,
+        chunks=[result],
+        generator=worker,
+    ):
+        response = _post(client, api, stream=stream)
+    assert response.status_code == 200, response.text
+    if stream:
+        assert _thinking_text(response, api) == ("", "4.")
+        if api == "responses":
+            assert _completed_response(response)["output_text"] == "4."
+    else:
+        body = response.json()
+        if api == "chat":
+            assert body["choices"][0]["message"]["content"] == "4."
+        elif api == "responses":
+            assert body["output_text"] == "4."
+        else:
+            assert _joined(body["content"], "text") == "4."
+
+
+@pytest.fixture(params=["inkling", "muse"])
+def template_tool_case(request):
+    if request.param == "inkling":
+        thinking, content, call = [
+            "<|message_model|>" + part
+            for part in _INKLING_CALL.split("<|message_model|>")[1:]
+        ]
+        return NS(
+            parser="inkling",
+            template=_INKLING_RESPONSE_TEMPLATE,
+            thinking=thinking,
+            content=content,
+            call=call,
+            malformed=call.replace('{"city":"Warsaw"}', "{city}"),
+            truncated=call.split("Warsaw")[0] + "War",
+        )
+    thinking, call = _MUSE_CALL.split("<|start|>", 1)
+    call = "<|start|>" + call + "<|eom|>"
+    return NS(
+        parser="atem",
+        template=_MUSE_RESPONSE_TEMPLATE,
+        thinking=thinking,
+        content="<|start|>assistant to=user<|message|>Checking.<|eom|>",
+        call=call,
+        malformed=call.replace('name="get_weather"', ""),
+        truncated=call.split("Warsaw")[0] + "War",
+    )
+
+
+def _assert_tool_parse_error(response, api, stream):
+    assert response.status_code == (200 if stream or api == "responses" else 500)
+    if stream:
+        events = _data(response)
+        if api == "responses":
+            failures = [
+                e["response"] for e in events if e.get("type") == "response.failed"
+            ]
+            assert len(failures) == 1
+            body = failures[0]
+            assert not any(
+                e.get("type") in ("response.completed", "response.incomplete")
+                for e in events
+            )
+        else:
+            failures = [e for e in events if "error" in e]
+            assert len(failures) == 1
+            body = failures[0]
+            assert not any(
+                c.get("finish_reason") for e in events for c in e.get("choices", [])
+            )
+            assert not any(
+                e.get("type") in ("message_stop", "message_delta") for e in events
+            )
+    else:
+        body = response.json()
+    if api == "responses":
+        assert body["status"] == "failed"
+    error = body["error"]
+    assert error["message"].endswith(
+        "The model generated tool calls, but none could be parsed."
+    )
+    if api == "messages":
+        assert error["type"] == "api_error"
+    else:
+        assert error["code"] == "tool_call_parse_error"
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("alone", [False, True], ids=["after-text", "alone"])
+@pytest.mark.parametrize(
+    "failure,finish",
+    [
+        (
+            "cut-off",
+            dict(chat="length", responses="incomplete", messages="max_tokens"),
+        ),
+        (
+            "malformed",
+            dict(chat="stop", responses="completed", messages="end_turn"),
+        ),
+        ("unterminated", dict(chat="stop", responses="completed", messages="end_turn")),
+    ],
+    ids=["cut-off", "malformed", "unterminated"],
+)
+def test_response_template_undecodable_tool_call(
+    client, api, stream, batched, alone, failure, finish, template_tool_case
+):
+    case = template_tool_case
+    output = ("" if alone else case.thinking + case.content) + (
+        case.truncated if failure in ("cut-off", "unterminated") else case.malformed
+    )
+    chunks = [output[i : i + 9] for i in range(0, len(output), 9)]
+    tokens = [*map(_token, chunks), _token(finish_reason=finish["chat"])]
+    payload = dict(tools=[_tool(api=api)], stream=stream)
+    if api == "messages":
+        payload.update(thinking=dict(type="enabled", budget_tokens=4), max_tokens=8)
+    with _endpoint(
+        processor=_template_processor(case.template),
+        result=_result(output, finish_reason=finish["chat"]),
+        chunks=[
+            _result(token.text, finish_reason=token.finish_reason) for token in tokens
+        ],
+        generator=_streaming(tokens) if batched else None,
+        parser=load_tool_module(case.parser),
+    ):
+        response = _post(client, api, **payload)
+    if failure != "cut-off":
+        _assert_tool_parse_error(response, api, stream)
+        if stream:
+            assert _thinking_text(response, api) == (
+                ("", "") if alone else ("I need the weather tool.", "Checking.")
+            )
+        elif api == "responses":
+            assert response.json()["output_text"] == ("" if alone else "Checking.")
+        return
+    assert response.status_code == 200, response.text
+    assert "<|" not in response.text
+    if stream and case.parser == "inkling" and api in ("chat", "responses"):
+        events = _data(response)
+        if api == "chat":
+            partial = [
+                c["function"]
+                for e in events
+                for x in e.get("choices") or []
+                for c in x["delta"].get("tool_calls") or []
+            ]
+            assert _joined(partial, "arguments") == '{"city":"War'
+        else:
+            partial = [
+                e
+                for e in events
+                if e["type"] == "response.function_call_arguments.delta"
+            ]
+            assert _joined(partial, "delta") == '{"city":"War'
+    else:
+        assert "city" not in response.text
+    if stream:
+        reasoning, content = _thinking_text(response, api)
+        if api == "chat":
+            (finished,) = [
+                choice["finish_reason"]
+                for event in _data(response)
+                for choice in event.get("choices") or []
+                if choice.get("finish_reason")
+            ]
+        elif api == "responses":
+            finished = _completed_response(response)["status"]
+        else:
+            finished = _anthropic_stream_stop(response)[0]
+    else:
+        body = response.json()
+        if api == "chat":
+            choice = body["choices"][0]
+            reasoning = choice["message"]["reasoning_content"]
+            content, finished = choice["message"]["content"], choice["finish_reason"]
+        elif api == "responses":
+            reasoning = _joined(
+                [
+                    part
+                    for item in body["output"]
+                    if item["type"] == "reasoning"
+                    for part in item["summary"]
+                ],
+                "text",
+            )
+            content, finished = body["output_text"], body["status"]
+        else:
+            reasoning = _joined(body["content"], "thinking")
+            content, finished = _joined(body["content"], "text"), body["stop_reason"]
+    assert (reasoning or "", content or "") == (
+        ("", "") if alone else ("I need the weather tool.", "Checking.")
+    )
+    assert finished == finish[api]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("alone", [False, True], ids=["after-text", "alone"])
+def test_response_template_tool_call_without_arguments(client, stream, alone):
+    # The tool parser reads a call that has no `args`; the template's transform
+    # does not, and the call must not take the turn's text with it.
+    start = _INKLING_CALL.index("<|message_model|>get_weather") if alone else 0
+    output = _INKLING_CALL[start:].replace(',"args":{"city":"Warsaw"}', "")
+    with _endpoint(
+        processor=_inkling_processor(),
+        result=_result(output),
+        generator=_streaming([_token(output), _token(finish_reason="stop")]),
+        parser=load_tool_module("inkling"),
+    ):
+        response = _post(client, tools=[_tool()], stream=stream)
+    result = _chat_tool_result(response, stream)
+    assert result.calls == [("get_weather", {})]
+    assert (result.reasoning_content, result.content) == (
+        ("", "") if alone else ("I need the weather tool.", "Checking.")
+    )
+    assert "<|" not in response.text
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_response_template_tool_call_without_tools(client, stream):
+    # A call written for a request that sent no tools is not content, whether
+    # or not the response is streamed.
+    call = _INKLING_CALL[_INKLING_CALL.index("<|message_model|>get_weather") :]
+    with _endpoint(
+        processor=_inkling_processor(),
+        result=_result(call),
+        generator=_streaming([_token(call), _token(finish_reason="stop")]),
+    ):
+        response = _post(client, stream=stream)
+    assert response.status_code == 200, response.text
+    assert "get_weather" not in response.text
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+@pytest.mark.parametrize("truncated", [False, True])
+def test_response_template_keeps_valid_calls_beside_errors(
+    client, api, stream, batched, template_tool_case, truncated
+):
+    case = template_tool_case
+    output = case.thinking + case.malformed + case.call + case.malformed + case.content
+    if truncated:
+        output = case.thinking + case.content + case.call + case.truncated
+    finish_reason = "length" if truncated else "stop"
+    chunks = [output[i : i + 7] for i in range(0, len(output), 7)]
+    tokens = [*map(_token, chunks), _token(finish_reason=finish_reason)]
+    payload = dict(stream=stream, tools=[_tool(api=api)])
+    if api == "messages":
+        payload.update(thinking=dict(type="enabled", budget_tokens=4), max_tokens=8)
+    with _endpoint(
+        processor=_template_processor(case.template),
+        result=_result(output, finish_reason=finish_reason),
+        chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
+        generator=_streaming(tokens) if batched else None,
+        parser=load_tool_module(case.parser),
+    ):
+        response = _post(client, api, **payload)
+    assert response.status_code == 200, response.text
+    if api == "chat":
+        result = _chat_tool_result(
+            response,
+            stream,
+            "length" if truncated else "tool_calls",
+            expected_partial=(
+                {"name": "get_weather", "arguments": '{"city":"War'}
+                if stream and truncated and case.parser == "inkling"
+                else None
+            ),
+        )
+        assert result.calls == [("get_weather", {"city": "Warsaw"})]
+        assert (result.reasoning_content, result.content) == (
+            "I need the weather tool.",
+            "Checking.",
+        )
+    elif api == "responses":
+        body = (
+            next(
+                e["response"]
+                for e in _data(response)
+                if e.get("type") in ("response.completed", "response.incomplete")
+            )
+            if stream
+            else response.json()
+        )
+        assert body["status"] == ("incomplete" if truncated else "completed")
+        calls = [item for item in body["output"] if item["type"] == "function_call"]
+        if stream and truncated and case.parser == "inkling":
+            partial = calls.pop()
+            assert partial["status"] == "incomplete"
+            assert partial["arguments"] == '{"city":"War'
+        assert [(c["name"], json.loads(c["arguments"])) for c in calls] == [
+            ("get_weather", {"city": "Warsaw"})
+        ]
+        if stream:
+            assert _thinking_text(response, api) == (
+                "I need the weather tool.",
+                "Checking.",
+            )
+    elif stream:
+        events = _data(response)
+        blocks = [
+            e["content_block"]
+            for e in events
+            if e.get("type") == "content_block_start"
+            and e["content_block"]["type"] == "tool_use"
+        ]
+        assert len(blocks) == 1 and blocks[0]["name"] == "get_weather"
+        args = _joined(
+            [e["delta"] for e in events if e.get("type") == "content_block_delta"],
+            "partial_json",
+        )
+        assert json.loads(args) == {"city": "Warsaw"}
+        assert _thinking_text(response, api) == (
+            "I need the weather tool.",
+            "Checking.",
+        )
+        assert _anthropic_stream_stop(response)[0] == (
+            "max_tokens" if truncated else "tool_use"
+        )
+    else:
+        body = response.json()
+        calls = [c for c in body["content"] if c["type"] == "tool_use"]
+        assert [(c["name"], c["input"]) for c in calls] == [
+            ("get_weather", {"city": "Warsaw"})
+        ]
+        assert _joined(body["content"], "thinking") == "I need the weather tool."
+        assert _joined(body["content"], "text") == "Checking."
+        assert body["stop_reason"] == ("max_tokens" if truncated else "tool_use")
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("batched", [False, True])
+def test_tool_parse_failure_without_response_template(client, api, stream, batched):
+    output = "Hello.<tool_call>{broken}</tool_call>"
+    tokens = [_token(output), _token(finish_reason="stop")]
+    with _endpoint(
+        result=_result(output, finish_reason="stop"),
+        chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
+        generator=_streaming(tokens) if batched else None,
+        parser=_JSON_TOOLS,
+    ):
+        response = _post(client, api, stream=stream, tools=[_tool(api=api)])
+    _assert_tool_parse_error(response, api, stream)
+    assert "{broken}" not in response.text and "<tool_call>" not in response.text
+
+
+@pytest.mark.parametrize("separator", ["", "\n", " / "])
+@pytest.mark.parametrize("chunk_size", [1, 7, 4096])
+@pytest.mark.parametrize("prefilled", [False, True])
+def test_inkling_processor_legacy_join(separator, chunk_size, prefilled):
+    template = {
+        "start_anchor": "<assistant>",
+        "fields": {
+            name: {
+                "open": opening,
+                "close": "</part>",
+                "content": "text",
+                "content_args": {"strip": False},
+                "repeats": True,
+                "join": separator,
+            }
+            for name, opening in (
+                ("reasoning_content", "<thought>"),
+                ("content", "<answer>"),
+            )
+        },
+    }
+    processor = _inkling_processor(template)
+    text = (
+        "<thought>First.</part><thought>Second.</part>"
+        "<answer>Hello.</part><answer></part><answer>Again.</part>"
+    )
+    prompt = "<assistant><thought>" if prefilled else ""
+    if prefilled:
+        text = text.removeprefix("<thought>")
+    expected = (
+        separator.join(["First.", "Second."]),
+        separator.join(["Hello.", "", "Again."]),
+    )
+    state = server.make_response_stream_state(processor, prompt=prompt)
+    chunks = [text[i : i + chunk_size] for i in range(0, len(text), chunk_size)]
+    assert _thoughts(_feed_thinking(state, chunks, last=True)) == expected
+    assert server._split_thinking(text, processor=processor, prompt=prompt) == expected
+    assert processor.tokenizer._tokenizer.response_template == template
+
+
 def test_response_template_thinking_stream():
     state = server.make_response_stream_state(
-        NS(tokenizer=_MuseResponseTemplateTokenizer()),
+        NS(tokenizer=_ResponseTemplateTokenizer(_MUSE_RESPONSE_TEMPLATE)),
         thinking_start_token="unused-start",
         thinking_end_token="unused-end",
     )
@@ -5307,6 +8530,25 @@ class TestReranking:
             )
         fake.cache.assert_called_once_with("reranker", model_kind="reranker")
 
+    @pytest.mark.parametrize("fails", [False, True])
+    def test_clears_mlx_cache(self, client, fails):
+        kwargs = (
+            dict(side_effect=ValueError("boom"))
+            if fails
+            else dict(return_value=([0.5], 1))
+        )
+        with (
+            _endpoint(),
+            patch.object(reranking, "score_documents", **kwargs),
+            patch.object(reranking.mx, "clear_cache") as clear_cache,
+        ):
+            response = client.post(
+                "/v1/rerank",
+                json=dict(query="query", documents=["document"], model="reranker"),
+            )
+        assert response.status_code == (400 if fails else 200)
+        clear_cache.assert_called_once_with()
+
     @pytest.mark.parametrize(
         "value,expected",
         [
@@ -5443,18 +8685,51 @@ class TestReranking:
             model, hidden, padding, tokenizer
         ) == pytest.approx([1 / (1 + math.exp(-4)), 1 / (1 + math.exp(6))])
 
-    @pytest.mark.parametrize(
-        "value",
-        [
-            [1, 2, 3],
-            {"input_ids": [1, 2, 3]},
-            NS(input_ids=[1, 2, 3]),
-            NS(input_ids=[[1, 2, 3]]),
-            mx.array([1, 2, 3]),
-        ],
-    )
-    def test_input_ids(self, value):
-        assert reranking._input_ids(value) == [1, 2, 3]
+    def test_text_prompt_built_without_chat_template(self, monkeypatch):
+        # The text reranker prompt must not depend on the tokenizer's chat
+        # template: it is prefix + "<Instruct>: i\n<Query>: q\n<Document>: d"
+        # + suffix, all tokenized with add_special_tokens=False.
+        encoded = {}
+
+        def encode(text, add_special_tokens=False):
+            assert not add_special_tokens
+            if text not in encoded:
+                encoded[text] = list(range(len(encoded) * 10, len(encoded) * 10 + 2))
+            return encoded[text]
+
+        # No apply_chat_template attribute: using it would raise.
+        tokenizer = NS(
+            encode=encode,
+            pad_token_id=0,
+            eos_token_id=0,
+            unk_token_id=None,
+            convert_tokens_to_ids=lambda token: 0,
+        )
+        captured = []
+
+        def padded(tokenizer, sequences):
+            captured.extend(sequences)
+            return (
+                mx.zeros((len(sequences), 4), mx.int32),
+                mx.ones((len(sequences), 4), mx.int32),
+            )
+
+        monkeypatch.setattr(reranking, "_padded_tokens", padded)
+        inner = NS(
+            embed_tokens=lambda ids: mx.zeros((ids.shape[0], ids.shape[1], 1)),
+            layers=[],
+            norm=lambda hidden: hidden,
+        )
+        model = NS(language_model=NS(model=inner, lm_head=lambda hidden: hidden))
+        query = reranking.RerankItem(text="query")
+        document = reranking.RerankItem(text="document")
+        reranking._score_text_batch(model, tokenizer, query, [document], "instruct")
+        body = "<Instruct>: instruct\n<Query>: query\n<Document>: document"
+        assert captured == [
+            encoded[reranking.TEXT_PREFIX]
+            + encoded[body]
+            + encoded[reranking.TEXT_SUFFIX]
+        ]
 
     def test_packaged_template(self, tmp_path, monkeypatch):
         (tmp_path / "chat_template.jinja").write_text("template", encoding="utf-8")
@@ -5611,6 +8886,7 @@ def settings_client(monkeypatch, tmp_path):
             self.processor = NS()
             self.config = NS(model_type="test")
             self.apc_manager = kwargs["apc_manager"]
+            self.load_progress_callback = kwargs["load_progress_callback"]
             self.stopped = False
             generators.append(self)
 
@@ -5629,6 +8905,286 @@ def settings_client(monkeypatch, tmp_path):
         if not generator.stopped:
             generator.stop_and_join()
     client.close()
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_startup_preload_serves_progress_and_recovers(
+    settings_client, monkeypatch, fail
+):
+    _, generators = settings_client
+    for key in list(os.environ):
+        if key.startswith("MLX_VLM_PRELOAD_"):
+            monkeypatch.delenv(key)
+    monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", "demo")
+    monkeypatch.setenv("MLX_VLM_SERVER_API_KEY", "test-key")
+    entered, release = Event(), Event()
+    generator_class = server._app_module.ResponseGenerator
+    ready = generator_class.wait_until_ready
+
+    def loading(self):
+        self.load_progress_callback(
+            {"stage": "evaluating_layers", "completed_layers": 1, "total_layers": 2}
+        )
+        entered.set()
+        assert release.wait(5)
+        if fail and len(generators) == 1:
+            raise ValueError("broken checkpoint")
+        return ready(self)
+
+    monkeypatch.setattr(generator_class, "wait_until_ready", loading)
+    monkeypatch.setattr(
+        generator_class,
+        "_cpu_preprocess",
+        lambda *a, **k: {"input_ids": np.array([[1, 2, 3]])},
+        raising=False,
+    )
+    monkeypatch.setattr(openai, "apply_chat_template", lambda *a, **k: "prompt")
+    monkeypatch.setattr(
+        openai,
+        "_build_gen_args",
+        lambda *a, **k: NS(
+            to_template_kwargs=lambda: {}, preprocessing_kwargs=lambda: {}
+        ),
+    )
+
+    async def check():
+        async with server._app_module.lifespan(server.app):
+            # Lifespan startup has returned while the loader is still blocked.
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                async with httpx2.AsyncClient(
+                    transport=httpx2.ASGITransport(app=server.app),
+                    base_url="http://test",
+                    headers={"Authorization": "Bearer test-key"},
+                ) as client:
+                    denied = await client.get(
+                        "/health", headers={"Authorization": "wrong"}
+                    )
+                    assert denied.status_code == 401
+                    health = await asyncio.wait_for(client.get("/health"), 1)
+                    body = health.json()
+                    assert body["status"] == "healthy" and not body["model_ready"]
+                    assert body["preload_in_progress"] and body["loaded_model"] is None
+                    assert body["model_load_progress"]["stage_percent"] == 50.0
+                    metrics = (await client.get("/metrics")).json()["server"]
+                    assert metrics["model_load_progress"] == body["model_load_progress"]
+                    for route in (
+                        "/v1/responses",
+                        "/v1/chat/completions",
+                        "/v1/messages",
+                        "/v1/responses/input_tokens",
+                    ):
+                        pending = await client.post(
+                            route,
+                            json={
+                                "model": "demo",
+                                "input": "Hello",
+                                "messages": [{"role": "user", "content": "Hello"}],
+                                "max_tokens": 8,
+                            },
+                        )
+                        assert pending.status_code == 503
+                        assert pending.json()["detail"]["code"] == "model_loading"
+                        assert pending.headers["Retry-After"] == "1"
+                    assert (await client.post("/unload")).status_code == 409
+                    assert (
+                        await client.patch("/v1/settings", json={})
+                    ).status_code == 409
+                    assert len(generators) == 1
+                    release.set()
+
+                    async def finished():
+                        while server.runtime.preload_in_progress:
+                            await asyncio.sleep(0.001)
+
+                    await asyncio.wait_for(finished(), 2)
+                    body = (await client.get("/health")).json()
+                    assert body["model_ready"] is not fail
+                    assert body["model_load_progress"]["stage"] == (
+                        "failed" if fail else "ready"
+                    )
+                    if fail:
+                        assert generators[0].stopped
+                        assert (
+                            body["preload_failures"]["text_generation"]["error"]
+                            == "broken checkpoint"
+                        )
+                    # Successful preloads are reused; failed ones can be retried normally.
+                    retry = await client.post(
+                        "/v1/responses/input_tokens",
+                        json={"model": "demo", "input": "Hello"},
+                    )
+                    assert retry.status_code == 200
+                    assert len(generators) == (2 if fail else 1)
+                    assert (await client.get("/health")).json()["model_ready"]
+            finally:
+                release.set()
+        assert all(g.stopped for g in generators)
+        assert (
+            not server.runtime.model_cache and server.runtime.response_generator is None
+        )
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("cancel_shutdown", [False, True])
+def test_shutdown_cancels_preload_at_next_boundary(
+    settings_client, monkeypatch, cancel_shutdown
+):
+    _, generators = settings_client
+    monkeypatch.setenv("MLX_VLM_PRELOAD_MODEL", "demo")
+    monkeypatch.setenv("MLX_VLM_PRELOAD_MESH_MODEL", "must-not-start")
+    entered, release = Event(), Event()
+    generator_class = server._app_module.ResponseGenerator
+    ready = Mock(wraps=generator_class.wait_until_ready)
+
+    def loading(self):
+        self.load_progress_callback(
+            {"stage": "evaluating_layers", "completed_layers": 0, "total_layers": 2}
+        )
+        entered.set()
+        # Stand in for one indivisible native evaluation already in progress.
+        assert release.wait(5)
+        self.load_progress_callback(
+            {"stage": "evaluating_layers", "completed_layers": 1, "total_layers": 2}
+        )
+        return ready(self)
+
+    monkeypatch.setattr(generator_class, "wait_until_ready", loading)
+    mesh = Mock(side_effect=AssertionError("Shutdown must skip the next preload"))
+    monkeypatch.setattr(server._app_module, "load_3d_model", mesh)
+
+    async def check():
+        context = server._app_module.lifespan(server.app)
+        await context.__aenter__()
+        assert await asyncio.to_thread(entered.wait, 2)
+        closing = asyncio.create_task(context.__aexit__(None, None, None))
+        try:
+            await asyncio.sleep(0.05)
+            if cancel_shutdown:
+                closing.cancel()
+                await asyncio.sleep(0)
+            assert not closing.done() and not generators[0].stopped
+        finally:
+            release.set()
+            if cancel_shutdown:
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(closing, 2)
+            else:
+                await asyncio.wait_for(closing, 2)
+        assert generators[0].stopped and not server.runtime.model_cache
+        assert not server.runtime.preload_in_progress
+        assert not server.runtime.preload_failures
+        ready.assert_not_called()
+        mesh.assert_not_called()
+
+    asyncio.run(check())
+
+
+@pytest.mark.parametrize("when", ["before_start", "after_initialize"])
+def test_preload_cancellation_does_not_publish_model(settings_client, when):
+    _, generators = settings_client
+    stopping = Event()
+    if when == "before_start":
+        stopping.set()
+
+    original = server._app_module.ResponseGenerator.wait_until_ready
+
+    def ready(self):
+        result = original(self)
+        stopping.set()
+        return result
+
+    with patch.object(server._app_module.ResponseGenerator, "wait_until_ready", ready):
+        with pytest.raises(ModelLoadCancelled):
+            server._app_module.get_cached_model("demo", cancel_event=stopping)
+    assert len(generators) == (when == "after_initialize")
+    assert all(g.stopped for g in generators)
+    assert not server.runtime.model_cache
+    assert server.runtime.response_generator is None
+    assert server.runtime.apc_manager is None
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_local_loading_progress_is_observable_during_warmup(
+    settings_client, monkeypatch, fail
+):
+    _, generators = settings_client
+    entered, release = Event(), Event()
+    generator_class = server._app_module.ResponseGenerator
+    ready = generator_class.wait_until_ready
+
+    def loading(self):
+        self.load_progress_callback(
+            {
+                "stage": "evaluating_layers",
+                "completed_layers": 1,
+                "total_layers": 2,
+            }
+        )
+        entered.set()
+        assert release.wait(5)
+        if fail:
+            raise ValueError("broken checkpoint")
+        return ready(self)
+
+    monkeypatch.setattr(generator_class, "wait_until_ready", loading)
+    monkeypatch.setattr(
+        generator_class,
+        "_cpu_preprocess",
+        lambda *a, **k: {"input_ids": np.array([[1, 2, 3]])},
+        raising=False,
+    )
+    monkeypatch.setattr(openai, "apply_chat_template", lambda *a, **k: "prompt")
+    monkeypatch.setattr(
+        openai,
+        "_build_gen_args",
+        lambda *a, **k: NS(
+            to_template_kwargs=lambda: {}, preprocessing_kwargs=lambda: {}
+        ),
+    )
+
+    async def check():
+        async with httpx2.AsyncClient(
+            transport=httpx2.ASGITransport(app=server.app), base_url="http://test"
+        ) as client:
+            payload = {"model": "demo", "input": "Hello"}
+            pending = [
+                asyncio.create_task(
+                    client.post("/v1/responses/input_tokens", json=payload)
+                )
+                for _ in range(1 if fail else 2)
+            ]
+            try:
+                assert await asyncio.to_thread(entered.wait, 2)
+                health = await asyncio.wait_for(client.get("/health"), 1)
+                progress = health.json()["model_load_progress"]
+                assert progress["stage"] == "evaluating_layers"
+                assert progress["stage_percent"] == 50.0
+                assert (
+                    progress["completed_layers"] == 1 and progress["total_layers"] == 2
+                )
+                assert progress["model"] == "demo" and progress["elapsed_seconds"] >= 0
+                busy = await client.post("/unload")
+                assert busy.status_code == 409
+                assert busy.json()["detail"]["code"] == "model_loading"
+            finally:
+                release.set()
+                responses = await asyncio.gather(*pending)
+            assert all(r.status_code == (400 if fail else 200) for r in responses)
+            assert len(generators) == 1
+            progress = (await client.get("/health")).json()["model_load_progress"]
+            assert progress["stage"] == ("failed" if fail else "ready")
+            assert progress["stage_percent"] is None
+            if fail:
+                assert generators[0].stopped
+            else:
+                assert (await client.post("/unload")).status_code == 200
+                assert (await client.get("/health")).json()[
+                    "model_load_progress"
+                ] is None
+
+    asyncio.run(check())
 
 
 def test_apc_patch_reaches_next_model_request(settings_client, tmp_path):
@@ -5861,8 +9417,7 @@ def test_invalid_apc_values_are_rejected_without_reload(settings_client, name, v
 def test_generation_worker_closes_disk_after_final_store(tmp_path, fail):
     disk = apc.DiskBlockStore(tmp_path)
     manager = apc.APCManager(num_blocks=1, disk=disk)
-    generator = server.ResponseGenerator.__new__(server.ResponseGenerator)
-    generator.apc_manager = manager
+    generator = _generator(apc_manager=manager)
 
     def finish_request():
         cache = KVCache()
@@ -6162,23 +9717,61 @@ def test_tool_stream_matches_non_streamed_content(parser, text):
 _WEATHER_CALL = '<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>'
 
 
-def test_chat_fallback_stream_parses_tool_calls(client):
+@pytest.fixture(params=[False, True], ids=["no-template", "broken-template"])
+def fallback_processor(request):
+    if not request.param:
+        return None
+    tokenizer = _ResponseTemplateTokenizer({"fields": {}})
+    tokenizer.parse_response = Mock(side_effect=ValueError("invalid template"))
+    tokenizer.get_response_parser = Mock(side_effect=ValueError("invalid template"))
+    return NS(tokenizer=tokenizer)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_chat_fallback_parses_tool_calls(client, stream, fallback_processor):
     # Without a response generator the stream_generate fallback streamed the
     # raw tool-call markup as content and never emitted tool_calls.
     result = _result(f"Checking.{_WEATHER_CALL}", finish_reason="stop")
-    with _endpoint(chunks=[result], parser=_JSON_TOOLS):
-        response = _post(client, stream=True, tools=[_tool()])
-    deltas = _deltas(response)
-    assert _joined(deltas, "content") == "Checking."
-    calls = [call for delta in deltas for call in delta.get("tool_calls") or []]
-    assert [call["function"]["name"] for call in calls] == ["get_weather"]
-    reasons = [
-        choice["finish_reason"]
-        for chunk in _data(response)
-        for choice in chunk.get("choices") or []
-        if choice.get("finish_reason")
-    ]
-    assert reasons == ["tool_calls"]
+    with _endpoint(
+        result=result, chunks=[result], parser=_JSON_TOOLS, processor=fallback_processor
+    ):
+        response = _post(client, stream=stream, tools=[_tool()])
+    parsed = _chat_tool_result(response, stream)
+    assert parsed.content == "Checking."
+    assert parsed.calls == [("get_weather", {})]
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        (
+            f"Use the closing tag </think> in XML. {_WEATHER_CALL}Done.",
+            "Use the closing tag  in XML.  Done.",
+        ),
+        (
+            f"<mm:think>First</mm:think>Before{_WEATHER_CALL}<think>Second</think>After",
+            "Before SecondAfter",
+        ),
+    ],
+    ids=["literal-close-marker", "mixed-thinking-markers"],
+)
+def test_chat_nonstream_tool_cleanup_preserves_fallback_content(
+    client, continuous, fallback_processor, text, expected
+):
+    result = _result(text, finish_reason="stop")
+    with _endpoint(
+        result=result,
+        generator=(
+            _streaming([_token(text, finish_reason="stop")]) if continuous else None
+        ),
+        parser=_JSON_TOOLS,
+        processor=fallback_processor,
+    ):
+        response = _post(client, tools=[_tool()])
+    parsed = _chat_tool_result(response, stream=False)
+    assert parsed.content == expected
+    assert parsed.calls == [("get_weather", {})]
 
 
 @pytest.mark.parametrize("api", ["chat", "responses", "messages"])
@@ -6284,13 +9877,19 @@ def test_anthropic_unfinished_call_matches_stream(
 
     with _endpoint(parser=_JSON_TOOLS, **endpoint_options()):
         response = _post(client, "messages", tools=[_tool(api="messages")])
-    assert response.status_code == 200, response.text
-    blocks = response.json()["content"]
-    assert "".join(b["text"] for b in blocks if b["type"] == "text") == expected
-    assert sum(b["type"] == "tool_use" for b in blocks) == int(completed_call)
+    failed = not completed_call and finish_reason != "length"
+    if failed:
+        _assert_tool_parse_error(response, "messages", False)
+    else:
+        assert response.status_code == 200, response.text
+        blocks = response.json()["content"]
+        assert "".join(b["text"] for b in blocks if b["type"] == "text") == expected
+        assert sum(b["type"] == "tool_use" for b in blocks) == int(completed_call)
 
     with _endpoint(parser=_JSON_TOOLS, **endpoint_options()):
         response = _post(client, "messages", stream=True, tools=[_tool(api="messages")])
+    if failed:
+        _assert_tool_parse_error(response, "messages", True)
     assert _joined(_deltas(response, "messages"), "text") == expected
     tool_blocks = [
         item["content_block"]
@@ -6446,7 +10045,196 @@ def test_audio_transcription_request(
     else:
         assert response.json() == {"text": text}
     assert {key: fake.calls[0][key] for key in forwarded} == forwarded
+    assert fake.calls[0]["max_tokens"] == 1024
     loader.assert_called_once_with("fake-stt", model_kind="audio_stt")
+
+
+@pytest.mark.parametrize(
+    "generate, options, expected",
+    [
+        (lambda audio, *, max_tokens=16384: max_tokens, {}, None),
+        (lambda audio, *, max_tokens=None: max_tokens, {}, None),
+        (lambda audio, *, max_tokens=16384: max_tokens, {"max_tokens": 0}, 0),
+        (lambda audio, *, max_tokens: max_tokens, {}, 1024),
+        (lambda audio: None, {"max_tokens": 3}, None),
+    ],
+    ids=["model-default", "none-default", "explicit-cap", "required", "unsupported"],
+)
+def test_audio_transcription_budget(generate, options, expected):
+    request = server_audio.AudioTranscriptionRequest(model="test", **options)
+    kwargs = server_audio._build_stt_generate_kwargs(
+        NS(generate=generate), request, translate=False
+    )
+    assert kwargs.get("max_tokens") == expected
+
+
+def test_transcription_token_count_does_not_imply_truncation(audio_client, monkeypatch):
+    fake, _ = _audio_backend(
+        monkeypatch, {"text": "Transcript", "generation_tokens": 64}
+    )
+    monkeypatch.setattr(
+        server_audio, "audio_read", lambda *a, **kw: (np.zeros(160), 16000)
+    )
+    response = _upload(audio_client, max_tokens="64")
+    assert response.status_code == 200
+    assert fake.calls[0]["max_tokens"] == 64
+    assert response.json() == {"text": "Transcript"}
+    assert "x-mlx-finish-reason" not in response.headers
+    assert audio_client.get("/metrics").json()["latest"]["finish_reason"] is None
+
+
+@pytest.mark.parametrize("response_format", ["json", "text", "ndjson"])
+def test_transcription_reports_backend_finish_reason(
+    audio_client, monkeypatch, response_format
+):
+    fake, _ = _audio_backend(monkeypatch)
+    monkeypatch.setattr(
+        server_audio, "audio_read", lambda *a, **kw: (np.zeros(160), 16000)
+    )
+
+    def generate(audio, *, stream=False, **kwargs):
+        if stream:
+            return iter(
+                [
+                    {"text": "Partial"},
+                    {"text": "", "is_final": True, "finish_reason": "length"},
+                ]
+            )
+        return NS(text="Partial", finish_reason="length")
+
+    monkeypatch.setattr(fake, "generate", generate)
+    response = _upload(
+        audio_client,
+        response_format=response_format,
+        stream=str(response_format == "ndjson").lower(),
+    )
+    assert response.status_code == 200
+    if response_format == "ndjson":
+        first, final = map(json.loads, response.text.splitlines())
+        assert first["text"] == "Partial"
+        assert "finish_reason" not in first
+        assert final["is_final"]
+        assert final["finish_reason"] == "length"
+    elif response_format == "text":
+        assert response.text == "Partial"
+        assert response.headers["x-mlx-finish-reason"] == "length"
+    else:
+        assert response.json() == {"text": "Partial", "finish_reason": "length"}
+    assert audio_client.get("/metrics").json()["latest"]["finish_reason"] == "length"
+
+
+@pytest.mark.parametrize(
+    "endpoint, options, expected",
+    [
+        ("transcriptions", {}, {"task": "asr"}),
+        (
+            "transcriptions",
+            {"task": "qa", "prompt": "What time is the meeting?"},
+            {"task": "qa", "prompt": "What time is the meeting?"},
+        ),
+        (
+            "transcriptions",
+            {"task": "qa", "system_prompt": "Answer the spoken question."},
+            {"task": "qa", "system_prompt": "Answer the spoken question."},
+        ),
+        ("transcriptions", {"task": "saa"}, {"task": "saa"}),
+        ("transcriptions", {"task": "rich"}, {"task": "rich"}),
+        (
+            "translations",
+            {"task": "saa", "language": "German"},
+            {"task": "translate", "language": "German"},
+        ),
+    ],
+    ids=[
+        "default",
+        "audio-question",
+        "spoken-request",
+        "speakers",
+        "rich",
+        "translate",
+    ],
+)
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "stream"])
+def test_audio_native_task_and_prompt(
+    audio_client, monkeypatch, endpoint, options, expected, stream
+):
+    fake, _ = _audio_backend(monkeypatch, {"text": "answer"})
+    calls = []
+
+    def generate(
+        audio,
+        *,
+        task="asr",
+        prompt=None,
+        system_prompt=None,
+        language=None,
+        stream=False,
+        **kwargs,
+    ):
+        assert Path(audio).exists()
+        calls.append(
+            dict(
+                task=task, prompt=prompt, system_prompt=system_prompt, language=language
+            )
+        )
+        assert "context" not in kwargs
+        result = {"text": "answer"}
+        return iter([result]) if stream else result
+
+    monkeypatch.setattr(fake, "generate", generate)
+    monkeypatch.setattr(
+        server_audio,
+        "audio_read",
+        lambda buffer, always_2d=False: (np.zeros(160, dtype=np.float32), 16000),
+    )
+    response = _upload(audio_client, endpoint, stream=str(stream).lower(), **options)
+    assert response.status_code == 200, response.text
+    assert response.json() == {"text": "answer"}
+    assert len(calls) == 1
+    assert {
+        key: value for key, value in calls[0].items() if value is not None
+    } == expected
+
+
+@pytest.mark.parametrize(
+    "generate, options, expected",
+    [
+        (
+            lambda audio, *, prompt=None, context=None, **kwargs: (prompt, context),
+            {"context": "existing context"},
+            ("instruction", "existing context"),
+        ),
+        (lambda audio, *, context=None, **kwargs: context, {}, "instruction"),
+        (lambda audio, *, text=None, **kwargs: text, {}, "instruction"),
+        (
+            lambda audio, *, context=None, **kwargs: context,
+            {"context": "existing context"},
+            "existing context",
+        ),
+        (
+            lambda audio, *, text=None, **kwargs: text,
+            {"text": "existing text"},
+            "existing text",
+        ),
+        (lambda audio, **kwargs: kwargs["context"], {}, "instruction"),
+    ],
+    ids=[
+        "native-prompt",
+        "context",
+        "text",
+        "keep-context",
+        "keep-text",
+        "kwargs-only",
+    ],
+)
+def test_audio_prompt_uses_explicit_parameter(generate, options, expected):
+    request = server_audio.AudioTranscriptionRequest(
+        model="test", prompt="instruction", **options
+    )
+    kwargs = server_audio._build_stt_generate_kwargs(
+        NS(generate=generate), request, translate=False
+    )
+    assert generate("audio.wav", **kwargs) == expected
 
 
 @pytest.mark.usefixtures("reset_audio_runtime")
@@ -6500,6 +10288,323 @@ def _speaker_upload(client, kind, samples=None, **fields):
         files={"file": ("audio.f32", samples.tobytes(), "application/octet-stream")},
         data={"input_format": "pcm_f32le", **fields},
     )
+
+
+@dataclass
+class _LiveSpeakerState:
+    samples_received: int = 0
+    finished: bool = False
+
+
+class _LiveSpeakerModel:
+    def __init__(self):
+        self.config, self.fail, self.threads = "saved-recording", False, []
+
+    def init_streaming_state(self):
+        return _LiveSpeakerState()
+
+    def set_streaming_config(self, value):
+        self.config = value
+
+    def feed(self, pcm, state, sample_rate=16000, final=False):
+        if self.fail:
+            raise RuntimeError("cancelled")
+        assert not state.finished
+        self.threads.append(get_ident())
+        start = state.samples_received / 16000
+        state.samples_received += len(pcm)
+        state.finished = final
+        segment = NS(
+            start=start, end=start + (len(pcm) / 16000 if len(pcm) else 0.01), speaker=1
+        )
+        return NS(segments=[segment]), state
+
+
+@pytest.fixture
+def live_speakers(monkeypatch):
+    case = NS(model=_LiveSpeakerModel(), sessions=LiveDiarization())
+    case.load = Mock(side_effect=lambda *a, **k: (case.model, None, None))
+    monkeypatch.setattr(server, "get_cached_model", case.load)
+
+    def feed(key="a", offset=0, count=16000, cancel=False):
+        request = NS(
+            payload=NS(chunks=lambda check: iter([np.zeros(count)])),
+            check_cancelled=lambda: None,
+        )
+        return case.sessions.run(
+            request, None if cancel else case.model, LiveOptions(key, offset, cancel)
+        )
+
+    case.feed = feed
+    return case
+
+
+def _live_speaker_upload(
+    client, key=None, offset=0, count=16000, endpoint="diarizations", **fields
+):
+    return _speaker_upload(
+        client,
+        endpoint,
+        np.zeros(count, dtype="<f4"),
+        **{
+            "stream_id": key or str(uuid.uuid4()),
+            "sample_offset": str(offset),
+            **fields,
+        },
+    )
+
+
+def test_live_speaker_preview_preserves_pending_state(live_speakers):
+    case = live_speakers
+    case.feed()
+    state = case.sessions.streams["a"].state
+    assert not state.finished and state.samples_received == 16000
+    case.feed(offset=16000)
+    assert state.samples_received == 32000 and not state.finished
+    assert case.model.config == "saved-recording"
+
+
+def test_live_speaker_sources_have_independent_state_and_clocks(live_speakers):
+    case = live_speakers
+    case.feed("a")
+    case.feed("b", count=32000)
+    case.feed("a", offset=16000)
+    streams = case.sessions.streams
+    assert streams["a"].state is not streams["b"].state
+    assert streams["b"].state.samples_received == 32000
+
+
+@pytest.mark.parametrize("offset", [0, 32000], ids=["duplicate", "gap"])
+def test_live_speaker_rejected_offset_does_not_advance(live_speakers, offset):
+    case = live_speakers
+    case.feed()
+    with pytest.raises(HTTPException) as error:
+        case.feed(offset=offset)
+    assert error.value.status_code == 409
+    assert case.sessions.streams["a"].state.samples_received == 16000
+    case.feed(offset=16000)
+
+
+def test_live_speaker_failure_discards_state_and_restores_config(live_speakers):
+    case = live_speakers
+    case.feed()
+    case.model.fail = True
+    with pytest.raises(RuntimeError, match="cancelled"):
+        case.feed(offset=16000)
+    assert not case.sessions.streams
+    assert case.model.config == "saved-recording"
+
+
+def test_live_speaker_close_releases_only_requested_session(live_speakers):
+    case = live_speakers
+    case.feed("a")
+    case.feed("b")
+    case.feed("a", cancel=True)
+    assert list(case.sessions.streams) == ["b"]
+    case.feed("a", cancel=True)
+
+
+@pytest.mark.parametrize("reason", ["unloaded", "expired"])
+def test_live_speaker_lost_session_never_restarts_mid_recording(live_speakers, reason):
+    case = live_speakers
+    case.feed()
+    stream = case.sessions.streams["a"]
+    if reason == "unloaded":
+        case.model = _LiveSpeakerModel()
+        gc.collect()
+        assert stream.model() is None
+    else:
+        stream.touched -= 1801
+    with pytest.raises(HTTPException):
+        case.feed(offset=16000)
+    assert not case.sessions.streams
+
+
+def test_live_speaker_history_is_bounded_and_isolated_from_preview(live_speakers):
+    case = live_speakers
+    for offset in range(0, 90 * 16000, 16000):
+        result = case.feed(offset=offset)
+    assert all(s["start"] >= 30 for s in result["segments"])
+    assert case.sessions.streams["a"].segments[-1]["end"] == 90
+    assert result["segments"][-1]["end"] > 90
+
+
+def test_live_speaker_capacity_is_released_on_close(live_speakers):
+    case = live_speakers
+    for i in range(16):
+        case.feed(str(i))
+    with pytest.raises(HTTPException) as error:
+        case.feed("new")
+    assert error.value.status_code == 429
+    case.feed("0", cancel=True)
+    case.feed("new")
+
+
+def test_live_speaker_endpoint_owns_state_on_shared_worker(audio_client, live_speakers):
+    model = live_speakers.model
+    key, second = str(uuid.uuid4()), str(uuid.uuid4())
+    for session, offset in ((key, 0), (second, 0), (key, 16000)):
+        response = _live_speaker_upload(
+            audio_client, session, offset, model="compatible-model", revision="test"
+        )
+        assert response.status_code == 200, response.text
+        result = response.json()
+        assert result["stream_id"] == session
+        assert result["processed_until"] == (offset + 16000) / 16000
+        assert result["model"] == "compatible-model" and result["revision"] == "test"
+        assert model.config == "saved-recording"
+    assert len(set(model.threads)) == 1 and model.threads[0] != get_ident()
+    assert _live_speaker_upload(audio_client, key, 0).status_code == 409
+    assert _live_speaker_upload(audio_client, key, 48000).status_code == 409
+    assert _live_speaker_upload(audio_client, key, 32000).status_code == 200
+    worker = server.runtime.audio_queue
+    worker.stop_and_join()
+    assert not worker.speaker_sessions.streams
+
+
+def test_live_speaker_cancel_is_idempotent_without_loading(audio_client, live_speakers):
+    key, other = str(uuid.uuid4()), str(uuid.uuid4())
+    assert _live_speaker_upload(audio_client, key).status_code == 200
+    assert _live_speaker_upload(audio_client, other).status_code == 200
+    live_speakers.load.reset_mock()
+    for _ in range(2):
+        response = _live_speaker_upload(
+            audio_client, key, count=512, stream_cancel="true"
+        )
+        assert response.status_code == 200 and response.json()["segments"] == []
+    live_speakers.load.assert_not_called()
+    assert list(server.runtime.audio_queue.speaker_sessions.streams) == [other]
+
+
+@pytest.mark.parametrize(
+    "fields,count,endpoint",
+    [
+        ({"stream_id": "invalid"}, 512, "diarizations"),
+        ({"sample_offset": "-1"}, 512, "diarizations"),
+        ({"sample_offset": "0.5"}, 512, "diarizations"),
+        ({"sample_offset": str(8 * 3600 * 16000)}, 512, "diarizations"),
+        ({"stream_cancel": "yes"}, 512, "diarizations"),
+        ({}, 60 * 16000 + 1, "diarizations"),
+        ({}, 512, "speaker_embeddings"),
+    ],
+    ids=[
+        "invalid-id",
+        "negative-offset",
+        "fractional-offset",
+        "duration-limit",
+        "invalid-cancel",
+        "oversized-chunk",
+        "embedding-endpoint",
+    ],
+)
+def test_live_speaker_invalid_fields_do_not_load_model(
+    audio_client, live_speakers, fields, count, endpoint
+):
+    response = _live_speaker_upload(
+        audio_client, count=count, endpoint=endpoint, **fields
+    )
+    assert response.status_code == 400, response.text
+    live_speakers.load.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "endpoint,fields",
+    [
+        ("diarizations", {"sample_offset": "1"}),
+        (
+            "transcriptions",
+            {
+                "model": "asr",
+                "response_format": "diarized_json",
+                "stream_id": str(uuid.UUID(int=1)),
+            },
+        ),
+    ],
+    ids=["missing-id", "combined-transcription"],
+)
+def test_live_speaker_options_require_standalone_session(
+    audio_client, endpoint, fields
+):
+    response = _speaker_upload(
+        audio_client, endpoint, np.zeros(512, dtype="<f4"), **fields
+    )
+    assert response.status_code == 400, response.text
+
+
+def test_live_speaker_endpoint_rejects_unsupported_and_replaced_models(
+    audio_client, live_speakers
+):
+    case = live_speakers
+    case.model = object()
+    assert _live_speaker_upload(audio_client).status_code == 400
+    case.model = _LiveSpeakerModel()
+    key = str(uuid.uuid4())
+    assert _live_speaker_upload(audio_client, key).status_code == 200
+    case.model = _LiveSpeakerModel()
+    assert _live_speaker_upload(audio_client, key, 16000).status_code == 409
+    assert not server.runtime.audio_queue.speaker_sessions.streams
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["active", "queued"])
+@pytest.mark.usefixtures("reset_audio_runtime")
+def test_live_speaker_cancelled_job_releases_state_and_upload(
+    monkeypatch, live_speakers, queued
+):
+    from tempfile import TemporaryFile
+
+    from mlx_vlm.server import audio_speakers
+
+    entered, release = Event(), Event()
+    case = live_speakers
+    worker = server_audio._get_audio_queue()
+    case.sessions = worker.speaker_sessions
+    key = str(uuid.uuid4())
+    case.feed(key)
+    original_feed = case.model.feed
+
+    def block(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        if not queued:
+            return original_feed(*args, **kwargs)
+
+    monkeypatch.setattr(server_audio, "_run_tts_request", block)
+    if not queued:
+        monkeypatch.setattr(case.model, "feed", block)
+    with TemporaryFile() as pcm:
+        pcm.write(np.zeros(16000, dtype="<f4").tobytes())
+        try:
+            if queued:
+                worker.submit(kind="tts", model_name="test", payload=None)
+                assert entered.wait(5)
+            handle = worker.submit(
+                kind="diarization",
+                model_name="test",
+                payload=audio_speakers.SpeakerTaskPayload(
+                    pcm, 16000, None, live_options=LiveOptions(key, 16000)
+                ),
+            )
+            assert entered.wait(5)
+            handle.cancel()
+        finally:
+            release.set()
+            # Check cleanup before worker shutdown clears all state.
+            with TemporaryFile() as barrier:
+                barrier.write(b"\0" * 2048)
+                following = worker.submit(
+                    kind="diarization",
+                    model_name="test",
+                    payload=audio_speakers.SpeakerTaskPayload(
+                        barrier,
+                        512,
+                        None,
+                        live_options=LiveOptions(str(uuid.uuid4()), cancel=True),
+                    ),
+                )
+                assert following.ready_event.wait(5)
+                assert not worker.speaker_sessions.streams
+                worker.stop_and_join()
+        assert pcm.closed
 
 
 @pytest.mark.parametrize("endpoint", ["diarizations", "speaker_embeddings"])
@@ -7145,7 +11250,11 @@ def test_decisions_auth_and_schema_before_loading(client, monkeypatch):
     load.assert_not_called()
 
 
-def test_decision_cache_reuses_standard_loader_and_preserves_text(monkeypatch):
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_decision_cache_reuses_standard_loader_and_preserves_text(
+    monkeypatch, trust_remote_code
+):
+    monkeypatch.setenv("MLX_TRUST_REMOTE_CODE", str(trust_remote_code).lower())
     _reset_runtime(monkeypatch)
     registry = server.runtime.model_cache
     text_cache = {"model_path": "text", "model_kind": "text_generation"}
@@ -7161,7 +11270,7 @@ def test_decision_cache_reuses_standard_loader_and_preserves_text(monkeypatch):
                 processor,
                 {},
             )
-    load.assert_called_once_with("decision")
+    load.assert_called_once_with("decision", trust_remote_code=trust_remote_code)
     generator.assert_not_called()
     assert registry.for_kind("text_generation") is text_cache
     assert registry.for_kind("decision")["model"] is model
@@ -7516,6 +11625,62 @@ def test_tool_arguments_stream_incrementally(
             )
 
 
+@pytest.mark.parametrize("api", ["chat", "responses"])
+@pytest.mark.parametrize("batching", [False, True])
+@pytest.mark.parametrize(
+    "parser,text,expected",
+    [
+        (
+            "cohere2_moe",
+            '<|START_ACTION|>[{"tool_name":"get_time"},'
+            '{"tool_name":"write_file","parameters":{"content":"x"}}]'
+            "<|END_ACTION|>",
+            [("get_time", {}), ("write_file", {"content": "x"})],
+        ),
+        (
+            "json_tools",
+            '<tool_call>["oops",{"name":"write_file","arguments":{"path":"x"}},'
+            '5,{"name":"get_time","arguments":{}}]</tool_call>',
+            [("write_file", {"path": "x"}), ("get_time", {})],
+        ),
+    ],
+)
+def test_tool_streaming_filters_calls_consistently(
+    client, api, batching, parser, text, expected
+):
+    chunks = [text[offset : offset + 7] for offset in range(0, len(text), 7)]
+    tokens = [
+        _token(chunk, finish_reason="stop" if i == len(chunks) - 1 else None)
+        for i, chunk in enumerate(chunks)
+    ]
+    with _endpoint(
+        generator=_streaming(tokens) if batching else None,
+        chunks=[
+            _result(token.text, finish_reason=token.finish_reason) for token in tokens
+        ],
+        parser=load_tool_module(parser),
+    ):
+        response = _post(
+            client, api, stream=True, tools=[_tool("get_time"), _tool("write_file")]
+        )
+    events = _data(response)
+    assert not any(
+        "error" in event or event.get("type") in ("error", "response.failed")
+        for event in events
+    )
+    if api == "responses":
+        completed = [
+            event for event in events if event.get("type") == "response.completed"
+        ]
+        assert len(completed) == 1
+        calls = completed[0]["response"]["output"]
+        assert all(call["type"] == "function_call" for call in calls)
+        actual = [(call["name"], json.loads(call["arguments"])) for call in calls]
+    else:
+        actual = _chat_tool_result(response, stream=True).calls
+    assert actual == expected
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_diarized_transcription_openai_contract_and_global_speakers(
     audio_client, monkeypatch, stream
@@ -7629,8 +11794,15 @@ def test_diarized_unsupported_options_are_explicit(audio_client, monkeypatch, fi
     loader.assert_not_called()
 
 
-def test_diarized_model_without_word_timing_fails_in_stream(audio_client, monkeypatch):
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("include", [False, True])
+def test_diarized_text_only_model_uses_speaker_timing(
+    audio_client, monkeypatch, stream, include
+):
+    calls = []
+
     def loader(name, **kwargs):
+        calls.append((name, kwargs["model_kind"]))
         if kwargs["model_kind"] == "audio_diarization":
             return (
                 NS(
@@ -7641,22 +11813,194 @@ def test_diarized_model_without_word_timing_fails_in_stream(audio_client, monkey
                 None,
                 None,
             )
-        return NS(generate=lambda *a, **k: {"text": "untimed words"}), None, None
+        assert name == "selected-text-model"
+        return (
+            NS(generate=lambda *a, **k: {"text": "untimed words", "tokens": [1, 2]}),
+            None,
+            None,
+        )
 
     monkeypatch.setattr(server, "get_cached_model", loader)
     response = _speaker_upload(
         audio_client,
         "transcriptions",
-        model="test",
+        model="selected-text-model",
         response_format="diarized_json",
-        stream="true",
+        stream=str(stream).lower(),
+        **({"include[]": "diarization"} if include else {}),
     )
-    events = [
-        json.loads(s[6:]) for s in response.text.splitlines() if s.startswith("data: ")
+    assert response.status_code == 200
+    if stream:
+        events = [
+            json.loads(s[6:])
+            for s in response.text.splitlines()
+            if s.startswith("data: ")
+        ]
+        assert not any(e["type"] == "error" for e in events)
+        result = events[-1]
+        assert result["type"] == "transcript.text.done"
+        turns = [e for e in events if e["type"] == "transcript.text.segment"]
+        if include:
+            assert events[0]["type"] == "diarization.completed"
+    else:
+        result = response.json()
+        turns = result["segments"]
+    assert result["text"] == "untimed words"
+    assert len(turns) == 1
+    assert (turns[0]["start"], turns[0]["end"], turns[0]["speaker"]) == (0, 3, "A")
+    assert ("diarization" in result) == include
+    assert ("speakers" in turns[0]) == include
+    assert [kind for _, kind in calls] == ["audio_diarization", "audio_stt"]
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_diarized_text_windows_preserve_pcm_context_speakers_and_options(
+    audio_client, monkeypatch, stream
+):
+    from scipy.io.wavfile import read
+
+    samples = np.linspace(0.1, 0.9, 40 * 16000, dtype="<f4")
+    intervals = [(0, 3, 7), (3.3, 8, 7), (4, 4.2, 2), (10, 33, 7), (38, 39, 2)]
+    actual, diarizations = [], []
+
+    def diarize(chunks, sample_rate):
+        diarizations.append(sum(len(chunk) for chunk in chunks))
+        yield NS(segments=[NS(start=s, end=e, speaker=p) for s, e, p in intervals])
+
+    def transcribe(path, **kwargs):
+        rate, pcm = read(path)
+        assert rate == 16000
+        assert kwargs["language"] == "en" and kwargs["context"] == "names"
+        actual.append(pcm)
+        return {"text": f"window {len(actual)}"}
+
+    def loader(name, **kwargs):
+        if kwargs["model_kind"] == "audio_diarization":
+            return NS(generate_stream=diarize), None, None
+        assert name == "selected-text-model"
+        return NS(generate=transcribe), None, None
+
+    monkeypatch.setattr(server, "get_cached_model", loader)
+    response = _speaker_upload(
+        audio_client,
+        "transcriptions",
+        samples,
+        model="selected-text-model",
+        response_format="diarized_json",
+        language="en",
+        prompt="names",
+        stream=str(stream).lower(),
+        **{"include[]": "diarization"},
+    )
+    assert response.status_code == 200, response.text
+    if stream:
+        events = [
+            json.loads(s[6:])
+            for s in response.text.splitlines()
+            if s.startswith("data: ")
+        ]
+        result = events[-1]
+        assert result["type"] == "transcript.text.done"
+        turns = [e for e in events if e["type"] == "transcript.text.segment"]
+    else:
+        result = response.json()
+        turns = result["segments"]
+    assert diarizations == [len(samples)]
+    assert [(t["start"], t["end"], t["speakers"]) for t in turns] == [
+        (0, 8, ["A", "B"]),
+        (10, 33, ["B"]),
+        (38, 39, ["A"]),
     ]
-    assert events[-1]["type"] == "error"
-    assert "word timestamps" in events[-1]["error"]["message"]
-    assert not any(e["type"] == "transcript.text.done" for e in events)
+    assert result["text"] == "window 2 window 3 window 4"
+    for pcm, turn in zip(actual[1:], turns, strict=True):
+        np.testing.assert_array_equal(
+            pcm, samples[round(turn["start"] * 16000) : round(turn["end"] * 16000)]
+        )
+    assert result["diarization"]["segments"] == [
+        dict(start=s, end=e, speaker=p) for s, e, p in intervals
+    ]
+
+
+@pytest.mark.parametrize(
+    "intervals, expected",
+    [
+        (
+            [(0, 1.5, 0), (1.8, 2.3, 0), (3, 5, 0), (5.2, 29, 0), (29.3, 34, 0)],
+            [(0, 29, [0]), (29.3, 34, [0])],
+        ),
+        (
+            [(0, 30, 0), (30, 30.2, 1), (30.2, 33, 0), (40, 40.5, 1)],
+            [(0, 30, [0]), (30, 33, [0, 1]), (40, 40.5, [1])],
+        ),
+    ],
+)
+def test_diarized_speaker_windows_keep_context_without_crossing_limits(
+    intervals, expected
+):
+    from mlx_vlm.server.audio_diarized import speaker_windows
+
+    windows = speaker_windows(
+        [dict(start=s, end=e, speaker=p) for s, e, p in intervals]
+    )
+    assert [(w.start, w.end, w.speakers) for w in windows] == expected
+
+
+@pytest.mark.parametrize("outcome", ["empty", "cancelled", "failed"])
+def test_diarized_text_only_windows_skip_empty_and_propagate_failure(
+    monkeypatch, outcome
+):
+    from mlx_vlm.server import audio_diarized as pipeline
+
+    monkeypatch.setattr(
+        pipeline,
+        "diarize_segments",
+        lambda *args: [
+            {"start": 1, "end": 3, "speaker": 0},
+            {"start": 7, "end": 9, "speaker": 1},
+        ],
+    )
+    request = server_audio.AudioInferenceRequest(
+        kind="diarized_stt",
+        model_name="test-stt",
+        payload=NS(
+            sample_count=10 * 16000,
+            revision=None,
+            diarization_model="test-diarization",
+            include_diarization=True,
+            transcription=server_audio.AudioTranscriptionRequest(model="test-stt"),
+            chunks=lambda check: [],
+            read_window=lambda start, end: np.zeros(end - start, dtype="<f4"),
+        ),
+    )
+    events, calls = [], []
+    request.emit_data = events.append
+
+    def transcribe(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 2:
+            if outcome == "cancelled":
+                request.cancel_event.set()
+            if outcome == "failed":
+                raise RuntimeError("ASR failed")
+            return {"text": "  "}
+        return {"text": "Hello"}
+
+    def run():
+        pipeline.run_request(
+            request, lambda *a, **kw: (NS(generate=transcribe), None, None)
+        )
+
+    if outcome == "empty":
+        run()
+        assert events[-1]["type"] == "transcript.text.done"
+        assert events[-1]["text"] == "Hello"
+        segments = [e for e in events if e["type"] == "transcript.text.segment"]
+        assert [(s["start"], s["end"]) for s in segments] == [(7, 9)]
+    else:
+        with pytest.raises(Exception, match="cancelled|ASR failed"):
+            run()
+        assert [e["type"] for e in events] == ["diarization.completed"]
+        assert len(calls) == 2
 
 
 def test_diarized_empty_recording_skips_asr(audio_client, monkeypatch):
@@ -7922,3 +12266,647 @@ def test_unload_releases_model_before_allocator_clear(monkeypatch):
     )
     assert server.unload_model_sync()
     assert observations and all(observations)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("batching", [False, True])
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("real_call", [False, True])
+@pytest.mark.parametrize("syntax", ["gemma4", "json_tools", "preopened-custom"])
+def test_tool_examples_in_reasoning_are_not_executed(
+    client, api, batching, stream, real_call, syntax
+):
+    # A missing end marker in the reasoning example used to swallow the actual
+    # call, making final parsing disagree with the already streamed arguments.
+    gemma = syntax == "gemma4"
+    parser = load_tool_module("gemma4" if gemma else "json_tools")
+    call = (
+        '<|tool_call>call:get_weather{city:<|"|>Warsaw<|"|>}<tool_call|>'
+        if gemma
+        else '<tool_call>{"name":"get_weather","arguments":{"city":"Warsaw"}}</tool_call>'
+    )
+    old_call = call.replace("Warsaw", "Berlin")
+    start, end = (
+        ("<|channel>thought", "<channel|>") if gemma else ("<think>", "</think>")
+    )
+    options, prompt = {}, "prompt"
+    if syntax == "preopened-custom":
+        start, end = "<reason>", "</reason>"
+        options = dict(
+            thinking_start_token=start, thinking_end_token=end, enable_thinking=True
+        )
+        prompt += start
+    parts = [
+        "" if syntax == "preopened-custom" else start,
+        "Previous example: "
+        + (old_call.removesuffix(parser.tool_call_end) if gemma else old_call),
+        end,
+        call if real_call else "Done.",
+    ]
+    text = "".join(parts)
+    tokens = [
+        _token(part, finish_reason="stop" if i == len(parts) - 1 else None)
+        for i, part in enumerate(parts)
+    ]
+    with _endpoint(
+        parser=parser,
+        template=prompt,
+        result=_result(text, finish_reason="stop"),
+        chunks=[_result(t.text, finish_reason=t.finish_reason) for t in tokens],
+        generator=_streaming(tokens) if batching else None,
+    ):
+        response = _post(client, api, tools=[_tool(api=api)], stream=stream, **options)
+    assert response.status_code == 200, response.text
+    if api == "responses":
+        body = _completed_response(response) if stream else response.json()
+        calls = [
+            (c["name"], json.loads(c["arguments"]))
+            for c in body["output"]
+            if c["type"] == "function_call"
+        ]
+    elif api == "chat":
+        if stream:
+            events = _data(response)
+            choices = [e["choices"][0] for e in events if e.get("choices")]
+            assert choices[-1]["finish_reason"] == (
+                "tool_calls" if real_call else "stop"
+            )
+            fragments = [
+                c for choice in choices for c in choice["delta"].get("tool_calls") or []
+            ]
+            assert all(c["index"] == 0 for c in fragments)
+            calls = (
+                [
+                    (
+                        fragments[0]["function"]["name"],
+                        json.loads(
+                            "".join(
+                                c["function"].get("arguments", "") for c in fragments
+                            )
+                        ),
+                    )
+                ]
+                if fragments
+                else []
+            )
+        else:
+            calls = [
+                (c["function"]["name"], json.loads(c["function"]["arguments"]))
+                for c in response.json()["choices"][0]["message"].get("tool_calls")
+                or []
+            ]
+    elif stream:
+        events = _data(response)
+        assert events[-1]["type"] == "message_stop"
+        blocks = [
+            e["content_block"]
+            for e in events
+            if e["type"] == "content_block_start"
+            and e["content_block"]["type"] == "tool_use"
+        ]
+        arguments = "".join(
+            e["delta"].get("partial_json", "")
+            for e in events
+            if e["type"] == "content_block_delta"
+        )
+        calls = [(b["name"], json.loads(arguments)) for b in blocks]
+    else:
+        calls = [
+            (b["name"], b["input"])
+            for b in response.json()["content"]
+            if b["type"] == "tool_use"
+        ]
+    assert calls == ([("get_weather", {"city": "Warsaw"})] if real_call else [])
+
+
+def test_prefill_memory_error_only_fails_the_refused_request():
+    from queue import Queue
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from mlx_vlm.apc import APCAdmissionError
+    from mlx_vlm.server.generation import ResponseGenerator
+
+    refused, peer = Queue(), Queue()
+    active = {10: {"rqueue": refused}, 11: {"rqueue": peer}}
+    error = APCAdmissionError("Cannot fit prefill", uid=10)
+    engine = SimpleNamespace(
+        decode_step=lambda: [], prefill_step=Mock(side_effect=error), remove=Mock()
+    )
+    generator = ResponseGenerator.__new__(ResponseGenerator)
+    generator._step(engine, active)
+    assert list(active) == [11]
+    assert refused.get_nowait() is error
+    assert refused.get_nowait() is None
+    assert peer.empty()
+    engine.remove.assert_called_once_with(10)
+
+
+@pytest.fixture(
+    params=[
+        "llada2_moe",
+        "nemotron_labs_diffusion",
+        "diffusion_gemma",
+        "diffusion_gemma_apc",
+    ]
+)
+def diffusion_worker(request, monkeypatch):
+    from mlx_vlm.models import llada2_moe, nemotron_labs_diffusion
+    from mlx_vlm.tests.test_diffusion_models import (
+        FakeProcessor,
+        _llada_config,
+        make_diffusion_model,
+    )
+
+    mx.random.seed(0)
+    if request.param.startswith("diffusion_gemma"):
+        model = make_diffusion_model()
+        model.config.eos_token_id = 999999
+    elif request.param == "llada2_moe":
+        model = llada2_moe.Model(_llada_config(eos_token_id=999999))
+    else:
+        config = nemotron_labs_diffusion.ModelConfig(
+            model_type="nemotron_labs_diffusion",
+            vocab_size=128,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=16,
+            max_position_embeddings=128,
+            eos_token_id=999999,
+            mask_token_id=127,
+            default_generation_mode="diffusion",
+            rope_parameters={
+                "rope_type": "default",
+                "rope_theta": 1000000.0,
+                "llama_4_scaling_beta": 0.1,
+                "original_max_position_embeddings": 64,
+            },
+        )
+        model = nemotron_labs_diffusion.Model(config)
+    # Cross-thread lazy parameter initialization is invalid on MLX.
+    mx.eval(model.parameters())
+    processor = FakeProcessor()
+    manager = None
+    tokens = [4, 5]
+    if request.param.endswith("_apc"):
+        tokens = list(range(2, 13))
+        manager = apc.APCManager(
+            num_blocks=64,
+            block_size=2,
+            overrides={"checkpoint_interval_tokens": 4, "reserve_gb": 0},
+        )
+        manager.exact_cache_min_tokens = 1
+    monkeypatch.setattr(
+        generation,
+        "load_model_resources",
+        lambda *a, **k: (model, processor, model.config),
+    )
+    monkeypatch.setattr(
+        Generator,
+        "_preprocess_request",
+        lambda *a, **k: {"input_ids": mx.array([tokens], mx.int32)},
+    )
+    monkeypatch.setattr(
+        Generator, "_make_thinking_budget_criteria", lambda *a, **k: None
+    )
+    worker = Generator("tiny-diffusion-resume", apc_manager=manager)
+    worker.wait_until_ready(timeout=10)
+    try:
+        yield worker
+    finally:
+        worker.stop_and_join()
+
+
+@pytest.mark.parametrize("temperature", [0.0, 0.7])
+def test_diffusion_resume_preserves_blocks_and_serves_other_requests(
+    diffusion_worker, temperature
+):
+    worker = diffusion_worker
+    args = Args(
+        max_tokens=12,
+        block_length=4,
+        max_denoising_steps=4,
+        temperature=temperature,
+        seed=47,
+    )
+    _, baseline_reader = worker.generate("prompt", args=args)
+    baseline = list(baseline_reader)
+
+    class PausingSession(sessions.InferenceSession):
+        def put(self, token):
+            super().put(token)
+            if len(self.history) in (1, 2) and token is not None:
+                self.pause(self.lease)
+
+    session = PausingSession()
+    _, reader = worker.generate("prompt", args=args, session=session)
+    resumed = []
+    for cursor in (0, 1):
+        resumed.append(next(reader))
+        reader.close()
+        assert session.paused
+        count = len(session.history)
+        elapsed = session.generation_time
+        # Same worker and model, different random sequence. It must complete
+        # while the first generation remains paused at its committed block.
+        _, other_reader = worker.generate(
+            "other",
+            args=Args(
+                max_tokens=5,
+                block_length=4,
+                max_denoising_steps=4,
+                temperature=0.7,
+                seed=81,
+            ),
+        )
+        other = list(other_reader)
+        assert other[-1].finish_reason == "length"
+        assert len(session.history) == count
+        assert session.generation_time == elapsed
+        lease = session.claim()
+        reader = session.reader(cursor=cursor + 1, lease=lease, timeout=10)
+    resumed.extend(reader)
+    assert [(t.text, t.token, t.token_count, t.finish_reason) for t in resumed] == [
+        (t.text, t.token, t.token_count, t.finish_reason) for t in baseline
+    ]
+    assert resumed[-1].generation_tokens == 12
+    assert session.finished
+    if worker.apc_manager is not None:
+        assert resumed[0].cached_tokens == 10
+        assert worker.apc_manager.stats.hits > 0
+
+
+@pytest.mark.parametrize("action", ["expire", "dispose", "unload", "cancel"])
+def test_diffusion_releases_stopped_generator(diffusion_worker, monkeypatch, action):
+    worker = diffusion_worker
+    closed = Event()
+    first_block = Event()
+    original = worker.model.language_model.generate_blocks
+
+    def tracked(*args, **kwargs):
+        try:
+            return (yield from original(*args, **kwargs))
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(worker.model.language_model, "generate_blocks", tracked)
+
+    class PausingSession(sessions.InferenceSession):
+        def put(self, token):
+            super().put(token)
+            if self.history:
+                self.pause(self.lease)
+                first_block.set()
+
+    session = PausingSession()
+    ctx, reader = worker.generate(
+        "prompt",
+        args=Args(
+            max_tokens=12,
+            block_length=4,
+            max_denoising_steps=4,
+            seed=47,
+        ),
+        session=session,
+    )
+    assert first_block.wait(10)
+    assert next(reader).token_count > 0
+    reader.close()
+    if action == "expire":
+        session.touched -= session.ttl + 1
+    elif action == "dispose":
+        session.dispose()
+    elif action == "unload":
+        worker.stop_and_join()
+    else:
+        worker._cancel(ctx.uid)
+    assert closed.wait(5)
+    assert session.finished or session.error is not None
+    if action != "cancel":
+        with pytest.raises(ValueError):
+            session.claim()
+
+
+@pytest.mark.parametrize("api", ["chat", "responses"])
+def test_diffusion_http_checkpoint_replays_without_regeneration(
+    diffusion_worker, client, monkeypatch, api
+):
+    worker = diffusion_worker
+    monkeypatch.setattr(continuation, "CHECKPOINTS", continuation.Checkpoints())
+    options = dict(
+        stream=True,
+        max_tokens=12,
+        max_output_tokens=12,
+        block_length=4,
+        max_denoising_steps=4,
+        temperature=0.7,
+        seed=47,
+    )
+
+    def text(response):
+        if api == "responses":
+            return _data(response)[-1]["response"]["output_text"]
+        return "".join(d.get("content") or "" for d in _deltas(response))
+
+    with _endpoint(generator=worker):
+        original = _post(client, api, resumable=True, **options)
+        assert original.status_code == 200
+        checkpoint = next(
+            e["continuation"]
+            for e in _data(original)
+            if e.get("continuation", {}).get("cursor") == 1
+            and e["continuation"]["content"] > 0
+        )
+        monkeypatch.setattr(
+            worker, "generate", Mock(side_effect=AssertionError("restarted generation"))
+        )
+        resumed = _post(client, api, continuation=checkpoint, **options)
+        assert resumed.status_code == 200
+        assert text(original)[: checkpoint["content"]] + text(resumed) == text(original)
+        worker.generate.assert_not_called()
+
+
+@pytest.mark.parametrize("started", [False, True])
+def test_minimax_thinking_delimiters_at_every_chunk_boundary(started):
+    from mlx_vlm.server.responses_state import ThinkingStreamState
+
+    text = ("" if started else "<mm:think>") + "reasoning" + "</mm:think>\nanswer"
+    for split in range(len(text) + 1):
+        parser = ThinkingStreamState(started)
+        deltas = [parser.feed(text[:split]), parser.feed(text[split:], last=True)]
+        assert "".join(d.reasoning or "" for d in deltas) == "reasoning"
+        assert "".join(d.content or "" for d in deltas) == "answer"
+    parser = ThinkingStreamState(started)
+    deltas = [parser.feed(ch) for ch in text] + [parser.feed("", last=True)]
+    assert "".join(d.reasoning or "" for d in deltas) == "reasoning"
+    assert "".join(d.content or "" for d in deltas) == "answer"
+
+
+@pytest.mark.parametrize("continuous", [False, True])
+def test_responses_generation_progress_uses_native_timing_field(client, continuous):
+    chunks = [
+        NS(
+            text=text,
+            emitted_at=when,
+            generation_tokens=count,
+            prompt_tokens=3,
+            finish_reason=finish,
+        )
+        for text, when, count, finish in (
+            ("hello", 10.0, 1, None),
+            (" there", 10.5, 2, "stop"),
+        )
+    ]
+    with _endpoint(chunks=chunks, generator=_streaming(chunks) if continuous else None):
+        wire = _post(client, "responses", stream=True)
+    assert wire.status_code == 200, wire.text
+    events = _data(wire)
+    progress = [e for e in events if e["type"] == "response.generation_progress"]
+    assert [e["output_tokens"] for e in progress] == [1, 2]
+    assert "timings" not in progress[0]  # No measured interval yet.
+    assert progress[1]["timings"] == {"predicted_per_second": 2.0}
+    text = [e for e in events if e["type"] == "response.output_text.delta"]
+    assert text[-1]["timings"] == progress[-1]["timings"]
+    assert events[-1]["type"] == "response.completed"
+
+
+def test_responses_emit_real_prefill_progress_before_first_token(client):
+    tokens = [
+        _token(
+            token_count=0,
+            prompt_progress={
+                "status": status,
+                "processed_tokens": count,
+                "total_tokens": 16,
+            },
+        )
+        for status, count in (("started", 0), ("in_progress", 8), ("completed", 16))
+    ]
+    tokens.append(_token("answer", finish_reason="stop"))
+    with _endpoint(generator=_streaming(tokens, prompt_tokens=16)):
+        response = _post(client, "responses", stream=True)
+    events = _data(response)
+    prompt = [e for e in events if e.get("type") == "response.prompt_progress"]
+    assert [e["processed_tokens"] for e in prompt] == [0, 8, 16]
+    assert all(e["response_id"].startswith("resp_") for e in prompt)
+    first_text = next(
+        i for i, e in enumerate(events) if e.get("type") == "response.output_text.delta"
+    )
+    assert all(events.index(e) < first_text for e in prompt)
+    progress = [e for e in events if e.get("type") == "response.generation_progress"]
+    assert progress[-1]["output_tokens"] == 1
+    assert events[-1]["response"]["usage"]["output_tokens"] == 1
+
+
+@pytest.mark.parametrize("dual_encoder", [False, True])
+@pytest.mark.parametrize("output_kind", ["image", "text", "both"])
+def test_image_embedding_forward(monkeypatch, tmp_path, dual_encoder, output_kind):
+    image_path = tmp_path / "image.png"
+    Image.new("RGB", (56, 28)).save(image_path)
+    pixels = mx.zeros((3, 28, 56))
+    expected = mx.array([[0.6, 0.8]])
+    output = NS(text_embeds=mx.array([[0.8, 0.6]]))
+    if output_kind == "text":
+        output.image_embeds = None
+        output.text_embeds = expected
+    else:
+        output.image_embeds = expected
+        if output_kind == "image":
+            output.text_embeds = None
+    model = Mock(spec=["config"], return_value=output)
+    model.config = NS(image_token_index=10)
+    if dual_encoder:
+        model.is_dual_encoder = True
+
+    def processor(text, images, return_tensors, **kwargs):
+        assert text == (None if dual_encoder else "<image>")
+        assert len(images) == 1 and images[0].size == (56, 28)
+        assert return_tensors == "mlx"
+        inputs = {"pixel_values": [pixels]}
+        if text is not None:
+            inputs.update(
+                input_ids=np.array([[1, 10, 2, 0]]),
+                attention_mask=np.array([[1, 1, 1, 0]]),
+            )
+        return inputs
+
+    processor.image_processor = object()
+    template = Mock(return_value="<image>")
+    monkeypatch.setattr(embeddings, "get_chat_template", template)
+    vector, tokens = embeddings._embed_image(model, processor, str(image_path))
+    np.testing.assert_allclose(vector, [0.6, 0.8])
+    assert tokens == (0 if dual_encoder else 3)
+    model.assert_called_once()
+    inputs = model.call_args.kwargs
+    assert inputs["pixel_values"][0] is pixels
+    if dual_encoder:
+        template.assert_not_called()
+        assert "input_ids" not in inputs and inputs["attention_mask"] is None
+    else:
+        template.assert_called_once_with(
+            processor,
+            [{"role": "user", "content": [{"type": "image"}]}],
+            add_generation_prompt=True,
+        )
+        assert inputs["input_ids"].tolist() == [[1, 10, 2, 0]]
+        assert inputs["attention_mask"].tolist() == [[1, 1, 1, 0]]
+
+    model.return_value = NS(image_embeds=mx.zeros((2, 2)))
+    with pytest.raises(ValueError, match="one embedding per image"):
+        embeddings._embed_image(model, processor, str(image_path))
+
+
+@pytest.mark.parametrize("dual_encoder", [False, True])
+@pytest.mark.parametrize("encoding", ["float", "base64"])
+@pytest.mark.parametrize(
+    "batch_size,expected_batches",
+    [(None, [16, 1]), (1, [1] * 17), (4, [4, 4, 4, 4, 1]), (32, [17])],
+)
+def test_image_embedding_batches(
+    client, monkeypatch, tmp_path, dual_encoder, encoding, batch_size, expected_batches
+):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    if batch_size is not None:
+        response = client.patch(
+            "/v1/settings", json={"embedding_image_batch_size": batch_size}
+        )
+        assert response.status_code == 200
+        assert response.json()["applied"] == {"embedding_image_batch_size": batch_size}
+    inputs, expected = [], []
+    for index in range(17):
+        path = tmp_path / f"{index}.png"
+        Image.new("RGB", (56, 28) if index % 2 else (28, 56), (index, 0, 0)).save(path)
+        inputs.append({"type": "image_url", "image_url": str(path)})
+        expected.append([float(index)])
+        if index in (0, 15):
+            inputs.append(str(index + 100))
+            expected.append([float(index + 100)])
+
+    batches = []
+
+    def processor(text, images, return_tensors, **kwargs):
+        assert text == (None if dual_encoder else "<image>")
+        assert return_tensors == "mlx"
+        batches.append(len(images))
+        values = {
+            "pixel_values": [
+                mx.full((3, image.height, image.width), image.getpixel((0, 0))[0])
+                for image in images
+            ]
+        }
+        if not dual_encoder:
+            values.update(
+                input_ids=np.array([[1, 10, 2]]), attention_mask=np.ones((1, 3))
+            )
+        return values
+
+    processor.image_processor = object()
+
+    def forward(**kwargs):
+        # A live change during inference applies to the next request.
+        server.runtime.config.apply_changes({"embedding_image_batch_size": 2})
+        values = mx.stack([image[0, 0, 0] for image in kwargs["pixel_values"]])[:, None]
+        return NS(image_embeds=values, text_embeds=None)
+
+    model = Mock(spec=["config", "is_dual_encoder"], side_effect=forward)
+    model.config = NS(image_token_index=10)
+    model.is_dual_encoder = dual_encoder
+    monkeypatch.setattr(embeddings, "get_chat_template", Mock(return_value="<image>"))
+    monkeypatch.setattr(
+        embeddings, "_embed", lambda model, processor, texts: ([[float(texts[0])]], 5)
+    )
+    with patch.object(server, "get_cached_model", return_value=(model, processor)):
+        response = client.post(
+            "/v1/embeddings",
+            json=dict(input=inputs, model="embedding", encoding_format=encoding),
+        )
+    assert response.status_code == 200, response.text
+    result = response.json()
+    actual = [item["embedding"] for item in result["data"]]
+    if encoding == "base64":
+        actual = [
+            np.frombuffer(base64.b64decode(value), dtype="<f4").tolist()
+            for value in actual
+        ]
+    assert actual == expected
+    assert [item["index"] for item in result["data"]] == list(range(len(expected)))
+    tokens = 10 + (0 if dual_encoder else 3 * 17)
+    assert result["usage"] == dict(prompt_tokens=tokens, total_tokens=tokens)
+    assert batches == (expected_batches if dual_encoder else [1] * 17)
+    assert model.call_count == len(batches)
+
+
+@pytest.mark.parametrize("value", [0, -1, True, 1.5, None, "bad"])
+def test_invalid_embedding_image_batch_size(client, monkeypatch, value):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    before = client.get("/v1/settings").json()
+    response = client.patch("/v1/settings", json={"embedding_image_batch_size": value})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["applied"] == {}
+    assert body["rejected"][0]["name"] == "embedding_image_batch_size"
+    assert body["current"] == before["current"]
+    assert body["fingerprint"] == before["fingerprint"]
+    assert body["reload_kinds"] == []
+
+
+def test_live_embedding_image_batch_size(settings_client, monkeypatch):
+    client, generators = settings_client
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", "4")
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig.from_env())
+    loaded = server.get_cached_model("demo")
+    before = client.get("/v1/settings").json()
+    assert before["current"]["embedding_image_batch_size"] == 4
+    body = client.patch("/v1/settings", json={"embedding_image_batch_size": 32}).json()
+    assert body["applied"] == {"embedding_image_batch_size": 32}
+    assert body["rejected"] == [] and body["reload_kinds"] == []
+    assert body["fingerprint"] == before["fingerprint"]
+    assert server.get_cached_model("demo") == loaded
+    assert len(generators) == 1 and not generators[0].stopped
+    restored = client.patch("/v1/settings", json={"op": "replace", "values": {}}).json()
+    assert restored["current"] == before["current"]
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "1.5", "bad"])
+def test_invalid_embedding_image_batch_size_environment(monkeypatch, value):
+    monkeypatch.setenv("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", value)
+    with pytest.raises(ValueError):
+        RuntimeConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    "environment,option,expected",
+    [
+        (None, None, 16),
+        ("4", None, 4),
+        ("4", "32", 32),
+        (None, "0", None),
+        (None, "-1", None),
+        (None, "1.5", None),
+    ],
+)
+def test_embedding_image_batch_size_cli(monkeypatch, environment, option, expected):
+    monkeypatch.setattr(server.runtime, "config", RuntimeConfig())
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["mlx_vlm.server"]
+        + ([] if option is None else ["--embedding-image-batch-size", option]),
+    )
+    with patch.dict(os.environ), patch.object(cli.uvicorn, "run") as run:
+        os.environ.pop("MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE", None)
+        if environment is not None:
+            os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] = environment
+        if expected is None:
+            with pytest.raises(SystemExit) as exc:
+                cli.main()
+            assert exc.value.code == 2
+            run.assert_not_called()
+        else:
+            cli.main()
+            assert os.environ["MLX_VLM_EMBEDDING_IMAGE_BATCH_SIZE"] == str(expected)
+            assert server.runtime.config.embedding_image_batch_size == expected
+            run.assert_called_once()
