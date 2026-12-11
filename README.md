@@ -203,8 +203,8 @@ Generate output from a model using the CLI:
 # Text generation
 mlx_vlm.generate --model mlx-community/Qwen2-VL-2B-Instruct-4bit --max-tokens 100 --prompt "Hello, how are you?"
 
-# Image generation
-mlx_vlm.generate --model mlx-community/Qwen2-VL-2B-Instruct-4bit --max-tokens 100 --temperature 0.0 --image http://images.cocodataset.org/val2017/000000039769.jpg
+# Image understanding (prints a text description)
+mlx_vlm.generate --model mlx-community/Qwen2-VL-2B-Instruct-4bit --max-tokens 100 --temperature 0.0 --image http://images.cocodataset.org/val2017/000000039769.jpg --prompt "Describe this image."
 
 # Audio understanding
 mlx_vlm.generate --model mlx-community/gemma-3n-E2B-it-4bit --max-tokens 100 --prompt "Describe what you hear" --audio /path/to/audio.wav
@@ -218,6 +218,8 @@ mlx_vlm.generate --model openbmb/MiniCPM-o-4_5 --output-modality audio --prompt 
 # Image to 3D Gaussian splats
 mlx_vlm.generate --model speridlabs/idol --output-modality 3d --image object.png --output object.ply
 ```
+
+To generate an image file from a text prompt, see the [Z-Image conversion and CLI examples](mlx_vlm/models/z_image/README.md#convert).
 
 #### Thinking Budget
 
