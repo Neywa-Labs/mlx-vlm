@@ -1834,6 +1834,81 @@ def regression_model(case):
     return model
 
 
+@pytest.mark.parametrize("skip_norm", [False, True])
+@pytest.mark.parametrize("loops,loss_weights", [(1, None), (2, None), (1, [0.2, 0.3])])
+def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights):
+    module, config = regression_config(
+        model_case("nanbeige"),
+        {
+            "num_loops": loops,
+            "loop_loss_weights": loss_weights,
+            "skip_loop_final_norm": skip_norm,
+        },
+    )
+    mx.random.seed(17)
+    model = module.Model(config)
+    resolved, kind = get_model_and_args(asdict(config))
+    assert resolved.Model is type(model) and kind == "nanbeige"
+    count = (len(loss_weights) + 1 if loss_weights else loops) * 2
+    assert len(model.layers) == count
+    assert all(
+        layer is model.language_model.model.layers[i % 2]
+        for i, layer in enumerate(model.layers)
+    )
+    ids = mx.array([[1, 2, 3, 4, 5, 6]])
+    expected = model(ids).logits
+    for chunks in ((1, 1, 1, 1, 1, 1), (2, 3, 1)):
+        cache = make_prompt_cache(model)
+        assert len(cache) == len({id(c) for c in cache}) == count
+        offset, outputs = 0, []
+        for size in chunks:
+            outputs.append(model(ids[:, offset : offset + size], cache=cache).logits)
+            offset += size
+        np.testing.assert_allclose(
+            np.array(mx.concatenate(outputs, axis=1)),
+            np.array(expected),
+            atol=2e-5,
+            rtol=2e-5,
+        )
+        assert all(c.offset == ids.shape[1] for c in cache)
+        if count > 2:
+            assert not mx.allclose(cache[0].keys, cache[2].keys).item()
+    with pytest.raises(ValueError, match="cache entries"):
+        model(ids, cache=[KVCache()])
+
+
+def test_nanbeige_checkpoint_roundtrip_and_speculative_cache(tmp_path):
+    module, config = regression_config(model_case("nanbeige"))
+    model = module.Model(config)
+    parameters = dict(tree_flatten(model.parameters()))
+    source = {k.removeprefix("language_model."): v for k, v in parameters.items()}
+    assert set(model.sanitize(source)) == set(parameters)
+    assert set(model.sanitize(parameters)) == set(parameters)
+    # Only the physical layers are serialized, despite twice as many visits.
+    assert not any("layers.2." in k for k in parameters)
+    (tmp_path / "config.json").write_text(json.dumps(asdict(config)))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), source)
+    restored = load_model(tmp_path)
+    ids = mx.array([[1, 2, 3, 4, 5]])
+    np.testing.assert_allclose(
+        np.array(restored(ids).logits), np.array(model(ids).logits), atol=1e-6
+    )
+    language = restored.language_model
+    cache = language.make_cache()
+    language(ids[:, :2], cache=cache)
+    result = language(
+        ids[:, 2:], cache=cache, speculative_verify=True, capture_layer_ids=[0, 3]
+    )
+    assert len(result.hidden_states) == 2
+    language.rollback_speculative_cache(
+        cache, result.gdn_states, accepted=1, block_size=3
+    )
+    assert all(c.offset == 4 for c in cache)
+    actual = language(mx.array([[6]]), cache=cache).logits
+    expected = language(mx.array([[1, 2, 3, 4, 6]])).logits[:, -1:]
+    np.testing.assert_allclose(np.array(actual), np.array(expected), atol=2e-5)
+
+
 def test_ergo_amazon_layout_preserves_mxfp4():
     language = importlib.import_module("mlx_vlm.models.ergo.language")
 
