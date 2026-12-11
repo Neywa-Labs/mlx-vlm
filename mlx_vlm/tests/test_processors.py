@@ -4794,6 +4794,109 @@ def test_prepare_inputs_image_limits_are_per_request(name):
     assert processor.image_processor.max_pixels == 1048576
 
 
+def test_paddleocr_vl_batch_generate_same_size_one_prompt_per_image():
+    from mlx_vlm.generate import batch_generate
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import ImageProcessor
+    from mlx_vlm.tests.test_models import model_case
+
+    marker = "<|IMAGE_PLACEHOLDER|>"
+    tokens = ["[UNK]", "[PAD]", "[START]", marker, "OCR", ":"]
+    tokenizer = fast_tokenizer(tokens)
+    tokenizer.add_tokens(["[START]", marker], special_tokens=True)
+    tokenizer.chat_template = (
+        "{% for part in messages[0].content %}"
+        "{% if part.type == 'image' %}[START]<|IMAGE_PLACEHOLDER|>"
+        "{% else %}{{ part.text }}{% endif %}{% endfor %}"
+    )
+    module, config = regression_config(
+        model_case("TestGetInputEmbeddings.paddleocr_vl_input_embeddings"),
+        {
+            "vision_start_token_id": tokens.index("[START]"),
+            "image_token_id": tokens.index(marker),
+            "text_config": {
+                "hidden_size": 1024,  # PaddleOCR vision projector output width
+                "vocab_size": len(tokens),
+                "rope_scaling": {"type": "default", "mrope_section": [1, 1, 2]},
+            },
+        },
+    )
+    mx.random.seed(17)
+    model = module.Model(config)
+    processor = module.PaddleOCRVLProcessor(
+        image_processor=ImageProcessor(min_pixels=28 * 28), tokenizer=tokenizer
+    )
+    processor.detokenizer = NaiveStreamingDetokenizer(tokenizer)
+    tokenizer.stopping_criteria = StoppingCriteria([])
+
+    images = [Image.new("RGB", (56, 28), color) for color in ("red", "blue")]
+    result = batch_generate(
+        model, processor, images=images, prompts=["OCR:", "OCR:"], max_tokens=2
+    )
+    expected = [
+        batch_generate(
+            model, processor, images=[image], prompts=["OCR:"], max_tokens=2
+        ).texts[0]
+        for image in images
+    ]
+    assert result.texts == expected
+
+
+@pytest.mark.parametrize("sizes", [[(56, 28)], [(56, 28)] * 2, [(56, 28), (28, 84)]])
+def test_paddleocr_vl_still_image_patches_and_tokens(sizes):
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import (
+        ImageProcessor,
+        PaddleOCRVLProcessor,
+    )
+
+    tok = ProcessorTokenizer(tokens={"<image>": 100, "|": 9})
+    image_processor = ImageProcessor(
+        min_pixels=28 * 28, do_rescale=False, do_normalize=False
+    )
+    with _ignore_types(PaddleOCRVLProcessor):
+        processor = PaddleOCRVLProcessor(image_processor=image_processor, tokenizer=tok)
+
+    rng = np.random.default_rng(42)
+    images, grids, patches, expected_ids = [], [], [], []
+    for width, height in sizes:
+        pixels = rng.integers(256, size=(height, width, 3), dtype=np.uint8)
+        images.append(Image.fromarray(pixels))
+        grid_h, grid_w = height // 14, width // 14
+        grids.append((1, grid_h, grid_w))
+        for y in range(0, height, 14):
+            for x in range(0, width, 14):
+                patches.append(pixels[y : y + 14, x : x + 14].transpose(2, 0, 1))
+        if expected_ids:
+            expected_ids.append(9)
+        expected_ids.extend([100] * (grid_h * grid_w // 4))
+
+    inputs = processor(images=images, text="|".join([tok.image_token] * len(images)))
+    np.testing.assert_array_equal(inputs["image_grid_thw"], grids)
+    np.testing.assert_array_equal(inputs["pixel_values"], np.stack(patches)[None])
+    np.testing.assert_array_equal(inputs["input_ids"], [expected_ids])
+
+
+@pytest.mark.parametrize(
+    ("text", "count"), [("<image>", 1), (["<image>", "<image><image>"], 3), ("OCR:", 0)]
+)
+def test_paddleocr_vl_rejects_image_placeholder_mismatch(text, count):
+    from mlx_vlm.models.paddleocr_vl.processing_paddleocr_vl import (
+        ImageProcessor,
+        PaddleOCRVLProcessor,
+    )
+
+    tok = ProcessorTokenizer(tokens={"<image>": 100})
+    with _ignore_types(PaddleOCRVLProcessor):
+        processor = PaddleOCRVLProcessor(
+            image_processor=ImageProcessor(min_pixels=28 * 28), tokenizer=tok
+        )
+
+    image = Image.new("RGB", (28, 28))
+    with pytest.raises(
+        ValueError, match=f"Found {count} image placeholders for 2 images"
+    ):
+        processor(images=[image, image], text=text)
+
+
 def test_paddleocr_vl_image_limits_reach_image_processor():
     # PaddleOCR-VL-1.8's "Spotting:" task needs a larger max_pixels; the
     # processor used to drop these kwargs (and ignored `size`) silently.

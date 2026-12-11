@@ -90,30 +90,25 @@ class Model(nn.Module):
         # Positions of <image> tokens in input_ids
         image_positions = input_ids == image_token_id
 
-        # Get dimensions
-        batch_size, seq_len = input_ids.shape
+        positions_per_sample = image_positions.sum(axis=1).tolist()
+        num_tokens = sum(positions_per_sample)
+        if num_tokens != image_features.shape[0]:
+            raise ValueError(
+                f"Found {num_tokens} image tokens for {image_features.shape[0]} image features."
+            )
 
         # Process each batch item
         batch_outputs = []
         feature_start_idx = 0
 
-        for batch_idx in range(batch_size):
-            # Get mask for this batch
+        for batch_idx, num_positions in enumerate(positions_per_sample):
             image_mask = image_positions[batch_idx]
-            num_positions = mx.sum(image_mask).item()
 
             if num_positions > 0:
                 # Extract features for this batch
                 batch_features = image_features[
                     feature_start_idx : feature_start_idx + num_positions
                 ]
-
-                # Validate we have the right number of features
-                if batch_features.shape[0] != num_positions:
-                    raise ValueError(
-                        f"Number of image token positions ({num_positions}) does not match "
-                        f"number of image features ({batch_features.shape[0]}) for batch {batch_idx}"
-                    )
 
                 # Create indices for gathering
                 cumsum = mx.cumsum(image_mask.astype(mx.int32))

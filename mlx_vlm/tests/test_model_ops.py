@@ -637,6 +637,33 @@ def _assert_allclose(actual, expected, atol=1e-5, rtol=1e-5):
     )
 
 
+@pytest.mark.parametrize("num_features", [2, 4])
+def test_paddleocr_vl_rejects_feature_count_mismatch(num_features):
+    from mlx_vlm.models.paddleocr_vl import Model
+
+    ids = mx.array([[1, 9, 9], [9, 1, 1]])
+    features = mx.zeros((num_features, 2))
+    embeds = mx.zeros((*ids.shape, 2))
+    with pytest.raises(
+        ValueError, match=f"3 image tokens for {num_features} image features"
+    ):
+        Model.merge_input_ids_with_image_features(9, features, embeds, ids)
+
+
+def test_paddleocr_vl_merges_image_features_in_batch_order():
+    from mlx_vlm.models.paddleocr_vl import Model
+
+    ids = mx.array([[1, 9, 9], [1, 1, 1], [9, 1, 1]])
+    features = mx.array([[10, 11], [20, 21], [30, 31]])
+    embeds = mx.zeros((*ids.shape, 2))
+    merged = Model.merge_input_ids_with_image_features(9, features, embeds, ids)
+    assert merged.tolist() == [
+        [[0, 0], [10, 11], [20, 21]],
+        [[0, 0], [0, 0], [0, 0]],
+        [[30, 31], [0, 0], [0, 0]],
+    ]
+
+
 def _tiny_vision_model():
     return VisionModel(
         VisionConfig(
