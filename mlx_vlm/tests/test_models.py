@@ -1907,6 +1907,70 @@ def test_ergo_cached_decode_matches_prefill():
     )
 
 
+def _ergo_language_model():
+    mx.random.seed(23)
+    module, config = regression_config(model_case("ergo"))
+    return module.Model(config).language_model
+
+
+def test_ergo_capture_layer_ids_returns_bf16_hidden_states():
+    language = _ergo_language_model()
+    ids = mx.array([[1, 5, 6, 4, 3, 8]])
+    captured = language(ids, capture_layer_ids=[0, 2]).hidden_states
+    assert len(captured) == 2
+    for hidden in captured:
+        assert hidden.dtype == mx.bfloat16
+        assert hidden.shape == (1, ids.shape[1], language.args.hidden_size)
+    assert language(ids).hidden_states is None
+
+
+def test_ergo_capture_layer_ids_leaves_logits_unchanged():
+    language = _ergo_language_model()
+    ids = mx.array([[1, 5, 6, 4, 3, 8]])
+    plain = language(ids).logits
+    captured = language(ids, capture_layer_ids=[1, 3]).logits
+    np.testing.assert_array_equal(np.array(plain), np.array(captured))
+
+
+def test_ergo_chunked_prefill_policy():
+    language = _ergo_language_model()
+    assert language.chunked_prefill_policy(draft_model=None)
+    draft = object()
+    assert language.chunked_prefill_policy(
+        draft_model=draft,
+        draft_kind="dflash",
+        prefill_kwargs={"capture_layer_ids": [1]},
+    )
+    assert not language.chunked_prefill_policy(
+        draft_model=draft, draft_kind="dflash", prefill_kwargs={}
+    )
+    assert not language.chunked_prefill_policy(draft_model=draft, draft_kind="mtp")
+
+
+def test_dflash_drafter_embedding_follows_drafter_dtype():
+    from mlx_vlm.speculative.drafters.qwen3_dflash.config import DFlashConfig
+    from mlx_vlm.speculative.drafters.qwen3_dflash.dflash import DFlashDraftModel
+
+    config = DFlashConfig(
+        hidden_size=16,
+        intermediate_size=32,
+        num_hidden_layers=1,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=8,
+        vocab_size=32,
+        target_layer_ids=[0],
+        num_target_layers=1,
+    )
+    drafter = DFlashDraftModel(config)
+    drafter.set_dtype(mx.bfloat16)
+    embedding = nn.Embedding(32, 16)
+    embedding.set_dtype(mx.float32)
+    drafter.embed_tokens = embedding
+    out = drafter._embed_input_tokens(mx.array([[1, 2, 3]]))
+    assert out.dtype == mx.bfloat16
+
+
 @pytest.mark.parametrize("branch_dtype", ["float32", "bfloat16"])
 def test_ergo_matches_transformers_reference(branch_dtype):
     torch = pytest.importorskip("torch")
