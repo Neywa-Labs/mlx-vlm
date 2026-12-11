@@ -20,7 +20,11 @@ class Model(nn.Module):
         self.config = config
 
         self.thinker = Thinker(config.thinker_config)
-        self.has_talker = config.enable_audio_output
+        self.has_talker = bool(
+            config.enable_audio_output
+            and config.talker_config
+            and config.code2wav_config
+        )
         if self.has_talker:
             self.talker = Talker(config.talker_config)
             self.code2wav = Code2WavModel(config.code2wav_config)
@@ -29,6 +33,10 @@ class Model(nn.Module):
             self.code2wav = None
 
     def enable_talker(self):
+        if self.config.talker_config is None or self.config.code2wav_config is None:
+            raise ValueError(
+                "This checkpoint has no talker; audio output is unavailable."
+            )
         if not self.has_talker:
             self.talker = Talker(self.config.talker_config)
             self.code2wav = Code2WavModel(self.config.code2wav_config)
