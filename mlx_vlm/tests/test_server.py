@@ -6756,6 +6756,25 @@ class TestResponseGenerator:
         assert gen.requests.empty()
         image_hash.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "draft_kind,structured,admitted",
+        [("mtp", True, True), ("dflash", True, False), ("mtp", False, False)],
+    )
+    def test_structured_requests_with_drafter(self, draft_kind, structured, admitted):
+        from mlx_vlm.tests.test_generate import regex_processor
+
+        gen = _ready_generator(draft_model=object(), draft_kind=draft_kind)
+        gen._preprocess_request = MagicMock(side_effect=RuntimeError("admitted"))
+        processor = regex_processor("[!-%]") if structured else (lambda t, x: x)
+        args = Args(max_tokens=4, logits_processors=[processor])
+        if admitted:
+            with pytest.raises(RuntimeError, match="admitted"):
+                gen.generate("prompt", args=args)
+        else:
+            with pytest.raises(ValueError, match="requires an MTP drafter"):
+                gen.generate("prompt", args=args)
+            gen._preprocess_request.assert_not_called()
+
     @pytest.mark.parametrize("apc_mode", [None, "exact"], ids=["apc-off", "apc-on"])
     def test_unlimited_ocr_inputs_survive_request_thread(self, apc_mode):
         from mlx_vlm.models.unlimited_ocr import UnlimitedOCRProcessor
