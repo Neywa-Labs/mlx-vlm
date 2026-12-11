@@ -38,10 +38,33 @@ def _use_target_verify_dense(linear, x: mx.array) -> bool:
     )
 
 
+# Below 8 output rows, gather_qmm launches a single threadgroup with no
+# K-splitting, leaving wide GPUs mostly idle on large-K narrow projections
+# (such as hyper-connection injection or scalar gates). Falling back to
+# timewise native qmv splits across K while preserving exact T=1 arithmetic.
+_NARROW_VERIFY_OUTPUT_ROWS = 8
+_NARROW_VERIFY_MAX_LENGTH = 8
+# optimized_affine_linear dispatches N // 8 threadgroups; for small-N,
+# cache-resident weights (<= 4 MiB) on single-batch short verify, gather_qmm
+# parallelizes across both N and T with lower critical-path latency.
+_MIN_OPTIMIZED_AFFINE_OUTPUT_ROWS = 1024
+_MAX_SINGLETON_WEIGHT_BYTES = 4 * 1024 * 1024
+
+
 def _target_verify_quantized_linear(linear, x: mx.array) -> Optional[mx.array]:
-    output = _target_verify_optimized_affine_linear(linear, x)
-    if output is not None:
-        return output
+    out_features = linear.weight.shape[0]
+    short_single = x.shape[0] == 1 and 1 < x.shape[1] <= _NARROW_VERIFY_MAX_LENGTH
+    if short_single and out_features < _NARROW_VERIFY_OUTPUT_ROWS:
+        return None
+    skip_optimized_affine = (
+        short_single
+        and out_features < _MIN_OPTIMIZED_AFFINE_OUTPUT_ROWS
+        and linear.weight.nbytes <= _MAX_SINGLETON_WEIGHT_BYTES
+    )
+    if not skip_optimized_affine:
+        output = _target_verify_optimized_affine_linear(linear, x)
+        if output is not None:
+            return output
     return _target_verify_singleton_quantized_linear(linear, x)
 
 
