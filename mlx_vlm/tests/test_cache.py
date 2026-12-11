@@ -4791,6 +4791,37 @@ def test_prefix_pressure_is_deferred_not_a_cache_miss(
     assert manager.lookup_exact_cache([999] * 17, defer_on_pressure=True) == (None, 0)
 
 
+@pytest.mark.parametrize("final_only", [False, True])
+def test_exact_checkpoint_final_only_keeps_final_ram_fallback(managers, final_only):
+    manager = managers("disk", budget=1 << 20, checkpoint_final_only=final_only)
+    kv = allocated(32)
+    final = list(range(32))
+    intermediate = list(range(60, 92))
+    assert manager.store_exact_cache(final, [kv], extra_hash=3)
+    assert manager.store_exact_cache(intermediate, [kv], extra_hash=5, is_final=False)
+    manager.disk.flush()
+    assert len(manager._exact_cache) == (1 if final_only else 2)
+    restored, count = manager.lookup_exact_cache(intermediate + [99] * 16, extra_hash=5)
+    assert restored is not None and count == len(intermediate)
+    assert len(manager._exact_cache) == (1 if final_only else 2)
+    assert manager.stats.disk_hits == int(final_only)
+    assert manager.lookup_exact_cache(final + [99], extra_hash=3)[1] == len(final)
+    assert manager.stats.disk_hits == int(final_only)
+    assert manager.lookup_exact_cache(intermediate + [99], extra_hash=5)[1] == len(
+        intermediate
+    )
+    assert len(manager._exact_cache) == 2
+
+
+def test_intermediate_checkpoint_can_stay_in_ram_if_ssd_store_fails(
+    managers, monkeypatch
+):
+    manager = managers("disk", budget=1 << 20, checkpoint_final_only=True)
+    monkeypatch.setattr(manager.disk, "save_exact_cache", lambda *a, **k: False)
+    assert manager.store_exact_cache(list(range(32)), [allocated(32)], is_final=False)
+    assert len(manager._exact_cache) == 1
+
+
 def test_prefill_admission_is_authoritative_before_merge(memory_manager, monkeypatch):
     manager = memory_manager()
     coordinator = coordinate(manager, [allocated(16)])

@@ -3138,6 +3138,11 @@ class APCManager:
                 )
             ),
         )
+        self.checkpoint_final_only = str(
+            _setting(
+                overrides, "checkpoint_final_only", "APC_CHECKPOINT_FINAL_ONLY", False
+            )
+        ).lower() in ("1", "true", "yes")
         # If free RAM (best-effort reading) drops below this, skip disk
         # promotion this turn and fall back to memory-only matching. The
         # request still serves correctly — it just doesn't get the warm-
@@ -3504,6 +3509,10 @@ class APCManager:
                             # hit counts to the new stats window.
                             if (
                                 self._exact_cache_max > 0
+                                and (
+                                    not self.checkpoint_final_only
+                                    or disk_prefix_len == max_len
+                                )
                                 and size <= self.memory_max_bytes
                                 and self._make_room(size, retain_bytes=size)
                             ):
@@ -3568,12 +3577,32 @@ class APCManager:
             self.stats.matched_tokens += prefix_len
         return prompt_cache, prefix_len
 
+    def _spill_exact_cache(
+        self, key, tokens, extra_hash, prompt_cache, *, require_resident=False
+    ) -> bool:
+        if (
+            self.disk is None
+            or not build_prefix_cache_plan_from_caches(prompt_cache).restorable
+        ):
+            return False
+        # Borrow the generation cache only during synchronous serialization.
+        if not self.disk.save_exact_cache(
+            key, tokens, extra_hash, prompt_cache, synchronous=True
+        ):
+            return False
+        if require_resident and not self.disk.exact_cache_bytes(key):
+            return False
+        with self.lock:
+            self.stats.exact_stores += 1
+        return True
+
     def store_exact_cache(
         self,
         token_ids: Sequence[int],
         prompt_cache: Sequence[Any],
         *,
         extra_hash: int = 0,
+        is_final: bool = True,
     ) -> bool:
         """Store a full prompt-cache snapshot for exact-prefix reuse."""
         if len(token_ids) < self.exact_cache_min_tokens:
@@ -3585,8 +3614,16 @@ class APCManager:
         self._prefill_reserve_bytes = self.memory_plan.observe_cache(
             prompt_cache, len(token_tuple), live_bytes=size
         )
+        key = _sequence_hash(token_tuple, extra_hash, self.block_size)
         if self.disk is not None:
             self.disk.flush()
+        prefer_disk = (
+            self.disk is not None and self.checkpoint_final_only and not is_final
+        )
+        if prefer_disk and self._spill_exact_cache(
+            key, token_tuple, extra_hash, prompt_cache, require_resident=True
+        ):
+            return True
         retain = (
             self._exact_cache_max > 0
             and size <= self.memory_max_bytes
@@ -3596,21 +3633,9 @@ class APCManager:
             self._make_room()
             with self.lock:
                 self.stats.memory_skips += 1
-            if self.disk is None:
-                return False
-            if not build_prefix_cache_plan_from_caches(prompt_cache).restorable:
-                return False
-            # Serialize the live state on its producer thread. It cannot be
-            # queued by reference: generation will mutate it after this call.
-            # This path avoids a second full snapshot just to spill to disk.
-            key = _sequence_hash(token_tuple, extra_hash, self.block_size)
-            stored = self.disk.save_exact_cache(
-                key, token_tuple, extra_hash, prompt_cache, synchronous=True
+            return not prefer_disk and self._spill_exact_cache(
+                key, token_tuple, extra_hash, prompt_cache
             )
-            if stored:
-                with self.lock:
-                    self.stats.exact_stores += 1
-            return stored
         copied = _clone_prompt_cache_for_apc(prompt_cache)
         if copied is None:
             types = [type(c).__name__ for c in prompt_cache]
@@ -3627,7 +3652,6 @@ class APCManager:
                     token_len=len(token_tuple),
                 )
             return False
-        key = _sequence_hash(token_tuple, extra_hash, self.block_size)
         stored = False
         with self.lock:
             if self._exact_cache_max > 0:
