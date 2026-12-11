@@ -3350,9 +3350,11 @@ def test_qwen_template_only_inserts_empty_thinking_when_explicitly_disabled(
 
 
 @pytest.mark.parametrize("default", [True, False])
-def test_template_processor_keeps_its_python_thinking_default(default):
+@pytest.mark.parametrize("template", [None, "{{ messages }}"])
+def test_template_processor_keeps_its_python_thinking_default(default, template):
     class Processor:
-        chat_template = "{{ messages }}"
+        chat_template = template
+        uses_native_chat_encoder = template is None
 
         def apply_chat_template(
             self,
@@ -6827,6 +6829,146 @@ def test_qwen4_compat_chat_template(tmp_path, model_type, root_template):
     processor = load_processor(tmp_path, add_detokenizer=False)
     prompt = apply_chat_template(processor, {"model_type": model_type}, "hello")
     assert prompt == ("root" if root_template else "compat") + " hello assistant:"
+
+
+@pytest.mark.parametrize("model_type", ["qwen4", "qwen4_moe"])
+@pytest.mark.parametrize("tokenize", [False, True])
+@pytest.mark.parametrize("add_generation_prompt", [False, True])
+def test_qwen4_native_chat_encoder(
+    tmp_path, model_type, tokenize, add_generation_prompt
+):
+    from mlx_vlm.tests.test_qwen4_chat import write_qwen4_tokenizer
+
+    _write_configs(tmp_path, config={"model_type": model_type})
+    write_qwen4_tokenizer(tmp_path)
+    processor = load_processor(tmp_path, add_detokenizer=False, trust_remote_code=False)
+
+    messages = [
+        dict(role="system", content="Use the weather tool."),
+        dict(
+            role="user", content=[dict(type="image"), dict(type="text", text="Where?")]
+        ),
+        dict(
+            role="assistant",
+            content=None,
+            tool_calls=[
+                dict(
+                    id="weather",
+                    type="function",
+                    function=dict(name="get_weather", arguments='{"city":"Paris"}'),
+                )
+            ],
+        ),
+        dict(role="tool", tool_call_id="weather", content="Sunny"),
+    ]
+    original = deepcopy(messages)
+    options = dict(
+        tools=WEATHER_TOOLS,
+        enable_thinking=False,
+        reasoning_effort="off",
+        preserve_thinking=False,
+    )
+    rendered = get_chat_template(
+        processor, messages, add_generation_prompt, tokenize=tokenize, **options
+    )
+    if tokenize:
+        assert rendered.count(processor.image_token_id) == 1
+        rendered = processor.tokenizer.decode(rendered)
+    assert "<function=get_weather>" in rendered
+    assert "Sunny" in rendered
+    assert (
+        rendered.endswith("<|im_start|>assistant\n<think></think>")
+        == add_generation_prompt
+    )
+    assert rendered == apply_chat_template(
+        processor,
+        {"model_type": model_type},
+        messages,
+        add_generation_prompt,
+        **options,
+    )
+    assert messages == original
+    assert _infer_tool_parser_from_processor(processor) == "qwen3_coder"
+    assert (
+        _infer_tool_parser_from_processor(processor, override="json_tools")
+        == "json_tools"
+    )
+
+
+@pytest.mark.parametrize("template_source", ["root", "compat", "override"])
+def test_qwen4_jinja_takes_priority_over_native_encoder(tmp_path, template_source):
+    from mlx_vlm.models.qwen4.processing_qwen4 import Qwen4Processor
+
+    tokenizer = fast_tokenizer()
+    tokenizer.apply_chat_template = Mock(
+        side_effect=AssertionError("native encoder used")
+    )
+    template = "[TOOL_CALLS] {{ tools[0].function.name }} {{ messages[0].content }}"
+    if template_source != "override":
+        directory = (
+            tmp_path if template_source == "root" else tmp_path / "tokenizer-compat"
+        )
+        directory.mkdir(exist_ok=True)
+        (directory / "chat_template.jinja").write_text(template)
+    with patch("transformers.AutoTokenizer.from_pretrained", return_value=tokenizer):
+        processor = Qwen4Processor.from_pretrained(tmp_path)
+    kwargs = {"chat_template": template} if template_source == "override" else {}
+    assert (
+        get_chat_template(
+            processor,
+            [dict(role="user", content="Hello")],
+            True,
+            tools=WEATHER_TOOLS,
+            **kwargs,
+        )
+        == "[TOOL_CALLS] get_weather Hello"
+    )
+    if template_source != "override":
+        assert _infer_tool_parser_from_processor(processor) == "mistral"
+
+
+def test_qwen4_missing_template_keeps_plain_fallback():
+    from mlx_vlm.models.qwen4.processing_qwen4 import Qwen4Processor
+
+    processor = Qwen4Processor(tokenizer=fast_tokenizer())
+    assert (
+        get_chat_template(processor, [dict(role="user", content="Hello")], True)
+        == "Hello"
+    )
+    assert _infer_tool_parser_from_processor(processor) is None
+
+
+@pytest.mark.parametrize(
+    "module,name",
+    [
+        ("qwen3_vl.processing_qwen3_vl", "Qwen3VLProcessor"),
+        ("phi3_v.processing_phi3_v", "Phi3VProcessor"),
+        ("kimi_vl.processing_kimi_vl", "KimiVLProcessor"),
+        ("ernie4_5_moe_vl.processing_ernie4_5_moe_vl", "Ernie4_5_VLProcessor"),
+        ("locateanything.processing_locateanything", "LocateAnythingProcessor"),
+        ("molmo.processing_molmo", "MolmoProcessor"),
+        ("molmo2.processing", "Molmo2Processor"),
+    ],
+)
+def test_qwen4_routing_preserves_other_processors_without_templates(module, name):
+    cls = getattr(importlib.import_module(f"mlx_vlm.models.{module}"), name)
+    processor = cls(image_processor=None, tokenizer=fast_tokenizer())
+    assert (
+        get_chat_template(processor, [dict(role="user", content="Hello")], True)
+        == "Hello"
+    )
+
+
+def test_qwen4_tokenizer_template_controls_prompt_and_parser():
+    from mlx_vlm.models.qwen4.processing_qwen4 import Qwen4Processor
+
+    tokenizer = fast_tokenizer()
+    processor = Qwen4Processor(tokenizer=tokenizer)
+    tokenizer.chat_template = "[TOOL_CALLS] {{ messages[0].content }}"
+    messages = [dict(role="user", content="Hello")]
+    assert get_chat_template(processor, messages, True) == "[TOOL_CALLS] Hello"
+    assert processor.apply_chat_template(messages) == "[TOOL_CALLS] Hello"
+    assert _infer_tool_parser_from_processor(processor) == "mistral"
 
 
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])

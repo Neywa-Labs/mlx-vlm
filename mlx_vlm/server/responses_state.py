@@ -11,7 +11,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from fastapi import HTTPException
 from transformers.utils.chat_parsing.response_templates import load_response_template
 
-from ..prompt_utils import _normalize_tool_message
+from ..prompt_utils import PreparedChatPrompt, _normalize_tool_message
 from ..tools import process_tool_calls
 
 logger = logging.getLogger("mlx_vlm.server")
@@ -232,6 +232,8 @@ def _response_template_tokenizer(processor):
 
 
 def _response_template_prefix(tokenizer, prompt: str) -> str:
+    if isinstance(prompt, PreparedChatPrompt):
+        prompt = prompt.text
     if not prompt:
         return ""
     template = load_response_template(tokenizer.response_template)
@@ -292,6 +294,8 @@ def prompt_has_open_thinking(
     thinking_end_token: Optional[str] = None,
 ) -> bool:
     """Return whether generation starts inside a prompt-opened thinking block."""
+    if isinstance(prompt, PreparedChatPrompt):
+        prompt = prompt.text
     if not isinstance(prompt, str):
         return False
 
@@ -800,6 +804,8 @@ def _append_response_item_to_prompt(
     item: Dict[str, Any],
     chat_messages: List[Dict[str, Any]],
     images: List[Any],
+    *,
+    preserve_content_blocks=False,
 ):
     item_type = item.get("type")
     if item_type == "message":
@@ -831,9 +837,13 @@ def _append_response_item_to_prompt(
                     image = _response_image_source(part)
                     if image:
                         item_images.append(image)
-                        content_parts.append({"type": "image"})
+                        content_parts.append(
+                            {"type": "image", "image": image}
+                            if preserve_content_blocks
+                            else {"type": "image"}
+                        )
             images.extend(item_images)
-            if item_images and role not in ("user",):
+            if item_images and role != "user" and not preserve_content_blocks:
                 text = "\n".join(
                     part["text"] for part in content_parts if part.get("type") == "text"
                 )
@@ -847,7 +857,7 @@ def _append_response_item_to_prompt(
                     chat_messages.append(_normalize_tool_message(message))
                 chat_messages.append(_response_image_message(len(item_images)))
                 return
-            if item_images:
+            if item_images or preserve_content_blocks:
                 content = content_parts
             else:
                 content = "\n".join(
@@ -882,7 +892,25 @@ def _append_response_item_to_prompt(
         "tool_result",
     ):
         output = item.get("output", item.get("content", ""))
-        output, output_images = _response_tool_output_to_text_and_images(output)
+        if preserve_content_blocks and isinstance(output, list):
+            parts = []
+            for part in output:
+                part = _as_plain_dict(part)
+                if isinstance(part, dict) and part.get("type") in (
+                    "text",
+                    "input_text",
+                    "output_text",
+                ):
+                    parts.append({"type": "text", "text": part.get("text", "")})
+                elif isinstance(part, dict) and (image := _response_image_source(part)):
+                    parts.append({"type": "image", "image": image})
+                else:
+                    parts.append(
+                        {"type": "text", "text": json.dumps(part, ensure_ascii=False)}
+                    )
+            output, output_images = parts, []
+        else:
+            output, output_images = _response_tool_output_to_text_and_images(output)
         chat_messages.append(
             {
                 "role": "tool",
@@ -933,11 +961,19 @@ def _response_chain_items(previous_response_id: Optional[str]) -> List[Dict[str,
 
 def _response_items_to_chat(
     items: List[Dict[str, Any]],
+    *,
+    processor=None,
 ) -> Tuple[List[Dict[str, Any]], List[Any]]:
     chat_messages: List[Dict[str, Any]] = []
     images: List[Any] = []
+    native = getattr(processor, "uses_native_chat_encoder", False) is True
     for item in items:
-        _append_response_item_to_prompt(item, chat_messages, images)
+        _append_response_item_to_prompt(
+            item, chat_messages, images, preserve_content_blocks=native
+        )
+    if native:
+        chat_messages = processor.chat_messages(chat_messages, 0, 0, None)
+        images, _ = processor.collect_visuals(chat_messages)
     return chat_messages, images
 
 

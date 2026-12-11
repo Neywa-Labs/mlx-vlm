@@ -10327,6 +10327,41 @@ def test_mistral_contrastive_checkpoint_roundtrip(
     )
 
 
+@pytest.mark.parametrize("family", ["qwen4", "qwen4_moe"])
+def test_qwen4_mixed_vision_embeddings(family):
+    module, config = regression_config(model_case(family))
+    model = module.Model(config)
+    vision = config.vision_config
+    merge = vision.spatial_merge_size
+    grid = mx.array([[1, merge, merge]])
+    shape = (
+        merge**2,
+        vision.in_channels * vision.temporal_patch_size * vision.patch_size**2,
+    )
+    image, video = mx.ones(shape), mx.zeros(shape)
+    ids = mx.array(
+        [
+            [
+                config.vision_start_token_id,
+                config.video_token_index,
+                config.vision_start_token_id,
+                config.image_token_index,
+            ]
+        ]
+    )
+    inputs = model.get_input_embeddings(
+        ids,
+        pixel_values=image,
+        image_grid_thw=grid,
+        pixel_values_videos=video,
+        video_grid_thw=grid,
+    )
+    expected_image, _ = model.vision_tower(image, grid)
+    expected_video, _ = model.vision_tower(video, grid)
+    np.testing.assert_allclose(inputs.inputs_embeds[0, 1], expected_video[0])
+    np.testing.assert_allclose(inputs.inputs_embeds[0, 3], expected_image[0])
+
+
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
 def test_qwen4_config_and_loader(case):
     family = case["module"]

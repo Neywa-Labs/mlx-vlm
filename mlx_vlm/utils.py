@@ -21,7 +21,7 @@ import requests
 from huggingface_hub import snapshot_download
 from mlx.utils import tree_flatten, tree_map
 from PIL import Image, ImageOps
-from transformers import AutoProcessor
+from transformers import AutoProcessor, PreTrainedConfig
 from transformers.processing_utils import ProcessorMixin
 
 from .load_progress import (
@@ -31,6 +31,7 @@ from .load_progress import (
     evaluate_model,
 )
 from .models.base import BaseImageProcessor
+from .prompt_utils import PreparedChatPrompt
 from .quant_utils import _quantization_for_module_path
 from .quantization.checkpoint import (
     merge_quantization_configs,
@@ -1138,9 +1139,27 @@ def load_image_processor(model_path: Union[str, Path], **kwargs) -> BaseImagePro
 def load_processor(
     model_path, add_detokenizer=True, eos_token_ids=None, **kwargs
 ) -> ProcessorMixin:
-    processor = AutoProcessor.from_pretrained(model_path, **kwargs)
+    # Resolving the processor from a snapshot must also work before its model
+    # module has been imported (and without invoking the checkpoint's auto_map).
+    processor_cls = AutoProcessor
+    model_dir = Path(model_path) / (kwargs.get("subfolder") or "")
+    try:
+        config, _ = PreTrainedConfig.get_config_dict(model_path, **kwargs)
+    except OSError:
+        # Processor-only checkpoints can omit the model's config.json.
+        config = {}
+    if config.get("model_type") in ("qwen4", "qwen4_moe"):
+        from .models.qwen4.processing_qwen4 import Qwen4Processor
+
+        processor_cls = Qwen4Processor
+    processor = processor_cls.from_pretrained(model_path, **kwargs)
     if add_detokenizer:
-        detokenizer_class = load_tokenizer(model_path, return_tokenizer=False)
+        tokenizer_dir = (
+            Path(processor.tokenizer.vocab_file).parent
+            if getattr(processor, "uses_native_chat_encoder", False) is True
+            else model_dir
+        )
+        detokenizer_class = load_tokenizer(tokenizer_dir, return_tokenizer=False)
 
         # Get the tokenizer object
         tokenizer_obj = (
@@ -2034,6 +2053,24 @@ def prepare_inputs(
     )
     # prior speech given as codes still needs the processor to expand its placeholders
     has_audio_out = kwargs.get("audio_out_codes") is not None
+    if isinstance(prompts, PreparedChatPrompt) or (
+        isinstance(prompts, list)
+        and prompts
+        and isinstance(prompts[0], PreparedChatPrompt)
+    ):
+        if has_audio:
+            raise ValueError("Qwen4 audio preprocessing is unsupported.")
+        batch = prompts if isinstance(prompts, list) else [prompts]
+        return processor.prepare_encoded_inputs(
+            [prompt.input_ids for prompt in batch],
+            images=images,
+            videos=videos,
+            resize_shape=resize_shape,
+            padding=padding,
+            padding_side=padding_side,
+            return_tensors=return_tensors,
+            **kwargs,
+        )
     if not has_images and not has_audio and not has_videos and not has_audio_out:
         tokenizer = (
             processor.tokenizer if hasattr(processor, "tokenizer") else processor
