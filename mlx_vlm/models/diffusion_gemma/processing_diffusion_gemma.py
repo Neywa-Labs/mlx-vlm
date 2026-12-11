@@ -152,10 +152,34 @@ class DiffusionGemma4Processor(Gemma4Processor):
                 previous = value
         return block_types
 
+    def _video_frames(self, pixel_values_videos, video_position_ids):
+        """Rebuild (T, C, H, W) frames from Gemma4 video patches.
+
+        The encoder runs every visual item through the image path, which
+        patchifies (C, H, W) pixels itself.
+        """
+        p = self.video_processor.patch_size
+        videos = []
+        for patches, positions in zip(pixel_values_videos, video_position_ids):
+            patches, positions = np.asarray(patches), np.asarray(positions)[0]
+            real = positions[:, 0] >= 0
+            pw, ph = positions[real].max(axis=0) + 1
+            T, _, D = patches.shape
+            C = D // (p * p)
+            frames = patches[:, : int(real.sum())].reshape(T, ph, pw, p, p, C)
+            frames = frames.transpose(0, 5, 1, 3, 2, 4).reshape(T, C, ph * p, pw * p)
+            videos.append(mx.array(frames))
+        return videos
+
     def _merge_video_pixel_values(self, inputs: BatchFeature) -> BatchFeature:
         pixel_values_videos = inputs.pop("pixel_values_videos", None)
         if pixel_values_videos is None:
             return inputs
+        video_position_ids = inputs.pop("video_position_ids", None)
+        if video_position_ids is not None:
+            pixel_values_videos = self._video_frames(
+                pixel_values_videos, video_position_ids
+            )
 
         image_items = self._flatten_visual_items(inputs.pop("pixel_values", None))
         video_items = self._flatten_visual_items(pixel_values_videos)

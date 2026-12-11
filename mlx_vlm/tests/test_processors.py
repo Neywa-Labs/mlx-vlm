@@ -2607,6 +2607,16 @@ class TestDiffusionGemma4Processor:
         assert pixels.shape == (3, 3, 4, 4)
         assert mx.all(pixels[:2] == 0).item() and mx.all(pixels[2] == 1).item()
 
+    def test_video_patches_become_frames(self):
+        video = np.random.rand(2, 3, 4, 6).astype(np.float32)
+        p = c.diffusion(
+            tokenizer=TinyDiffusionGemma4Tokenizer(PROFILES["diffusion_tokenizer"]),
+            video_processor=m.g4.Gemma4VideoProcessor(patch_size=2, do_resize=False),
+        )
+        result = p(text="<video>", videos=[video])
+        assert "video_position_ids" not in result
+        assert np.allclose(np.array(result["pixel_values"]), video)
+
 
 @pytest.mark.parametrize("name", DATA["checkpoints"])
 def test_checkpoint_loading(tmp_path, name):
