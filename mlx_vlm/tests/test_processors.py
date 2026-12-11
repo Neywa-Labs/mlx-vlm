@@ -41,6 +41,7 @@ from mlx_vlm.prompt_utils import (
     get_chat_template,
 )
 from mlx_vlm.server.generation import GenerationArguments
+from mlx_vlm.server.responses_state import parse_assistant_tool_calls
 from mlx_vlm.tests.test_models import (
     regression_cases,
     regression_config,
@@ -4272,6 +4273,21 @@ def test_inkling_extracts_calls_from_message_framing(output, count):
         assert json.loads(call["function"]["arguments"]) == WEATHER_ARGS
     # Every message is sliced out, so no thinking or recipient header remains.
     assert result.remaining_text == ""
+
+
+def test_inkling_extracts_call_after_thinking_split_on_inkling_markers():
+    # Splitting on <|content_thinking|>/<|end_message|> leaves the thinking
+    # message's empty <|message_model|> header in front of the call.
+    result = parse_assistant_tool_calls(
+        INKLING_THINKING + WIRE_CALLS["inkling"],
+        load_tool_module("inkling"),
+        WEATHER_TOOLS,
+        thinking_start_token="<|content_thinking|>",
+        thinking_end_token="<|end_message|>",
+    )
+    assert len(result.calls) == 1
+    assert result.calls[0]["function"]["name"] == "get_weather"
+    assert json.loads(result.calls[0]["function"]["arguments"]) == WEATHER_ARGS
 
 
 @pytest.mark.parametrize(
