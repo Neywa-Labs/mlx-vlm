@@ -2176,6 +2176,7 @@ class PromptProcessingBatch:
 
         # Declare per-row right-padding on each cache so finalize() can roll
         # it into left-padding once the prefill forward pass is complete.
+        self._needs_cache_finalization = False
         if right_pad_per_row is not None and any(right_pad_per_row):
             for c in self.prompt_cache:
                 prepare = getattr(c, "prepare", None)
@@ -2185,6 +2186,7 @@ class PromptProcessingBatch:
                         "APC mixed prefill requires a prompt cache with prepare()"
                     )
                 prepare(right_padding=right_pad_per_row, lengths=self._suffix_lens)
+            self._needs_cache_finalization = True
 
         self.prefill_step_size = _default_prefill_step_size_for_offload(
             self.model, self.prefill_step_size, draft_model, DEFAULT_PREFILL_STEP_SIZE
@@ -2454,6 +2456,14 @@ class PromptProcessingBatch:
             "logits_to_keep": 1
             + max((end - self._suffix_lens[i] for i in finished_rows), default=0),
         }
+        language_model = getattr(self.model, "language_model", self.model)
+        if callable(getattr(language_model, "_batch_invariant_decode", None)) and any(
+            padding > self._processed_prompt_columns
+            for padding in self._left_padding_per_row
+        ):
+            # A chunk with one row or one token looks like decode to these
+            # models, so tell them it still holds left padding.
+            prompt_kwargs["pending_left_padding"] = True
         output = self.model(
             self._input_ids[:, :n],
             cache=self.prompt_cache,
@@ -2583,7 +2593,9 @@ class PromptProcessingBatch:
 
         # Roll any right-padding into left-padding so the cache decoded by
         # GenerationBatch sees a canonical layout.
-        if self._right_pad_per_row is not None and any(self._right_pad_per_row):
+        # Follow prepare(), not the remaining rows: removed right-padded rows
+        # still leave their prepared lengths on the survivors' caches.
+        if self._needs_cache_finalization:
             for c in self.prompt_cache:
                 finalize = getattr(c, "finalize", None)
                 if not callable(finalize):
