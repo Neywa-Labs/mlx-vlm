@@ -46,6 +46,9 @@ class Model(nn.Module):
         self.config = config
 
         # Text
+        # HF may only set tie_word_embeddings on the top-level config.
+        if not config.tie_word_embeddings:
+            config.text_config.tie_word_embeddings = False
         self.language_model = LanguageModel(config.text_config)
         self.vocab_size = config.text_config.vocab_size
 
@@ -269,13 +272,20 @@ class Model(nn.Module):
             if self.audio_tower is None and ("audio_tower" in k or "embed_audio" in k):
                 continue
 
+            if k.startswith("lm_head."):
+                if "lm_head" not in self.language_model:
+                    continue
+                k = "language_model." + k
+
             if k.startswith("model."):
                 new_key = k[len("model.") :]
             else:
                 new_key = k
 
-            if new_key.startswith("language_model.") and not new_key.startswith(
-                "language_model.model."
+            if (
+                new_key.startswith("language_model.")
+                and not new_key.startswith("language_model.model.")
+                and not new_key.startswith("language_model.lm_head.")
             ):
                 rest = new_key[len("language_model.") :]
                 new_key = "language_model.model." + rest
