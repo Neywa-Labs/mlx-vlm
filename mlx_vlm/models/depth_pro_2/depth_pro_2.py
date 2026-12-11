@@ -8,6 +8,15 @@ from .encoder import PATCH_SIZE, MultiViewEncoder
 
 INPUT_MULTIPLE = PATCH_SIZE * 2
 
+# Residual-stream divisors that keep float16 activations in range, as recorded in
+# the metadata (depthpro2.fp16_residual_divisor) of Apple's released Core ML
+# packages at 854x480. The L stream peaks above float16's maximum (65504) in its
+# first blocks and the H+ stream comes close; S and B fit.
+FLOAT16_RESIDUAL_DIVISORS = {
+    "vit_large_patch16_dinov3.lvd1689m": 16.0,
+    "vit_huge_plus_patch16_dinov3": 4.0,
+}
+
 
 def sanitize_convolutions(model, weights):
     """Relayout PyTorch convolution kernels, preserving weights saved by MLX."""
@@ -91,6 +100,29 @@ class Model(nn.Module):
 
     def sanitize(self, weights):
         return sanitize_convolutions(self, weights)
+
+    def to_float16(self, residual_divisor=None):
+        """Run the encoder and decoder in float16 without overflow.
+
+        A plain ``set_dtype(mx.float16)`` overflows for L, whose residual stream
+        exceeds float16's range, and returns NaN. This first divides the stream
+        by a power of two (exact in real arithmetic, see
+        ``MultiViewEncoder.divide_residual_stream``), as Apple's Core ML exporter
+        does. ``residual_divisor`` defaults to Apple's value for the backbone.
+        The head keeps its dtype. Call it once, on float32 weights.
+        """
+        if getattr(self, "_residual_divisor", None) is not None:
+            raise ValueError("to_float16 has already been applied to this model")
+        if residual_divisor is None:
+            residual_divisor = FLOAT16_RESIDUAL_DIVISORS.get(
+                self.config.backbone_preset, 1.0
+            )
+        if residual_divisor != 1.0:
+            self.encoder.divide_residual_stream(residual_divisor)
+        self.encoder.set_dtype(mx.float16)
+        self.decoder.set_dtype(mx.float16)
+        self._residual_divisor = residual_divisor
+        return self
 
     def __call__(self, pixel_values, *, cache=None):
         """Return focal-normalized inverse depth for a normalized (T, H, W, 3) clip."""
