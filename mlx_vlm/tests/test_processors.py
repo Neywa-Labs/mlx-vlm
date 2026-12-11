@@ -6829,6 +6829,32 @@ def test_qwen4_compat_chat_template(tmp_path, model_type, root_template):
     assert prompt == ("root" if root_template else "compat") + " hello assistant:"
 
 
+@pytest.mark.parametrize("model_type", ["qwen4", "qwen4_moe"])
+def test_qwen4_native_chat_encoder_without_compat_template(tmp_path, model_type):
+    from mlx_vlm.tools.registry import _infer_tool_parser_from_processor
+
+    importlib.import_module(f"mlx_vlm.models.{model_type}")
+    _write_configs(tmp_path, config={"model_type": model_type})
+    fast_tokenizer(("[UNK]", "[PAD]", "hello")).save_pretrained(tmp_path)
+    processor = load_processor(tmp_path, add_detokenizer=False)
+
+    # Stand-in for the checkpoint's Qwen4Tokenizer, which renders in Python.
+    def render(messages, tools=None, add_generation_prompt=True, **kwargs):
+        names = [tool["function"]["name"] for tool in tools or []]
+        return f"tools={names} {messages[-1]['content'][0]['text']} assistant:"
+
+    processor.tokenizer.apply_chat_template = render
+    tools = [{"type": "function", "function": {"name": "get_weather"}}]
+    prompt = apply_chat_template(
+        processor, {"model_type": model_type}, "hello", tools=tools
+    )
+    assert prompt == "tools=['get_weather'] hello assistant:"
+    assert _infer_tool_parser_from_processor(processor) == "qwen3_coder"
+
+    processor.save_pretrained(tmp_path / "saved")
+    assert not (tmp_path / "saved" / "chat_template.jinja").exists()
+
+
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
 def test_qwen4_load_and_generate(tmp_path, case):
     from mlx.utils import tree_flatten
