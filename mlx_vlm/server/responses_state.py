@@ -62,6 +62,15 @@ class ThinkingStreamState:
             thinking_start_token, thinking_end_token
         )
         self.open_markers = tuple(marker for marker, _ in self.open_close_markers)
+        if (thinking_start_token, thinking_end_token) == (
+            "<|content_thinking|>",
+            "<|end_message|>",
+        ):
+            # Keep Inkling's role marker with its thinking message when a tool call follows.
+            self.open_markers = (
+                "<|message_model|><|content_thinking|>",
+                *self.open_markers,
+            )
         self.close_markers = tuple(marker for _, marker in self.open_close_markers)
         self.in_thinking = bool(enable_thinking)
         self.thinking_done = False
