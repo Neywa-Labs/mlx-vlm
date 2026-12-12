@@ -1755,6 +1755,65 @@ def test_one_bit_matmul_matches_dense(group, input_dims, output_dims, shape, see
     assert mx.allclose(out, reference, rtol=1e-5, atol=1e-4).item()
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+@pytest.mark.parametrize("words", [0, 2, 3, 4])
+@pytest.mark.parametrize("single", [False, True])
+def test_llguidance_mask_on_cpu(dtype, words, single):
+    from mlx_vlm.structured import _apply_llguidance_mask
+
+    rng = np.random.default_rng(0)
+    mask = rng.integers(0, 2**32, (2, words), dtype=np.uint32)
+    if words:
+        mask[:, 0] |= np.uint32(1 << 31)
+    values = np.arange(140, dtype=np.float32).reshape(2, 70)
+    expected = np.full_like(values, -np.inf)
+    for b in range(2):
+        for t in range(70):
+            if t // 32 < words and (int(mask[b, t // 32]) >> (t % 32)) & 1:
+                expected[b, t] = values[b, t]
+    if single:
+        values, mask, expected = values[0], mask[0], expected[:1]
+
+    with mx.stream(mx.cpu):
+        logits = mx.array(values, dtype)
+        packed = mx.array(mask.view(np.int32))
+        output = _apply_llguidance_mask(logits, packed)
+        assert output.dtype == dtype
+        np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
+
+    if words and mx.metal.is_available():
+        metal = _apply_llguidance_mask(logits, packed)
+        assert mx.array_equal(output, metal).item()
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("shape", [(2, 64), (2, 3, 64)])
+@pytest.mark.parametrize("invert", [False, True])
+def test_bitlinear_on_cpu(dtype, shape, invert):
+    from mlx_vlm.models.bitnet.bitlinear import BitLinear
+
+    rng = np.random.default_rng(1)
+    packed = rng.integers(0, 256, (2, 64), dtype=np.uint8)
+    weights = np.concatenate(
+        [((packed >> (2 * i)) & 3).astype(np.float32) - 1 for i in range(4)]
+    )
+    values = rng.integers(-4, 5, shape).astype(np.float32)
+    expected = (values @ weights.T) * (0.5 if invert else 2) + np.arange(8)
+
+    with mx.stream(mx.cpu):
+        layer = BitLinear(64, 8, bias=True, invert_weight_scales=invert)
+        layer.weight = mx.array(packed)
+        layer.weight_scale = mx.array([2.0], dtype)
+        layer.bias = mx.arange(8, dtype=dtype)
+        x = mx.array(values, dtype)
+        output = layer(x)
+        assert output.dtype == dtype
+        np.testing.assert_array_equal(np.array(output.astype(mx.float32)), expected)
+
+    if mx.metal.is_available():
+        assert mx.array_equal(output, layer(x)).item()
+
+
 def test_one_bit_linear_applies_output_bias():
     layer = OneBitLinear(64, 3, bias=True, group_size=64)
     layer.weight = _pack_bits(np.ones((3, 64), dtype=np.uint32))
