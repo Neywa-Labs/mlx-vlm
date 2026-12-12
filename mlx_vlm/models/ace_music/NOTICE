@@ -1,0 +1,12 @@
+ACE Music V1 Flash MLX inference components
+
+Adapted from https://github.com/ACE-Music/ACE-Music-V1-Flash
+Revision: 54cc0996633b726a1d01c7cec9e05816ef9b758e
+Original code licensed under the Apache License, Version 2.0.
+
+Changes: MLX-VLM loading, explicit configuration, audio-generation API,
+CLI integration, validation and tests. The original implementation is by
+the ACE Music contributors. The language model derives from Qwen3.5;
+the audio decoder implements the trained epsilon-ar-VAE2 spectral decoder.
+Model weights are separately covered by the ACE Music V1 Flash Community
+License, included in the downloaded checkpoint.

@@ -48,6 +48,11 @@ from .common import (
     wired_limit,
 )
 from .image import DEFAULT_IMAGE_SIZE, DEFAULT_IMAGE_TASK, run_image_generation_cli
+from .music import (
+    DEFAULT_MUSIC_STEPS,
+    is_music_generation_model,
+    run_music_generation_cli,
+)
 from .three_d import run_3d_generation_cli
 from .video_generation import DEFAULT_VIDEO_STEPS, run_video_generation_cli
 
@@ -114,14 +119,14 @@ def parse_arguments():
         default="text",
         help=(
             "Generate text with a VLM, an image with a supported image model, "
-            "a video, speech with an omni model, or 3D Gaussian splats from an image."
+            "a video, speech with an omni model, music, or 3D Gaussian splats from an image."
         ),
     )
     parser.add_argument(
         "--output",
         type=str,
         default=None,
-        help="Output path for image, video, audio (.wav), or 3D (.ply) generation.",
+        help="Output path for image, video, audio (.wav/.flac), or 3D (.ply) generation.",
     )
     parser.add_argument(
         "--ref-audio",
@@ -152,7 +157,7 @@ def parse_arguments():
         default=None,
         help=(
             "Number of inference steps. Uses the model default for images and 3D "
-            f"and {DEFAULT_VIDEO_STEPS} for videos when omitted."
+            f"and {DEFAULT_VIDEO_STEPS} for videos when omitted. Music defaults to {DEFAULT_MUSIC_STEPS}."
         ),
     )
     parser.add_argument(
@@ -199,7 +204,51 @@ def parse_arguments():
         "--guidance",
         type=float,
         default=None,
-        help="Classifier-free guidance for image generation/editing or 3D generation.",
+        help="Guidance scale for image, music, or 3D generation.",
+    )
+    parser.add_argument(
+        "--lyrics",
+        default=None,
+        help="Lyrics for music generation; omit for instrumental.",
+    )
+    parser.add_argument(
+        "--lyrics-file", default=None, help="UTF-8 lyrics file for music generation."
+    )
+    parser.add_argument(
+        "--duration",
+        type=float,
+        default=30.0,
+        help="Music duration ceiling in seconds (1–600).",
+    )
+    parser.add_argument(
+        "--language", default=None, help="Vocal language code, e.g. en or ja."
+    )
+    parser.add_argument(
+        "--generate-score",
+        action="store_true",
+        help="Generate an ABC score before music tokens.",
+    )
+    parser.add_argument(
+        "--score-file", default=None, help="Condition music on an existing ABC score."
+    )
+    parser.add_argument(
+        "--loop-depth",
+        type=int,
+        choices=(1, 2, 3),
+        default=None,
+        help="ACE Music recurrent block visits (checkpoint default: 2).",
+    )
+    parser.add_argument(
+        "--weight-bits",
+        type=int,
+        choices=(4, 8, 16),
+        default=8,
+        help="ACE Music LM and text-encoder precision; 16 keeps BF16.",
+    )
+    parser.add_argument(
+        "--metadata-output",
+        default=None,
+        help="Write the music plan, score, tokens, and timings as JSON.",
     )
     parser.add_argument(
         "--prompt-expansion-model",
@@ -1395,6 +1444,9 @@ def main():
         run_3d_generation_cli(args)
         return
     if output_modality == "audio":
+        if is_music_generation_model(args.model):
+            run_music_generation_cli(args)
+            return
         if getattr(args, "output", None) is None:
             raise ValueError(
                 "--output is required when --output-modality audio is selected"

@@ -44,6 +44,7 @@ exclude = ["mlx_vlm.tests*"]
 
 [tool.setuptools.package-data]
 mlx_vlm = ["py.typed"]
+"mlx_vlm.models.ace_music" = ["NOTICE", "LICENSE-APACHE-2.0.txt"]
 
 [tool.setuptools.dynamic]
 version = {attr = "mlx_vlm.version.__version__"}
@@ -56,3 +57,4 @@ cuda = ["mlx-cuda"]
 cpu = ["mlx-cpu"]
 train = ["datasets>=2.19.1", "PyYAML>=6.0"]
 realtime = ["sounddevice>=0.5.0"]
+music = ["mlx>=0.32.5", "mlx-lm>=0.32.2; python_version >= '3.11'", "pyyaml>=6.0", "py3langid>=0.3,<0.4", "soundfile>=0.13"]

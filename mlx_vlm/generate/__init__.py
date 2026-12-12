@@ -45,6 +45,15 @@ from .image import (
     load_image_model,
 )
 from .image_defaults import ImageSamplingDefaults, resolve_image_defaults
+from .music import (
+    MusicGenerationChunk,
+    MusicGenerationRequest,
+    MusicGenerationResult,
+    generate_music,
+    is_music_generation_model,
+    load_music_generation_model,
+    stream_generate_music,
+)
 from .three_d import generate_3d, load_3d_model
 from .types import GenerateKwargs, ProcessorLike
 from .video_generation import (
@@ -63,6 +72,13 @@ from .video_generation import (
 )
 
 __all__ = [
+    "MusicGenerationChunk",
+    "MusicGenerationRequest",
+    "MusicGenerationResult",
+    "generate_music",
+    "is_music_generation_model",
+    "load_music_generation_model",
+    "stream_generate_music",
     "AudioGenerationResult",
     "BatchGenerator",
     "BatchResponse",

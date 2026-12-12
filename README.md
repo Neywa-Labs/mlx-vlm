@@ -61,6 +61,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 
 | Model | Documentation |
 |-------|---------------|
+| ACE Music V1 Flash | [Music generation](mlx_vlm/models/ace_music/README.md) |
 | Amazon Ergo | [Docs](mlx_vlm/models/ergo/README.md) |
 | Inkling 2 Mini and Small | [Docs](mlx_vlm/models/inkling2/README.md) |
 | LFM3 / LFM3-VL | [Docs](mlx_vlm/models/lfm3/README.md) |
