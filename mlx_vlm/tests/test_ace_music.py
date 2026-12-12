@@ -8,9 +8,6 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
-import pytest
-
-pytest.importorskip("mlx_lm", minversion="0.32.2")
 
 from mlx_vlm.models.ace_music import LoopConfig
 from mlx_vlm.models.ace_music.conditions import Condition, format_condition
@@ -75,10 +72,12 @@ class TestAceMusic(unittest.TestCase):
                 "num_key_value_heads": 1,
                 "head_dim": 16,
                 "vocab_size": 64,
+                "rms_norm_eps": 1e-6,
+                "max_position_embeddings": 128,
                 "tie_word_embeddings": True,
                 "linear_num_value_heads": 2,
                 "linear_num_key_heads": 2,
-                "linear_key_head_dim": 16,
+                "linear_key_head_dim": 32,
                 "linear_value_head_dim": 16,
                 "linear_conv_kernel_dim": 4,
                 "full_attention_interval": 4,
@@ -113,12 +112,12 @@ class TestAceMusic(unittest.TestCase):
         for depth in (1, 2, 3):
             with self.subTest(depth=depth):
                 model = self.model(depth)
-                full = model(tokens)
+                full = model(tokens).logits
                 mx.eval(full)
                 cache = model.make_cache()
-                parts = [model(tokens[:, :3], cache=cache)]
+                parts = [model(tokens[:, :3], cache=cache).logits]
                 parts.extend(
-                    model(tokens[:, i : i + 1], cache=cache) for i in range(3, 6)
+                    model(tokens[:, i : i + 1], cache=cache).logits for i in range(3, 6)
                 )
                 actual = mx.concatenate(parts, axis=1)
                 mx.eval(actual)
@@ -128,8 +127,41 @@ class TestAceMusic(unittest.TestCase):
                 self.assertEqual(cache[3].offset, 6)
                 # A fresh call must not inherit the previous request's position or write vector.
                 np.testing.assert_allclose(
-                    np.asarray(model(tokens)), np.asarray(full), atol=1e-5, rtol=1e-5
+                    np.asarray(model(tokens).logits),
+                    np.asarray(full),
+                    atol=1e-5,
+                    rtol=1e-5,
                 )
+
+    def test_shared_generation_matches_manual_decode(self):
+        from mlx_vlm.generate.ar import generate_step
+
+        model = self.model()
+        model.set_head(allow=[1, 3, 7])
+        prompt = mx.array([[1, 5, 3, 8, 2, 6]])
+        cache = model.make_cache()
+        expected = []
+        inputs = prompt
+        for _ in range(4):
+            token = model(inputs, cache=cache).logits[:, -1].argmax(-1)
+            expected.append(token.item())
+            inputs = token[:, None]
+        for chunk_size in (2, 6):
+            with self.subTest(prefill_step_size=chunk_size):
+                actual = [
+                    token
+                    for token, _ in generate_step(
+                        prompt,
+                        model,
+                        pixel_values=None,
+                        mask=None,
+                        max_tokens=4,
+                        temperature=0,
+                        prefill_step_size=chunk_size,
+                    )
+                ]
+                self.assertEqual(actual, expected)
+                self.assertTrue(set(actual) <= {1, 3, 7})
 
     def test_orthogonal_boundary_against_numpy(self):
         class Identity(nn.Module):

@@ -6,7 +6,6 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import mlx.core as mx
-import pytest
 
 from mlx_vlm.generate.music import (
     MusicGenerationChunk,
@@ -97,7 +96,6 @@ class TestMusicGeneration(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0].output_modality, "audio")
 
     def test_cancellation_closes_sampler_and_restores_head(self):
-        pytest.importorskip("mlx_lm", minversion="0.32.2")
         from mlx_vlm.models.ace_music.pipeline import Model
 
         calls, closed = [], []
@@ -115,7 +113,7 @@ class TestMusicGeneration(unittest.TestCase):
             finally:
                 closed.append(True)
 
-        with patch("mlx_lm.generate.generate_step", fake_step):
+        with patch("mlx_vlm.generate.ar.generate_step", fake_step):
             iterator = model._sample("piano", "music", seed=0, limit=2)
             self.assertEqual(next(iterator), 10)
             self.assertIn("allow", calls[-1])

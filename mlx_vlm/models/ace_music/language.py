@@ -4,7 +4,7 @@
 """ACE Music's looped Qwen3.5 language model.
 
 The pipeline loads and quantizes the physical layers before expanding the layer list
-to one entry per logical visit. mlx-lm's generation loop creates a separate cache for
+to one entry per logical visit. MLX-VLM's generation loop creates a separate cache for
 every entry, while recurrent visits share the same layer weights.
 
 Layout for depth 2: layers 0-7, the shared core 8-15 twice, then 16-23 (32 visits). The
@@ -32,18 +32,51 @@ from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models.qwen3_5 import Model as _Qwen35
-from mlx_lm.models.qwen3_5 import ModelArgs as _ModelArgs
 
+from ..base import (
+    BaseModelConfig,
+    InputEmbeddingsFeatures,
+    LanguageModelOutput,
+    project_logits,
+)
+from ..qwen3_5.language import LanguageModel as QwenLanguageModel
+from ..qwen3_5.qwen3_5 import Model as QwenModel
 from .config import LoopConfig
+from .layers import TextConfig, use_text_attention
 
 
 @dataclass
-class ModelArgs(_ModelArgs):
-    """mlx-lm's Qwen3.5 arguments plus the checkpoint directory, which holds ``loop/``."""
+class ModelArgs(BaseModelConfig):
+    """Language configuration and the checkpoint directory containing ``loop/``."""
 
+    model_type: str
+    text_config: TextConfig | dict
     checkpoint: str = ""
     loop_depth: int | None = None
+
+    def __post_init__(self):
+        if isinstance(self.text_config, dict):
+            self.text_config = TextConfig.from_dict(self.text_config)
+
+
+class TextModel(QwenLanguageModel):
+    def __init__(self, args):
+        super().__init__(args)
+        for layer in self.layers:
+            use_text_attention(layer, args)
+
+    def __call__(self, inputs, cache=None, inputs_embeds=None, **kwargs):
+        # The shared Qwen tower handles masks, logical layer visits and caches.
+        # This checkpoint has no image/video position metadata.
+        hidden = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        projection = (
+            self.model.embed_tokens.as_linear
+            if self.args.tie_word_embeddings
+            else self.lm_head
+        )
+        return LanguageModelOutput(
+            logits=project_logits(hidden, projection, kwargs.get("logits_to_keep"))
+        )
 
 
 CONTEXT = 24576
@@ -93,9 +126,9 @@ class _Wrapped(nn.Module):
 class PositionTap(_Wrapped):
     """A full-attention layer that records where the current call starts."""
 
-    def __call__(self, hidden, mask=None, cache=None):
+    def __call__(self, hidden, mask=None, cache=None, **kwargs):
         self._loop.start = 0 if cache is None else cache.offset
-        return self.layer(hidden, mask=mask, cache=cache)
+        return self.layer(hidden, mask=mask, cache=cache, **kwargs)
 
 
 class Boundary(_Wrapped):
@@ -105,7 +138,7 @@ class Boundary(_Wrapped):
         super().__init__(layer, loop)
         self._first = first
 
-    def __call__(self, hidden, mask=None, cache=None):
+    def __call__(self, hidden, mask=None, cache=None, **kwargs):
         loop = self._loop
         if self._first:
             loop.write = (hidden @ loop.projection.T) * loop.scale
@@ -123,7 +156,7 @@ class Boundary(_Wrapped):
                 (anchor * anchor).sum(axis=-1, keepdims=True) + loop.ortho_eps
             )
             retained = (value - coefficient * anchor).astype(retained.dtype)
-        return self.layer(retained + loop.write, mask=mask, cache=cache)
+        return self.layer(retained + loop.write, mask=mask, cache=cache, **kwargs)
 
 
 class Head(nn.Module):
@@ -197,7 +230,31 @@ class Head(nn.Module):
         return logits
 
 
-class Model(_Qwen35):
+class Model(nn.Module):
+    def __init__(self, args):
+        super().__init__()
+        self.args = self.config = args
+        self.model_type = args.model_type
+        self.language_model = TextModel(args.text_config)
+
+    def __call__(self, inputs, cache=None, **kwargs):
+        return self.language_model(inputs, cache=cache, **kwargs)
+
+    def get_input_embeddings(self, input_ids, pixel_values=None, **kwargs):
+        return InputEmbeddingsFeatures(
+            inputs_embeds=self.language_model.model.embed_tokens(input_ids)
+        )
+
+    @property
+    def layers(self):
+        return self.language_model.layers
+
+    def make_cache(self):
+        return self.language_model.make_cache()
+
+    def sanitize(self, weights):
+        return QwenModel.sanitize(self, dict(weights))
+
     def _expand(self):
         """Replace the 24 physical layers by the logical visit list and wrap the output head."""
         if getattr(self, "_expanded", False):

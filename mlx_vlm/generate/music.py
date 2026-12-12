@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import math
 import secrets
-import sys
 import wave
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -111,10 +110,6 @@ def is_music_generation_model(model: str | Path) -> bool:
 
 
 def load_music_generation_model(model=DEFAULT_MUSIC_MODEL, **kwargs):
-    if sys.version_info < (3, 11):
-        raise RuntimeError(
-            "ACE Music requires Python 3.11+ and the mlx-vlm[music] extra"
-        )
     from ..models.ace_music import Model
 
     if not Model.supports_model(str(model)):

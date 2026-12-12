@@ -72,8 +72,7 @@ class Model:
         mx.clear_cache()
 
     def _sample(self, text, stage, *, seed, limit, progress=None):
-        from mlx_lm.generate import generate_step
-
+        from ...generate.ar import generate_step
         from .sampling import make_logits_processor, make_sampler
 
         ids = self.tokenizer.encode(text, add_special_tokens=False)
@@ -101,8 +100,10 @@ class Model:
         processors = [make_logits_processor(len(ids), penalty, window)]
         mx.random.seed(seed % 2**32)
         iterator = generate_step(
-            mx.array(ids),
+            mx.array([ids]),
             model,
+            pixel_values=None,
+            mask=None,
             max_tokens=limit,
             sampler=make_sampler(temperature, top_k, top_p),
             logits_processors=processors,

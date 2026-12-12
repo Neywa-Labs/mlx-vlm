@@ -8,7 +8,7 @@ instrumental.
 
 ## Install and download
 
-Use Python 3.11 or newer. From this checkout:
+From this checkout:
 
 ```sh
 pip install -e '.[music]'
@@ -92,15 +92,18 @@ for chunk in stream_generate_music(model, request):
 ```
 
 Generation runs sequentially on one GPU. Music tokens are decoded autoregressively
-with the shared `mlx-lm` generation loop and Flash's sampling recipe (count-based
+with MLX-VLM’s shared generation loop and Flash's sampling recipe (count-based
 repetition penalty, top-k followed by top-p with stable boundary ties). The first diffusion window contains up to 30.72
 seconds; later windows overlap by 10.24 seconds, retaining a locked latent prefix
 and crossfading decoded audio. The API supports one active request per model;
 close the iterator to cancel generation before reusing the model.
 
+The language model, text encoders, and DiT reuse MLX-VLM’s Qwen layers, recurrent
+kernels, and caches. No `mlx-lm` dependency is required.
+
 ## Validation
 
-Checked on an Apple M3 Ultra with MLX 0.32.5 and mlx-lm 0.32.2, using checkpoint
+Checked on an Apple M3 Ultra with MLX 0.32.5, using checkpoint
 revision `5d871e92f030e22ff9f2f8b1c61c78ffc7de6549` and the upstream code revision
 linked below:
 
@@ -112,7 +115,8 @@ linked below:
 - The FP16 decoder matched exactly for those latents (122,880 stereo samples),
   with `MLX_CONV_WINOGRAD=0`.
 - The public CLI produced a 35-second 8-bit instrumental WAV across two diffusion
-  windows, and an 8-second 4-bit FLAC using lyrics and a generated ABC score.
+  windows, and an 8-second 4-bit FLAC using lyrics and a generated ABC score,
+  with `mlx-lm` imports blocked in both runs.
 
 These are component parity and execution checks; they do not establish perceptual
 quality across prompts or identical sampled songs between different runtimes.

@@ -13,10 +13,10 @@ from time import perf_counter
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx_lm.models import gated_delta
-from mlx_lm.models.qwen3_5 import DecoderLayer, TextModelArgs
 
+from ..qwen3_5 import gated_delta
 from .config import MISSING_REFINER
+from .layers import TextConfig, decoder_layer
 from .solver import ab3
 from .timeline import WINDOW_FRAMES
 
@@ -34,7 +34,7 @@ class OffsetRMSNorm(nn.RMSNorm):
         return _rms(x, self.weight, self.eps)
 
 
-def _gdn(layer, x, kernel):
+def _gdn(layer, x):
     """Keep the trained normalization and run the fused MLX recurrence."""
     batch, time, _ = x.shape
     qkv = layer.in_proj_qkv(x)
@@ -56,7 +56,7 @@ def _gdn(layer, x, kernel):
     recurrent = mx.zeros(
         (batch, layer.num_v_heads, layer.head_v_dim, layer.head_k_dim), dtype=mx.float32
     )
-    out, _ = kernel(
+    out, _ = gated_delta.gated_delta_kernel(
         q.astype(mx.float32) * (layer.head_k_dim**-0.5),
         k.astype(mx.float32),
         v.astype(mx.float32),
@@ -125,7 +125,7 @@ def _refiner_constants(weights, config, *, bidirectional):
 
 def _attention_with_query(layer, x, mask):
     """Run native attention and recover its normalized, rotated query."""
-    # mlx-lm exposes only the mixed output. Keep its attention implementation and
+    # The shared attention exposes only the mixed output. Keep its implementation and
     # construct the same query expression for MLX's compiled graph to share.
     output = layer(x, mask)
     q, _ = mx.split(
@@ -158,20 +158,9 @@ class Tower:
         self.refiner_constants = _refiner_constants(
             weights, config, bidirectional=bidirectional
         )
-        args = TextModelArgs.from_dict({"model_type": "qwen3_5", **config})
-        self.layers = [DecoderLayer(args, i) for i in range(args.num_hidden_layers)]
+        args = TextConfig.from_dict({"model_type": "qwen3_5", **config})
+        self.layers = [decoder_layer(args, i) for i in range(args.num_hidden_layers)]
         self.eps, self.norm, self.bidirectional = args.rms_norm_eps, norm, bidirectional
-        self.gdn_kernel = gated_delta.gated_delta_kernel
-        if (
-            bidirectional
-            and mx.metal.is_available()
-            and mx.device_info().get("device_name") == "Apple M5 Max"
-        ):
-            # The long DiT forward uses more GPU lanes with one value row per SIMD group.
-            # Stock mlx-lm versions without a separate selector keep their native kernel.
-            self.gdn_kernel = getattr(
-                gated_delta, "gated_delta_kernel_unpacked", self.gdn_kernel
-            )
         for i, layer in enumerate(self.layers):
             if not layer.is_linear:
                 layer.self_attn.q_norm = OffsetRMSNorm(args.head_dim, eps=self.eps)
@@ -197,12 +186,6 @@ class Tower:
         self.compiled = mx.compile(self.forward)
 
     def forward(self, x, attention=None, reverse=None, audio_start=None):
-        # Keep the default dispatch for short prefixes, including the text encoders.
-        kernel = (
-            self.gdn_kernel
-            if x.shape[1] >= WINDOW_FRAMES
-            else gated_delta.gated_delta_kernel
-        )
         for index, layer in enumerate(self.layers):
             normalized = _rms(x, layer.input_layernorm.weight, self.eps)
             constants = self.refiner_constants.get(index)
@@ -214,13 +197,13 @@ class Tower:
                         layer.self_attn, normalized, attention
                     )
             elif self.bidirectional and index % 2 == 1:
-                update, query = _gdn(layer.linear_attn, normalized[:, reverse], kernel)
+                update, query = _gdn(layer.linear_attn, normalized[:, reverse])
                 update = update[:, reverse]
                 if constants is not None:
                     # Put the query back in song order before selecting audio positions.
                     query = query[:, reverse]
             else:
-                update, query = _gdn(layer.linear_attn, normalized, kernel)
+                update, query = _gdn(layer.linear_attn, normalized)
             if constants is not None:
                 if audio_start is None:
                     raise ValueError(
