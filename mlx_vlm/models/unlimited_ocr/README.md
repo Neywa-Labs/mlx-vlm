@@ -385,6 +385,7 @@ MLX-VLM follows the same opt-in behavior. To keep this model consistent with the
 | Image mode | `gundam` | `base` | Tiled by default; explicit `cropping=False` selects base mode |
 | Optional n-gram size | `35` in examples | `35` in examples | Caller-supplied via `logits_processors` |
 | Optional n-gram window | `128` in examples | `1024` in examples | Caller-supplied via `logits_processors` |
+| Page-count guard | On by default | On by default | Caller-supplied via `logits_processors` |
 | Output budget | `max_length=32768` | `max_length=32768` | Use `max_tokens` in MLX |
 
 ### Optional sliding-window no-repeat n-gram processor
@@ -408,6 +409,65 @@ result = generate(
     cropping=False,
     image_size=1024,
     logits_processors=[no_repeat_ngram_processor],
+)
+```
+
+### Page-count guard for multi-page parsing
+
+Unlike the n-gram guard, Baidu enables a page-count guard by default (`page_count_guard=True` in `infer`, and on every image request in its SGLang server). Without it, the model can open an extra `<PAGE>` after the last page and repeat that page's content; this happens with the PyTorch reference as well as in MLX. A two-page document in the default tiled mode is enough to trigger it.
+
+MLX-VLM does not attach the guard automatically. Pass one fresh instance per unbatched `generate` call through `logits_processors`:
+
+```python
+import mlx.core as mx
+
+
+def page_count_guard(expected_pages, page_id, eos_id, max_page_tokens=20000):
+    """Ban EOS before the last page, end the document instead of opening another page."""
+    pages_seen = mx.array(0)
+    page_length = mx.array(0)
+    first_call = True
+
+    def process(tokens, logits):
+        nonlocal first_call, pages_seen, page_length
+        if first_call:
+            first_call = False  # The first call only sees the prompt.
+        else:
+            starts_page = tokens[-1] == page_id
+            pages_seen = pages_seen + starts_page.astype(mx.int32)
+            page_length = mx.where(starts_page, 0, page_length + 1)
+
+        # On the last page, either EOS or another page opener ends the document.
+        final_page = pages_seen >= expected_pages
+        eos_score = mx.maximum(logits[..., eos_id], logits[..., page_id])
+        logits[..., eos_id] = mx.where(final_page, eos_score, -mx.inf)
+        logits[..., page_id] = mx.where(final_page, -mx.inf, logits[..., page_id])
+
+        # At the per-page cap, move to the next page or end the document.
+        forced_id = mx.where(final_page, eos_id, page_id)
+        forced = mx.where(mx.arange(logits.shape[-1]) == forced_id, 0, -mx.inf)
+        return mx.where(
+            page_length >= max_page_tokens, forced.astype(logits.dtype), logits
+        )
+
+    return process
+
+
+tokenizer = processor.tokenizer
+result = generate(
+    model=model,
+    processor=processor,
+    image=page_images,
+    prompt=prompt,
+    max_tokens=32768,
+    temperature=0.0,
+    logits_processors=[
+        page_count_guard(
+            len(page_images),
+            tokenizer.convert_tokens_to_ids("<PAGE>"),
+            tokenizer.eos_token_id,
+        )
+    ],
 )
 ```
 
