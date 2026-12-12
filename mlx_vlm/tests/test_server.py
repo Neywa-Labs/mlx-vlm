@@ -4063,6 +4063,52 @@ def test_inkling_malformed_call_reports_error(client, api, prefix, tail, emits_a
         assert events[-1]["response"]["error"]["code"] == "tool_call_parse_error"
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_inkling_tool_call_after_custom_thinking_markers(client, stream):
+    config = NS(model_type="inkling2")
+    chunks = [
+        "<|message_model|>",
+        "<|content_thinking|>Check the weather.",
+        "<|end_message|>",
+        "<|message_model|>get_weather<|content_invoke_tool_json|>",
+        '{"name":"get_weather","args":{"city":"Warsaw"}}',
+        "<|end_message|>",
+    ]
+    tokens = [*map(_token, chunks), _token(finish_reason="stop")]
+    with _endpoint(
+        config=config,
+        processor=_inkling_processor(config=config),
+        parser=load_tool_module("inkling"),
+        generator=_streaming(tokens),
+    ):
+        response = _post(
+            client,
+            tools=[_tool()],
+            stream=stream,
+            thinking_budget=2048,
+            thinking_start_token="<|content_thinking|>",
+            thinking_end_token="<|end_message|>",
+        )
+
+    assert response.status_code == 200, response.text
+    if stream:
+        choices = [event["choices"][0] for event in _data(response)]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        calls = [
+            c for choice in choices for c in choice["delta"].get("tool_calls") or []
+        ]
+        assert [c["function"]["name"] for c in calls if "id" in c] == ["get_weather"]
+        assert json.loads(_joined([c["function"] for c in calls], "arguments")) == {
+            "city": "Warsaw"
+        }
+    else:
+        choice = response.json()["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        (call,) = choice["message"]["tool_calls"]
+        assert call["function"]["name"] == "get_weather"
+        assert json.loads(call["function"]["arguments"]) == {"city": "Warsaw"}
+
+
 @pytest.mark.parametrize("api", ["chat", "responses"])
 @pytest.mark.parametrize("kind", ["text", "thinking", "invalid-args"])
 def test_inkling_ignores_non_calls_before_valid_call(client, api, kind):
