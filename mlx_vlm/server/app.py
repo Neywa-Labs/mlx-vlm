@@ -7,8 +7,9 @@ import secrets
 import sys
 import time
 from contextlib import asynccontextmanager, nullcontext
+from contextvars import ContextVar
 from pathlib import Path
-from threading import Event, Lock, RLock
+from threading import Condition, Event, Lock, RLock
 from types import SimpleNamespace
 from typing import Annotated, List, Literal, Optional, Tuple
 
@@ -698,6 +699,53 @@ def _audio_cache_group(model_kind: str) -> str:
 
 
 _model_load_lock = RLock()
+_model_load_wait = Condition(_model_load_lock)
+# Text model cache keys obtained by in-flight requests, and how many hold each.
+_text_model_users: dict = {}
+_text_model_users_lock = Lock()
+_request_text_models: ContextVar[Optional[list]] = ContextVar(
+    "_request_text_models", default=None
+)
+
+
+class _TextModelInUse(Exception):
+    """The cached text model still serves other requests."""
+
+
+def _text_model_used_elsewhere(cache_key) -> bool:
+    held = _request_text_models.get() or ()
+    with _text_model_users_lock:
+        return _text_model_users.get(cache_key, 0) > held.count(cache_key)
+
+
+def _release_text_models(held: list) -> None:
+    with _text_model_users_lock:
+        for cache_key in held:
+            if _text_model_users.get(cache_key, 0) > 1:
+                _text_model_users[cache_key] -= 1
+            else:
+                _text_model_users.pop(cache_key, None)
+
+
+class _TextModelLeaseMiddleware:
+    """Hold each text model a request obtains until its response is finished."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] not in ("http", "websocket"):
+            return await self.app(scope, receive, send)
+        held = []
+        token = _request_text_models.set(held)
+        try:
+            await self.app(scope, receive, send)
+        finally:
+            _request_text_models.reset(token)
+            _release_text_models(held)
+
+
+app.add_middleware(_TextModelLeaseMiddleware)
 
 
 def get_cached_model(
@@ -716,13 +764,27 @@ def get_cached_model(
         or model_kind in ("auto", "text_generation")
         else nullcontext()
     ):
-        return _get_cached_model(
-            model_path,
-            adapter_path,
-            model_kind=model_kind,
-            revision=revision,
-            cancel_event=cancel_event,
-        )
+        while True:
+            try:
+                result = _get_cached_model(
+                    model_path,
+                    adapter_path,
+                    model_kind=model_kind,
+                    revision=revision,
+                    cancel_event=cancel_event,
+                )
+                break
+            except _TextModelInUse:
+                # Let the requests using the old model finish before switching.
+                _model_load_wait.wait(timeout=0.05)
+        held = _request_text_models.get()
+        cached = _model_cache_registry().for_kind("text_generation")
+        if held is not None and cached and cached.get("model") is result[0]:
+            with _text_model_users_lock:
+                key = cached["cache_key"]
+                _text_model_users[key] = _text_model_users.get(key, 0) + 1
+                held.append(key)
+        return result
 
 
 def _draft_generator_options(draft):
@@ -847,6 +909,10 @@ def _get_cached_model(
 
     # If this kind has a different model cached, clear only that cache group.
     if cached_cache:
+        if cache_group == "text_generation" and _text_model_used_elsewhere(
+            cached_cache.get("cache_key")
+        ):
+            raise _TextModelInUse()
         logger.info("New %s model requested; clearing its existing cache.", cache_group)
         _unload_model_cache_group(cache_group)
 
