@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 
 from mlx_vlm import load
+from mlx_vlm.apc_coordinator import PrefillMemoryPlan
 from mlx_vlm.generate import AudioGenerationResult, ar
 from mlx_vlm.generate import audio as audio_module
 from mlx_vlm.generate import dispatch, generate_audio, save_audio
@@ -987,6 +988,73 @@ def test_mog_top_p_keeps_most_likely_component(top_p):
     assert (filtered > -mx.inf).tolist() == [[False, False, True, top_p == 0.7]]
 
 
+def test_voicechat_perception_runs_in_its_weights_dtype():
+    config = voicechat_config.AudioConfig(
+        encoder=voicechat_config.ConformerArgs(
+            n_layers=1,
+            d_model=16,
+            n_heads=2,
+            subsampling_conv_channels=8,
+            att_context_size=[[4, 0]],
+        ),
+        output_dim=8,
+    )
+    perception = _model_module("nemotron_voicechat.model").Perception(config)
+    perception.set_dtype(mx.bfloat16)
+    # The log-mel featurizer returns float32.
+    mel = mx.random.normal((1, 32, 128))
+    projected, _, encoded = perception(mel, mx.array([32], dtype=mx.int32))
+
+    assert perception.compute_dtype == mx.bfloat16
+    assert projected.dtype == mx.bfloat16
+    assert encoded.dtype == mx.bfloat16
+
+
+def test_voicechat_streaming_casts_log_mel_to_the_encoder_dtype():
+    seen = []
+
+    class ConformerStream:
+        def push(self, mel, emit_partial):
+            seen.append(mel.dtype)
+            return [mx.zeros((1, 1, 4), dtype=mel.dtype)]
+
+        def materialize(self, *arrays):
+            mx.eval(*arrays)
+
+    perception = SimpleNamespace(compute_dtype=mx.bfloat16, proj=lambda x: x)
+    session = SimpleNamespace(
+        _mel_stream=SimpleNamespace(push=lambda frame: mx.zeros((1, 8, 128))),
+        _conformer_stream=ConformerStream(),
+        model=SimpleNamespace(stt_model=SimpleNamespace(perception=perception)),
+    )
+    projected, _ = voicechat.VoiceChatStreamingSession._perception_step(
+        session, mx.zeros((1280,))
+    )
+
+    assert seen == [mx.bfloat16]
+    assert projected.dtype == mx.bfloat16
+
+
+def test_voicechat_depthsum_embedding_returns_the_weights_dtype():
+    # Code 5 is the padding index (codebook_size), which embeds to zero.
+    stored = mx.random.normal((3, 5, 4)).astype(mx.bfloat16)
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_quantizers=3, latent_size=4), rvq_embs=stored
+    )
+    code = mx.array([[[0, 4, 5], [2, 1, 3]]], dtype=mx.int32)
+    embedded = voicechat_tts.RVQEARTTSModel.depthsum_embedding(model, code)
+
+    reference = stored.astype(mx.float32)
+    expected = mx.stack(
+        [
+            reference[0, 0] + reference[1, 4],
+            reference[0, 2] + reference[1, 1] + reference[2, 3],
+        ]
+    )[None]
+    assert embedded.dtype == mx.bfloat16
+    assert mx.allclose(embedded.astype(mx.float32), expected, rtol=1e-2, atol=1e-2)
+
+
 def test_model_creates_session_from_wrapped_tokenizer():
     vocabulary = {"hello": 0}
 
@@ -1697,25 +1765,26 @@ def test_cold_batch_merge_keeps_features_when_text_row_is_first():
     assert result._next_tokens[1:].tolist() == mx.argmax(reference, axis=-1).tolist()
 
 
-def _mixed_batch(model, rows, prompts, prefix, warm_cache=None):
+def _mixed_batch(model, rows, prompts, prefix, warm_cache=None, *, prefill_budget=2):
     bg = object.__new__(ar.BatchGenerator)
     bg.model = model
     bg.apc_manager = object()
     bg.apc = SimpleNamespace(
+        manager=SimpleNamespace(memory_plan=PrefillMemoryPlan()),
         prepare_prefill=lambda *a, **k: None,
         observe_cache=lambda *a, **k: None,
-        merge_rows=lambda *a, **k: (
-            ar._apc.make_warm_batch_exact_cache_multi(
+        _merge_and_release_cache_rows=lambda *a, **k: (
+            ar._apc._merge_and_release_cache_rows(
                 [warm_cache, make_prompt_cache(model)], [prefix, 0]
             )
             if warm_cache is not None
             else ([], prefix)
         ),
         checkpoint_len=lambda *a: 0,
-        checkpoint_lengths=lambda *a: [],
+        checkpoint_lengths=lambda *a, **kw: [],
     )
     bg.apc_mode = "exact"
-    bg.prefill_step_size = 2
+    bg.prefill_step_size = prefill_budget
     bg.kv_bits = None
     bg.kv_group_size = 64
     bg.kv_quant_scheme = "affine"
@@ -1733,12 +1802,17 @@ def _mixed_batch(model, rows, prompts, prefix, warm_cache=None):
     return batch
 
 
-def test_mixed_cached_prefix_slices_visual_features_before_merging():
+@pytest.mark.parametrize("prefill_budget", [2, 4, 8])
+def test_mixed_cached_prefix_slices_visual_features_before_merging(prefill_budget):
     # The warm row's cached prefix contains one visual token; the cold row
     # contains two visual tokens.
     calls = []
 
     def model(ids, **kwargs):
+        # The token budget covers both rows, including padding. Visual features
+        # must stay aligned with the token columns in every forward pass.
+        assert ids.size <= prefill_budget
+        assert kwargs["deepstack_visual_embeds"].shape[:2] == ids.shape
         calls.append(kwargs)
         return SimpleNamespace(logits=mx.zeros((*ids.shape, 4)))
 
@@ -1754,7 +1828,13 @@ def test_mixed_cached_prefix_slices_visual_features_before_merging():
             "deepstack_visual_embeds": mx.array([20, 0, 21, 0]).reshape(1, 4, 1, 1),
         },
     ]
-    batch = _mixed_batch(model, rows, [list(range(6)), list(range(4))], 3)
+    batch = _mixed_batch(
+        model,
+        rows,
+        [list(range(6)), list(range(4))],
+        3,
+        prefill_budget=prefill_budget,
+    )
     assert batch._prompt_kwargs["deepstack_visual_embeds"][:, :, 0, 0].tolist() == [
         [11, 12, 0, 0],
         [20, 0, 21, 0],
@@ -1762,10 +1842,13 @@ def test_mixed_cached_prefix_slices_visual_features_before_merging():
     while batch.needs_processing():
         batch.prompt_step()
     batch.generate(lambda x: mx.argmax(x, axis=-1), lambda _: False)
-    assert [c["deepstack_visual_embeds"][:, :, 0, 0].tolist() for c in calls] == [
-        [[11, 12], [20, 0]],
-        [[0], [21]],
-        [[0], [0]],
+    # Concatenating the calls must reproduce the uncached visual suffix exactly,
+    # regardless of chunk boundaries: no cached feature, lost column, or repeat.
+    assert mx.concatenate(
+        [c["deepstack_visual_embeds"][:, :, 0, 0] for c in calls], axis=1
+    ).tolist() == [
+        [11, 12, 0, 0],
+        [20, 0, 21, 0],
     ]
 
 

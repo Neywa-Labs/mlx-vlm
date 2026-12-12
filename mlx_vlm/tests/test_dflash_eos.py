@@ -182,20 +182,24 @@ def test_dflash_batch_filters_initial_eos_rows_before_verify():
     class Cache:
         def __init__(self):
             self.filtered = []
+            self.offset = mx.array([3, 1])
 
         def filter(self, keep):
             self.filtered.append(keep.tolist())
+            self.offset = self.offset[keep]
 
     class LanguageModel:
         def __init__(self, cache):
             self.cache = cache
             self.batch_sizes = []
+            self._rope_deltas = mx.array([[5], [9]])
 
         def __call__(self, inputs, cache, capture_layer_ids, speculative_verify):
             assert speculative_verify is True
             del capture_layer_ids
             assert cache == [self.cache]
             assert self.cache.filtered == [[1]]
+            assert self._rope_deltas.tolist() == [[9]]
             self.batch_sizes.append(inputs.shape[0])
             return SimpleNamespace(
                 logits=mx.zeros((1, inputs.shape[1], 128)),
@@ -217,8 +221,9 @@ def test_dflash_batch_filters_initial_eos_rows_before_verify():
         def make_cache(self):
             return []
 
-        def draft_block(self, *args):
-            del args
+        def draft_batch(self, tokens, hidden, *args):
+            assert tokens == [10]
+            assert hidden[0].shape == (1, 1, 1)
             return mx.array([[1, 2, 3]])
 
     cache = Cache()
@@ -228,7 +233,7 @@ def test_dflash_batch_filters_initial_eos_rows_before_verify():
             SimpleNamespace(language_model=language_model),
             Drafter(),
             [cache],
-            mx.zeros((2, 1, 1)),
+            mx.zeros((2, 3, 1)),
             first_bonus=mx.array([99, 10]),
             max_tokens=8,
             sampler=lambda logits: mx.array([[99, 0, 0, 0]]),
