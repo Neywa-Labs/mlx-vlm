@@ -326,6 +326,10 @@ class GenerationResult:
     diffusion_canvas_index: int = 0
     diffusion_block_complete: bool = False
     token_ids: Optional[List[int]] = None
+    draft_kind: Optional[str] = None
+    draft_rounds: Optional[int] = None
+    draft_n: Optional[int] = None
+    draft_n_accepted: Optional[int] = None
 
 
 class PromptCacheState:
