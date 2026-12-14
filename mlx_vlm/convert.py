@@ -481,6 +481,7 @@ def convert(
                     str(drafter_path),
                     q_bits=q_bits if quantize else None,
                     q_group_size=q_group_size,
+                    q_mode=q_mode if quantize else None,
                 )
         except Exception as exc:
             # the base conversion already succeeded; a drafter failure must not
