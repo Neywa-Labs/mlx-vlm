@@ -1015,8 +1015,25 @@ def _response_tool_registry(
     registry: Dict[str, str] = {}
     for tool in tools or []:
         plain = _as_plain_dict(tool)
+        if isinstance(plain, dict) and plain.get("type") == "namespace":
+            # Codex groups MCP tools by server; expose them as `<namespace>__<tool>`.
+            prefix = plain.get("name")
+            inner = []
+            for sub in plain.get("tools") or []:
+                sub = _as_plain_dict(sub)
+                if isinstance(sub, dict) and sub.get("name") and prefix:
+                    sub = {**sub, "name": f"{prefix}__{sub['name']}"}
+                inner.append(sub)
+            sub_tools, sub_registry = _response_tool_registry(inner)
+            chat_tools.extend(sub_tools)
+            registry.update(sub_registry)
+            continue
         chat_tool = _response_tool_to_chat_tool(plain)
         if chat_tool is None:
+            logger.warning(
+                "Ignoring unsupported Responses tool type: %r",
+                (plain or {}).get("type") if isinstance(plain, dict) else plain,
+            )
             continue
         chat_tools.append(chat_tool)
         function = chat_tool.get("function", {})
