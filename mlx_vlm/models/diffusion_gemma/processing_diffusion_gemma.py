@@ -152,27 +152,78 @@ class DiffusionGemma4Processor(Gemma4Processor):
                 previous = value
         return block_types
 
+    @classmethod
+    def _flatten_visual_pairs(cls, values, positions):
+        if values is None:
+            return []
+        if positions is None:
+            return [(item, None) for item in cls._flatten_visual_items(values)]
+
+        if not isinstance(values, list):
+            values = [values]
+        if not isinstance(positions, list):
+            positions = [positions]
+
+        pairs = []
+        for value, pos in zip(values, positions):
+            ndim = getattr(value, "ndim", 0)
+            if ndim == 4:
+                for batch_idx in range(value.shape[0]):
+                    for frame_idx in range(value.shape[1]):
+                        pairs.append(
+                            (value[batch_idx, frame_idx], pos[batch_idx, frame_idx])
+                        )
+            elif ndim == 3:
+                for item_idx in range(value.shape[0]):
+                    pairs.append((value[item_idx], pos[item_idx]))
+            else:
+                pairs.append((value, pos))
+        return pairs
+
     def _merge_video_pixel_values(self, inputs: BatchFeature) -> BatchFeature:
         pixel_values_videos = inputs.pop("pixel_values_videos", None)
+        video_position_ids = inputs.pop("video_position_ids", None)
+        image_position_ids = inputs.pop("image_position_ids", None)
         if pixel_values_videos is None:
+            if image_position_ids is not None:
+                inputs["pixel_position_ids"] = image_position_ids
             return inputs
 
-        image_items = self._flatten_visual_items(inputs.pop("pixel_values", None))
-        video_items = self._flatten_visual_items(pixel_values_videos)
-        if not image_items:
-            inputs["pixel_values"] = self._stack_visual_items(video_items)
-            return inputs
+        image_pairs = self._flatten_visual_pairs(
+            inputs.pop("pixel_values", None), image_position_ids
+        )
+        video_pairs = self._flatten_visual_pairs(
+            pixel_values_videos, video_position_ids
+        )
+        if not image_pairs:
+            merged_pairs = video_pairs
+        else:
+            merged_pairs = []
+            block_types = self._visual_block_types(inputs.get("mm_token_type_ids"))
+            for block_type in block_types:
+                if block_type == 1 and image_pairs:
+                    merged_pairs.append(image_pairs.pop(0))
+                elif block_type == 2 and video_pairs:
+                    merged_pairs.append(video_pairs.pop(0))
+            merged_pairs.extend(image_pairs)
+            merged_pairs.extend(video_pairs)
 
-        merged_items = []
-        block_types = self._visual_block_types(inputs.get("mm_token_type_ids"))
-        for block_type in block_types:
-            if block_type == 1 and image_items:
-                merged_items.append(image_items.pop(0))
-            elif block_type == 2 and video_items:
-                merged_items.append(video_items.pop(0))
-        merged_items.extend(image_items)
-        merged_items.extend(video_items)
-        inputs["pixel_values"] = self._stack_visual_items(merged_items)
+        merged_pixels = [pixels for pixels, _ in merged_pairs]
+        merged_positions = [pos for _, pos in merged_pairs]
+        has_positions = any(pos is not None for pos in merged_positions)
+        mixed_positions = has_positions and any(pos is None for pos in merged_positions)
+        stacked_pixels = (
+            merged_pixels
+            if mixed_positions
+            else self._stack_visual_items(merged_pixels)
+        )
+        inputs["pixel_values"] = stacked_pixels
+        if has_positions:
+            inputs["pixel_position_ids"] = (
+                merged_positions
+                if isinstance(stacked_pixels, list)
+                else self._stack_visual_items(merged_positions)
+            )
         return inputs
 
     def __call__(

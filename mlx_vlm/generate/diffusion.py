@@ -573,6 +573,7 @@ def stream_diffusion_generate(
     diffusion_unmasking_interval: int = 1,
     diffusion_unmasking_width: int = DEFAULT_DIFFUSION_UNMASKING_WIDTH,
     mm_token_type_ids: Optional[mx.array] = None,
+    pixel_position_ids: Optional[Any] = None,
     prefill_step_size: Optional[int] = None,
     decoder_input_ids: Optional[mx.array] = None,
     apc_manager: Optional[Any] = None,
@@ -856,6 +857,7 @@ def stream_diffusion_generate(
                 # Vision features therefore belong exclusively to the cold
                 # segment beginning at token zero.
                 pixel_values=pixel_values if start == 0 else None,
+                pixel_position_ids=pixel_position_ids if start == 0 else None,
                 mm_token_type_ids=segment_token_types,
                 prefill_step_size=prefill_step_size,
                 chunk_prefill=(
