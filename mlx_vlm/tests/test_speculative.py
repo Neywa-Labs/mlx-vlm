@@ -2558,6 +2558,36 @@ def test_fused_projection_parity(bits, widths, length):
     equal(actual, expected)
 
 
+def test_fused_decode_linears_share_weights():
+    mx.random.seed(2508)
+    linears = [
+        bf16_parameters(nn.QuantizedLinear(512, width, bias=False, group_size=64))
+        for width in (1024, 512, 8, 8)
+    ]
+    size = sum(
+        linear.weight.nbytes + linear.scales.nbytes + linear.biases.nbytes
+        for linear in linears
+    )
+    inputs = mx.random.normal((1, 1, 512)).astype(mx.bfloat16)
+    prefill = mx.random.normal((1, 6, 512)).astype(mx.bfloat16)
+    expected = [linear(inputs) for linear in linears]
+    expected_prefill = [linear(prefill) for linear in linears]
+    mx.eval(expected, expected_prefill)
+    mx.synchronize()
+    mx.clear_cache()
+    before = mx.get_active_memory()
+
+    equal(verifier_linear._decode_quantized_linears_fused(linears, inputs), expected)
+    mx.synchronize()
+    mx.clear_cache()
+    # The joined weights must replace the originals, not duplicate them.
+    assert mx.get_active_memory() - before < size // 2
+    fused = linears[0]._fused_decode_linears[1]
+    equal(verifier_linear._decode_quantized_linears_fused(linears, inputs), expected)
+    assert linears[0]._fused_decode_linears[1] is fused
+    equal([linear(prefill) for linear in linears], expected_prefill)
+
+
 @parametrize("bits", [4, 5])
 @parametrize("dtype", [mx.bfloat16, mx.float16])
 @parametrize("projection", ["gate_up", "down"])
