@@ -62,6 +62,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Model | Documentation |
 |-------|---------------|
 | Amazon Ergo | [Docs](mlx_vlm/models/ergo/README.md) |
+| Nanbeige4.3-3B (text) | [Docs](mlx_vlm/models/nanbeige/README.md) |
 | Inkling 2 Mini and Small | [Docs](mlx_vlm/models/inkling2/README.md) |
 | LFM3 / LFM3-VL | [Docs](mlx_vlm/models/lfm3/README.md) |
 | SenseNova-Loop-9B | [Docs](mlx_vlm/models/sensenova_loop/README.md) |
@@ -2051,7 +2052,7 @@ See [docs/usage.md](https://github.com/Neywa-Labs/mlx-vlm/blob/main/docs/usage.m
 
 # Fine-tuning
 
-MLX-VLM supports VLM SFT, ORPO, DPO, and GRPO with LoRA, QLoRA, DoRA, or full
+MLX-VLM supports VLM SFT, ORPO, DPO, GRPO, and PPO with LoRA, QLoRA, DoRA, or full
 fine-tuning. Fine-tuning (and the
 eval scripts) need the training extra, which is not installed by default:
 
