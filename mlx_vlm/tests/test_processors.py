@@ -7147,3 +7147,22 @@ def test_qwen4_load_and_generate(tmp_path, case):
     )
     assert 0 < result.generation_tokens <= 4
     assert result.text
+
+
+def test_qwen3_vl_image_processor_saves_a_type_transformers_can_load():
+    import transformers
+
+    from mlx_vlm.models.qwen3_vl.processing_qwen3_vl import Qwen3VLImageProcessor
+
+    processor = Qwen3VLImageProcessor(min_pixels=65536, max_pixels=16777216)
+    saved = processor.to_dict()
+
+    # transformers has no Qwen3VLImageProcessor, so saving this class's own
+    # name left converted checkpoints unloadable by AutoProcessor.
+    assert saved["image_processor_type"] == "Qwen2VLImageProcessor"
+    assert hasattr(transformers, saved["image_processor_type"])
+    assert saved["size"] == {"shortest_edge": 65536, "longest_edge": 16777216}
+
+    reloaded = Qwen3VLImageProcessor(**saved)
+    assert reloaded.min_pixels == processor.min_pixels
+    assert reloaded.max_pixels == processor.max_pixels
