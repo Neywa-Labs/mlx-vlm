@@ -102,9 +102,12 @@ class AutoregressiveMTPDraftModel(nn.Module):
         tokens: mx.array,
         hidden: mx.array,
         token_dtype: mx.Dtype,
+        inputs_embeds=None,
         **kwargs,
     ) -> Tuple[mx.array, mx.array]:
-        token_embed = self._input_embed(tokens.astype(token_dtype))
+        token_embed = inputs_embeds
+        if token_embed is None:
+            token_embed = self._input_embed(tokens.astype(token_dtype))
         logits_hidden, pre_hc_hidden = self._forward_hidden(
             token_embed,
             hidden[:, : tokens.shape[1], ...],
@@ -129,6 +132,10 @@ class AutoregressiveMTPDraftModel(nn.Module):
         sampler,
         token_dtype: mx.Dtype = mx.int32,
         greedy: bool = False,
+        *,
+        inputs_embeds=None,
+        position_ids=None,
+        rope_deltas=None,
     ) -> None:
         if input_ids.shape[1] == 0:
             return
@@ -138,12 +145,31 @@ class AutoregressiveMTPDraftModel(nn.Module):
             bonus = bonus_token[:, None].astype(token_dtype)
 
         shifted = mx.concatenate([input_ids[:, 1:].astype(token_dtype), bonus], axis=1)
+        # Shift embeddings with tokens, but keep positions aligned to target hidden states.
+        prefill = {}
+        if inputs_embeds is not None:
+            prefill["inputs_embeds"] = mx.concatenate(
+                [inputs_embeds[:, 1:], self._input_embed(bonus)], axis=1
+            )
+        if position_ids is not None:
+            prefill["position_ids"] = position_ids
+        # A cached prefix or left padding can make the target length differ
+        # from the number of input columns in this prefill.
+        target_length = self._next_position
         self._next_position = 0
         logits_hidden, pre_hc_hidden = self._forward_tokens(
             shifted,
             hidden[:, : shifted.shape[1], ...],
             token_dtype,
+            **prefill,
         )
+        if rope_deltas is not None:
+            if isinstance(target_length, int) and target_length == 0:
+                target_length = input_ids.shape[1]
+            self._next_position = target_length + rope_deltas.reshape(-1)
+        elif position_ids is not None:
+            last = position_ids[..., -1]
+            self._next_position = (last.max(axis=0) if last.ndim == 2 else last) + 1
         self._set_seed_from_hidden(logits_hidden[:, -1:, :], sampler, greedy)
         self._seed_hidden = pre_hc_hidden[:, -1:, ...]
 
@@ -256,7 +282,9 @@ class AutoregressiveMTPDraftModel(nn.Module):
             keep = mx.array(keep, dtype=mx.int32)
 
         for cache in self._cache:
-            if cache.keys is not None:
+            if callable(getattr(cache, "filter", None)):
+                cache.filter(keep)
+            elif cache.keys is not None:
                 cache.keys = cache.keys[keep]
                 cache.values = cache.values[keep]
 
