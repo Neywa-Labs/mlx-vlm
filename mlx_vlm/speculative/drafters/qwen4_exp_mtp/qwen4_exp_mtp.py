@@ -34,6 +34,7 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
 
     # Reuse the released next-token head autoregressively with the shared
     # adaptive policy, using three drafts as the runtime ceiling.
+    supports_mtp_prompt_inputs = True
     default_runtime_block_size = 4
     prefer_requested_block_size = False
 
@@ -123,11 +124,13 @@ class Qwen4ExpMTPDraftModel(AutoregressiveMTPDraftModel):
         hidden: mx.array,
         tokens: mx.array,
         cache: Optional[List[QSAKVCache]],
+        position_ids: Optional[mx.array] = None,
     ) -> Tuple[mx.array, mx.array]:
         hidden = self.fuse_inputs(token_embed, hidden)
         if cache is None:
             cache = [None] * len(self.layers)
-        position_ids = self._position_ids(length=tokens.shape[1])
+        if position_ids is None:
+            position_ids = self._position_ids(length=tokens.shape[1])
         mask = _create_qwen3_5_attention_mask(hidden, cache[0])
         for layer, layer_cache in zip(self.layers, cache):
             hidden = layer(
