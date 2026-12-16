@@ -8666,6 +8666,102 @@ def test_attach_harmony_template(existing, expected):
     assert tokenizer.response_template == expected
 
 
+_HARMONY_CALL = (
+    "<|channel|>analysis<|message|>I need the weather tool.<|end|>"
+    "<|start|>assistant"
+    "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>"
+    '{"city": "Warsaw"}'
+)
+
+
+def _harmony_endpoint(output, finish, *, batched):
+    """The server serving gpt-oss output that ends without <|call|>, a stop token."""
+    chunks = [output[i : i + 9] for i in range(0, len(output), 9)]
+    tokens = [*map(_token, chunks), _token(finish_reason=finish)]
+    return _endpoint(
+        processor=_harmony_processor(),
+        result=_result(output, finish_reason=finish),
+        chunks=[
+            _result(token.text, finish_reason=token.finish_reason) for token in tokens
+        ],
+        generator=_streaming(tokens) if batched else None,
+        parser=load_tool_module("harmony"),
+    )
+
+
+def _harmony_payload(api, stream):
+    payload = dict(tools=[_tool(api=api)], stream=stream)
+    if api == "messages":
+        payload.update(thinking=dict(type="enabled", budget_tokens=4), max_tokens=8)
+    return payload
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+@pytest.mark.parametrize("batched", [False, True], ids=["single", "batched"])
+def test_harmony_tool_call_ended_by_stop_token(client, api, batched):
+    """gpt-oss finishes a tool call by generating <|call|>, a stop token that is
+    not part of the decoded text: the call is returned, not reported as a parse error.
+    """
+    with _harmony_endpoint(_HARMONY_CALL, "stop", batched=batched):
+        response = _post(client, api, **_harmony_payload(api, stream=False))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    if api == "chat":
+        message = body["choices"][0]["message"]
+        assert body["choices"][0]["finish_reason"] == "tool_calls"
+        assert message["reasoning_content"] == "I need the weather tool."
+        call = message["tool_calls"][0]["function"]
+        arguments = json.loads(call["arguments"])
+    elif api == "responses":
+        call = next(item for item in body["output"] if item["type"] == "function_call")
+        arguments = json.loads(call["arguments"])
+    else:
+        assert body["stop_reason"] == "tool_use"
+        call = next(item for item in body["content"] if item["type"] == "tool_use")
+        arguments = call["input"]
+    assert call["name"] == "get_weather" and arguments == {"city": "Warsaw"}
+    assert "<|channel|>" not in response.text
+
+
+def test_harmony_tool_call_ended_by_stop_token_in_a_stream(client):
+    with _harmony_endpoint(_HARMONY_CALL, "stop", batched=True):
+        response = _post(
+            client,
+            "chat",
+            tools=[_tool()],
+            stream=True,
+            stream_options={"include_usage": True},
+        )
+    result = _chat_tool_result(response, stream=True)
+    assert result.calls == [("get_weather", {"city": "Warsaw"})]
+    assert result.reasoning_content == "I need the weather tool."
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+def test_harmony_tool_call_cut_inside_the_json_is_a_parse_error(client, api):
+    with _harmony_endpoint(_HARMONY_CALL[:-4], "stop", batched=False):
+        response = _post(client, api, **_harmony_payload(api, stream=False))
+    _assert_tool_parse_error(response, api, stream=False)
+
+
+@pytest.mark.parametrize("api", ["chat", "responses", "messages"])
+def test_harmony_tool_call_stopped_by_the_token_limit_is_not_executed(client, api):
+    """Whole JSON, but the model was cut off before it could end the call."""
+    with _harmony_endpoint(_HARMONY_CALL, "length", batched=False):
+        response = _post(client, api, **_harmony_payload(api, stream=False))
+    assert response.status_code == 200, response.text
+    body = response.json()
+    if api == "chat":
+        assert body["choices"][0]["finish_reason"] == "length"
+        assert not body["choices"][0]["message"].get("tool_calls")
+    elif api == "responses":
+        assert body["status"] == "incomplete"
+        assert not any(item["type"] == "function_call" for item in body["output"])
+    else:
+        assert body["stop_reason"] == "max_tokens"
+        assert not any(item["type"] == "tool_use" for item in body["content"])
+
+
 def test_kv_bits_independent_of_model_path(monkeypatch):
     monkeypatch.setenv("KV_BITS", "3.5")
     monkeypatch.setenv("MAX_KV_SIZE", "0")
