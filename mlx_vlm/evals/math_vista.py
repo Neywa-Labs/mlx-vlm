@@ -74,11 +74,13 @@ def normalize_answer(response: str, problem: dict) -> Optional[str]:
                 return choices[idx]
 
         # Try to find "the answer is X" or "answer: X" patterns near the end
+        # The letter must stand alone: "the answer is clearly (B)" is B, not the
+        # "c" of "clearly".
         answer_patterns = [
-            r"(?:the\s+)?answer\s+is\s+\(?([A-Z])\)?",
-            r"answer:\s*\(?([A-Z])\)?",
-            r"choose\s+\(?([A-Z])\)?",
-            r"option\s+\(?([A-Z])\)?",
+            r"(?:the\s+)?answer\s+is\s+\(?([A-Z])\b\)?",
+            r"answer:\s*\(?([A-Z])\b\)?",
+            r"choose\s+\(?([A-Z])\b\)?",
+            r"option\s+\(?([A-Z])\b\)?",
         ]
 
         # Search from the end of the response (last 500 chars)
@@ -93,7 +95,7 @@ def normalize_answer(response: str, problem: dict) -> Optional[str]:
                     return choices[idx]
 
         # Look for patterns like "(A)", "A)", "A.", "A" - prioritize from the end
-        matches = list(re.finditer(r"\(?([A-Z])\)?\.?", response.upper()))
+        matches = list(re.finditer(r"\b([A-Z])\b", response.upper()))
         if matches:
             # Try the last few matches first
             for match in reversed(matches[-5:]):

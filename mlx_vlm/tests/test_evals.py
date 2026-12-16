@@ -50,6 +50,30 @@ def test_math_vista_explicit_integer_answer_takes_precedence_over_last_number():
     assert normalize_answer(response, INTEGER_PROBLEM) == "1024"
 
 
+MULTI_CHOICE_PROBLEM = {
+    "question_type": "multi_choice",
+    "answer_type": "text",
+    "choices": ["10", "12", "14", "16"],
+}
+
+
+@pytest.mark.parametrize(
+    "response, expected",
+    [
+        ("The answer is clearly (B).", "12"),
+        ("The answer is definitely B.", "12"),
+        ("So the answer is approximately 12, which is option B.", "12"),
+        ("Looking at the option labels, the answer is closest to (D).", "16"),
+        ("The length is 12 cm", "12"),
+        ("The answer is (b)", "12"),
+        ("Answer: (C)", "14"),
+        ("A", "10"),
+    ],
+)
+def test_math_vista_multi_choice_reads_standalone_letters(response, expected):
+    assert normalize_answer(response, MULTI_CHOICE_PROBLEM) == expected
+
+
 def test_mmmu_options_with_commas_keep_their_letters():
     from mlx_vlm.evals.mmmu import process_question
 
