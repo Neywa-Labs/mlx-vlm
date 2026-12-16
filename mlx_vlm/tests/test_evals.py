@@ -68,10 +68,25 @@ MULTI_CHOICE_PROBLEM = {
         ("The answer is (b)", "12"),
         ("Answer: (C)", "14"),
         ("A", "10"),
+        ("(b)", "12"),
+        ("c", "14"),
     ],
 )
 def test_math_vista_multi_choice_reads_standalone_letters(response, expected):
     assert normalize_answer(response, MULTI_CHOICE_PROBLEM) == expected
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        # the article "a" must not read as option A (first choice, "10")
+        "The value is 12, which is a good fit",
+        "This is a triangle with a base of 12",
+        "There is a 12 on the sign",
+    ],
+)
+def test_math_vista_multi_choice_article_a_is_not_option_a(response):
+    assert normalize_answer(response, MULTI_CHOICE_PROBLEM) == "12"
 
 
 def test_mmmu_options_with_commas_keep_their_letters():
