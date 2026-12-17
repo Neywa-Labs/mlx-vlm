@@ -444,3 +444,51 @@ def test_token_limit_preserves_incomplete_stream_status():
         '<tool_call>{"name":"write_file","arguments":{"content":"unfinished'
     )
     assert state.finish([], incomplete=True) == []
+
+
+@pytest.mark.parametrize(
+    "schema, value, expected",
+    [
+        ({"type": ["string", "null"]}, "Paris", "Paris"),
+        ({"type": ["string", "null"]}, "123", "123"),
+        ({"type": ["string", "null"]}, "null", None),
+        ({"type": ["boolean", "null"]}, "true", True),
+        ({"type": ["integer", "null"]}, "None", None),
+        ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "5", 5),
+        ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "None", None),
+        ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "5.0", "5.0"),
+        ({"anyOf": [{"type": "string"}], "nullable": True}, "null", None),
+        ({"type": ["string", "integer"]}, "Paris", "Paris"),
+        ({"type": ["object", "array"]}, '{"k": true}', {"k": True}),
+        (
+            {"anyOf": [{"type": ["string", "integer"]}, {"type": "null"}]},
+            "Paris",
+            "Paris",
+        ),
+    ],
+)
+def test_qwen_nullable_and_union_parameters(schema, value, expected):
+    check_qwen_argument(schema, f"{value}\n</parameter>", expected)
+
+
+@pytest.mark.parametrize("type_", ["string", ["string", "null"]])
+def test_qwen_string_without_closing_tag(type_):
+    check_qwen_argument({"type": type_}, "Paris", "Paris")
+
+
+def check_qwen_argument(schema, value, expected):
+    module = load_tool_module("qwen3_coder")
+    parameters = {"type": "object", "properties": {"x": schema}}
+    tools = [{"function": {"name": "f", "parameters": parameters}}]
+    text = (
+        f"<tool_call>\n<function=f>\n<parameter=x>\n{value}\n"
+        "</function>\n</tool_call>"
+    )
+
+    (call,) = process_tool_calls(text, module, tools).calls
+    assert json.loads(call["function"]["arguments"]) == {"x": expected}
+
+    state = ToolCallDeltaState(module, tools)
+    deltas = [delta for char in text for delta in state.feed(char)]
+    streamed = "".join(d["function"].get("arguments") or "" for d in deltas)
+    assert json.loads(streamed) == {"x": expected}
