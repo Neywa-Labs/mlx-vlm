@@ -2756,10 +2756,17 @@ def _fused_kv_quantize_kernel(key_bits: int, val_bits: int):
         // Compute norm (2-stage cross-simdgroup reduction)
         float sq = v * v;
         float sg_sum = simd_sum(sq);
+        // Only ceil(Dim/32) simdgroups exist in this threadgroup, so only
+        // that many sg_norms slots are written by the leaders below. The
+        // second-stage read must be bounded by n_sg (same pattern as
+        // _fused_mse_quantize_kernel); reading the untouched slots
+        // consumes uninitialized threadgroup memory and yields NaN norms
+        // whenever the scratch holds garbage (see #3009).
+        constexpr int n_sg = (Dim + 31) / 32;
         threadgroup float sg_norms[8];
         if (sg_lid == 0) sg_norms[sg_id] = sg_sum;
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float total_sq = (sg_id == 0 && sg_lid < 8) ? sg_norms[sg_lid] : 0.0f;
+        float total_sq = (sg_id == 0 && sg_lid < n_sg) ? sg_norms[sg_lid] : 0.0f;
         total_sq = simd_sum(total_sq);
         if (sg_id == 0 && sg_lid == 0) sg_norms[0] = total_sq;
         threadgroup_barrier(mem_flags::mem_threadgroup);
