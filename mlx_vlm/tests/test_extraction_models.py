@@ -2254,6 +2254,164 @@ def test_rfdetr_checkpoint_conversion():
     model.load_weights(list(converted.items()), strict=True)
 
 
+@pytest.fixture
+def video_classifier():
+    """A tiny classifier with nonuniform weights, and its processor."""
+    from transformers.models.gemma4.feature_extraction_gemma4 import (
+        Gemma4AudioFeatureExtractor,
+    )
+
+    from mlx_vlm.models.embedding_gemma2.image_processing_embedding_gemma2 import (
+        EmbeddingGemma2ImageProcessor,
+    )
+    from mlx_vlm.models.embedding_gemma2.video_processing_embedding_gemma2 import (
+        EmbeddingGemma2VideoProcessor,
+    )
+    from mlx_vlm.models.gemma_video_classifier import EmbeddingGemma2Processor
+
+    tokens = {
+        "image_token": "<|image|>",
+        "boi_token": "<|image>",
+        "eoi_token": "<image|>",
+        "audio_token": "<|audio|>",
+        "boa_token": "<|audio>",
+        "eoa_token": "<audio|>",
+        "video_token": "<|video|>",
+    }
+    tokenizer = _decision_tokenizer(
+        ("dancing", "cooking", "a", "person"), extra_special_tokens=tokens
+    )
+    vision = {"patch_size": 4, "pooling_kernel_size": 2, "max_soft_tokens": 70}
+    processor = EmbeddingGemma2Processor(
+        feature_extractor=Gemma4AudioFeatureExtractor(),
+        image_processor=EmbeddingGemma2ImageProcessor(**vision),
+        tokenizer=tokenizer,
+        video_processor=EmbeddingGemma2VideoProcessor(**vision, add_timestamps=False),
+    )
+    mx.random.seed(0)
+    model = _extraction_model("gemma_video_classifier")
+    model.config.image_token_id = processor.image_token_id
+    model.config.video_token_id = processor.video_token_id
+    model.action_text = mx.random.normal(model.action_text.shape)
+    mx.eval(model.parameters())
+    return model, processor
+
+
+def _clip(count=4):
+    from PIL import Image
+
+    pixels = np.random.default_rng(0).integers(0, 255, (count, 24, 32, 3), np.uint8)
+    return [Image.fromarray(frame) for frame in pixels]
+
+
+VIDEO_QUESTIONS = {
+    "what": {"type": "choice", "criteria": ["dancing", "cooking"]},
+    "person": {"type": "bool", "instructions": "a person dancing"},
+}
+
+
+def test_video_classifier_answers_typed_questions(video_classifier, tmp_path):
+    from dataclasses import asdict
+
+    from mlx_vlm import load, predict
+
+    model, processor = video_classifier
+    frames = _clip()
+    expected = predict(model, processor, None, VIDEO_QUESTIONS, images=frames)
+    what, person = expected["answers"]["what"], expected["answers"]["person"]
+    assert what["value"] == max(what["probabilities"], key=what["probabilities"].get)
+    assert sum(what["probabilities"].values()) == pytest.approx(1, abs=1e-3)
+    assert person["value"] == (person["probability"] >= 0.5)
+    assert expected["usage"]["output_tokens"] == 0
+    # A clip is the same whether it arrives as images or as video frames.
+    assert predict(model, processor, None, VIDEO_QUESTIONS, videos=frames) == expected
+    # Frame order reaches the model, and one image is a valid input.
+    forward = model.embed_media(processor, images=frames)[0]
+    backward = model.embed_media(processor, images=frames[::-1])[0]
+    assert not mx.allclose(forward, backward).item()
+    predict(model, processor, None, VIDEO_QUESTIONS, images=frames[:1])
+
+    (tmp_path / "config.json").write_text(json.dumps(asdict(model.config)))
+    processor.save_pretrained(tmp_path)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    loaded, reloaded = load(str(tmp_path))
+    assert predict(loaded, reloaded, None, VIDEO_QUESTIONS, images=frames) == expected
+
+
+def test_video_classifier_ranks_trained_actions(video_classifier):
+    model, processor = video_classifier
+    ranking = model.classify(processor, images=_clip(), top_k=3)
+    assert sorted(label for label, _ in ranking) == sorted(model.config.actions)
+    scores = [score for _, score in ranking]
+    assert scores == sorted(scores, reverse=True)
+    assert sum(scores) == pytest.approx(1, abs=1e-3)
+
+
+def test_video_classifier_bool_margin_skips_equivalent_actions(video_classifier):
+    model, processor = video_classifier
+    model.config.bool_calibration = {
+        "cosine": 0.0,
+        "margin": 5.0,
+        "bias": 0.0,
+        "same_meaning": 0.85,
+    }
+    statement = VIDEO_QUESTIONS["person"]["instructions"]
+    text = model.embed_text(processor, [statement])[0][0]
+    clip = model.embed_media(processor, images=_clip())[0]
+
+    def probability(*bank):
+        model.action_text = mx.stack(bank)
+        question = {"person": {"type": "bool", "instructions": statement}}
+        answer = model.predict(processor, None, question, images=_clip())
+        return answer["answers"]["person"]["probability"]
+
+    # Only equivalent actions: there is no rival, so the margin is zero.
+    assert probability(text, text, text) == 0.5
+    rival = -text
+    expected = mx.sigmoid(5.0 * (text @ clip - rival @ clip)).item()
+    assert probability(text, rival, rival) == pytest.approx(expected, abs=1e-3)
+
+
+@pytest.mark.parametrize(
+    "state, media, message",
+    [
+        ("text", {"images": _clip(1)}, "not a text state"),
+        (None, {}, "needs images or a video"),
+        (None, {"images": []}, "needs images or a video"),
+        (None, {"videos": ["a.mp4", "b.mp4"]}, "one video at a time"),
+        (None, {"images": _clip(1), "videos": _clip(2)}, "not both"),
+        (None, {"videos": "missing.mp4"}, "Could not read any frame"),
+    ],
+)
+def test_video_classifier_rejects_unsupported_input(
+    video_classifier, state, media, message
+):
+    from mlx_vlm import predict
+
+    with pytest.raises(ValueError, match=message):
+        predict(*video_classifier, state, VIDEO_QUESTIONS, **media)
+
+
+def test_video_classifier_samples_frames_across_the_video(tmp_path):
+    import cv2
+
+    from mlx_vlm.models.gemma_video_classifier.gemma_video_classifier import (
+        sample_frames,
+    )
+
+    path = tmp_path / "ramp.avi"
+    writer = cv2.VideoWriter(
+        str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (32, 32), True
+    )
+    for level in range(0, 200, 5):
+        writer.write(np.full((32, 32, 3), level, np.uint8))
+    writer.release()
+    levels = [np.asarray(frame).mean() for frame in sample_frames(path, 4)]
+    np.testing.assert_allclose(levels, [10, 65, 130, 185], atol=6)
+
+
 class TestLayaDecisionModel(unittest.TestCase):
     def test_checkpoint_conversion(self):
         model = _extraction_model("laya")
