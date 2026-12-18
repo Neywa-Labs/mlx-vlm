@@ -2514,6 +2514,60 @@ def test_qwen4_cached_decode_captures_with_quantized_head():
     )
 
 
+@parametrize("mode,bits,size", [("mxfp4", 4, 32), ("mxfp8", 8, 32), ("nvfp4", 4, 16)])
+def test_qwen4_batch_invariant_decode_supports_fp_quantized_heads(mode, bits, size):
+    mx.random.seed(2431 + bits + size)
+    arch = module("models.qwen4_exp")
+    values = model_case("qwen4_exp")["config"]
+    values["text_config"].update(hidden_size=512, tie_word_embeddings=False)
+    config = build_config(arch, values)
+    model = arch.LanguageModel(config.text_config, config)
+    model.set_dtype(mx.bfloat16)
+    model.lm_head = nn.QuantizedLinear.from_linear(
+        model.lm_head, bits=bits, group_size=size, mode=mode
+    )
+    assert model._supports_batch_invariant_decode()
+
+    cache = model.make_cache()
+    model(mx.array([[1, 2]]), cache=cache)
+    token = mx.array([[3]])
+    position = mx.full((3, 1, 1), 2)
+    expected = model.lm_head(
+        model.model(token, cache=deepcopy(cache), position_ids=position)
+    )
+    actual = model(token, cache=deepcopy(cache), position_ids=position).logits
+    equal(actual, expected)
+
+
+def test_qwen4_model_cached_decode_async_evals_per_layer(monkeypatch):
+    mx.random.seed(2432)
+    arch = module("models.qwen4_exp")
+    values = model_case("qwen4_exp")["config"]
+    values["text_config"].update(hidden_size=512, tie_word_embeddings=False)
+    config = build_config(arch, values)
+    model = arch.LanguageModel(config.text_config, config)
+    cache = model.make_cache()
+
+    hc_width = config.text_config.hc_count * config.text_config.hidden_size
+    layer_evals = []
+    real_async_eval = mx.async_eval
+
+    def spy_async_eval(*args, **kwargs):
+        if len(args) == 1 and isinstance(args[0], mx.array) and args[0].shape[-1] == hc_width:
+            layer_evals.append(args[0].shape)
+        return real_async_eval(*args, **kwargs)
+
+    monkeypatch.setattr(mx, "async_eval", spy_async_eval)
+
+    # Multi-token prefill should not trigger per-layer decode async_eval.
+    model.model(mx.array([[1, 2]]), cache=cache)
+    assert layer_evals == []
+
+    # Single-token cached decode should schedule one async_eval per layer.
+    model.model(mx.array([[3]]), cache=cache)
+    assert layer_evals == [(1, 1, hc_width)] * len(model.model.layers)
+
+
 @parametrize("bits", [2, 3, 4, 5, 6, 8])
 @parametrize("size", [32, 64, 128])
 @parametrize("dtype", [mx.bfloat16, mx.float16])

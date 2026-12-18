@@ -23,6 +23,7 @@ from ..cache import (
 from ..quantized_verifier import (
     singleton_quantized_linear,
     supports_optimized_affine_head,
+    supports_quantization,
 )
 from ..qwen3_5.language import LanguageModel as Qwen3_5LanguageModel
 from ..qwen3_5.language import (
@@ -797,12 +798,7 @@ class Qwen4ExpGatedDeltaNet(Qwen3_5GatedDeltaNet):
         )
 
     def _normalize_qk(self, q: mx.array, k: mx.array):
-        # Transformers/FLA uses L2 normalization (epsilon after the sum),
-        # followed by the usual 1/sqrt(head_dim) query scaling.
-        scale = q.shape[-1] ** -0.5
-        q = q * mx.rsqrt(mx.sum(mx.square(q), axis=-1, keepdims=True) + 1e-6)
-        k = k * mx.rsqrt(mx.sum(mx.square(k), axis=-1, keepdims=True) + 1e-6)
-        return q * scale, k
+        return _qwen4_normalize_gated_delta_qk(q, k)
 
     def _project_gates(self, inputs: mx.array):
         return (
@@ -1726,6 +1722,9 @@ class Qwen4ExpModel(nn.Module):
         if mask is not None and isinstance(mask, mx.array) and mask.ndim == 2:
             ssm_mask = mask
 
+        decode_step = hidden_states.shape[1] == 1 and any(
+            entry is not None for entry in cache
+        )
         capture = set(capture_layer_ids or [])
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
@@ -1736,6 +1735,8 @@ class Qwen4ExpModel(nn.Module):
                 cache=layer_cache,
                 position_ids=position_ids,
             )
+            if decode_step:
+                mx.async_eval(hidden_states)
             if hidden_sink is not None and index in capture:
                 hidden_sink.append(self.hyper_connection_mixer(hidden_states))
 
@@ -2120,9 +2121,11 @@ class LanguageModel(Qwen3_5LanguageModel):
     def _supports_batch_invariant_decode(self):
         if self.args.tie_word_embeddings:
             return not isinstance(self.model.embed_tokens, nn.QuantizedEmbedding)
-        return not isinstance(
-            self.lm_head, nn.QuantizedLinear
-        ) or _QWEN4_BATCH_INVARIANT_FORWARD.can_quantized_head(self.lm_head)
+        return (
+            not isinstance(self.lm_head, nn.QuantizedLinear)
+            or _QWEN4_BATCH_INVARIANT_FORWARD.can_quantized_head(self.lm_head)
+            or supports_quantization(self.lm_head)
+        )
 
     def _mtp_logits_hidden(self, hidden: mx.array) -> mx.array:
         hc_width = self.args.hc_count * self.args.hidden_size
