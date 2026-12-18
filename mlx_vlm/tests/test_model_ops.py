@@ -4594,6 +4594,36 @@ def test_indexed_sparse_attention_offsets_past_int32_max():
         assert diff < 2e-2, f"head {h} max_abs_diff={diff}"
 
 
+@pytest.mark.parametrize(
+    ("position_config", "expected"),
+    [
+        ({}, [0.5, 2.5, 4.5, 6.5, 8.5, 10.5, 12.5, 14.5]),
+        ({"use_ij_pos_encoding": True}, [2, 3, 4, 5, 10, 11, 12, 13]),
+    ],
+    ids=["legacy", "ij"],
+)
+def test_muse_glimmer_position_embeddings_on_rectangular_grid(position_config, expected):
+    from mlx_vlm.models.muse_glimmer.config import ModelConfig
+    from mlx_vlm.models.muse_glimmer.vision import PatchEmbedder
+
+    config = ModelConfig.from_dict(
+        {
+            "vision_config": {
+                "pos_emb_height": 4,
+                "pos_emb_width": 4,
+                "hidden_size": 1,
+                **position_config,
+            }
+        }
+    )
+    embedder = PatchEmbedder(config.vision_config)
+    embedder.position_embedding_table.weight = mx.arange(16, dtype=mx.float32)[:, None]
+
+    positions = embedder._position_embeddings([(1, 2, 4)])
+
+    assert positions[:, 0].tolist() == expected
+
+
 NUMPY_MASKED_SCATTER_MODULES = [
     "mlx_vlm.models.clef.clef",
     "mlx_vlm.models.cohere_compass.cohere_compass",

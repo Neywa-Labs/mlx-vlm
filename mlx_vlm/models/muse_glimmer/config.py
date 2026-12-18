@@ -21,6 +21,7 @@ class VisionConfig(BaseModelConfig):
     merge_size: int = 2
     pos_emb_height: int = 32
     pos_emb_width: int = 32
+    use_ij_pos_encoding: bool = False
     hidden_size: int = 1536
     intermediate_size: int = 8960
     num_attention_heads: int = 16

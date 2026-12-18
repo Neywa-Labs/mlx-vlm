@@ -103,6 +103,7 @@ class PatchEmbedder(nn.Module):
             config.pos_emb_height * config.pos_emb_width, config.hidden_size
         )
         self.num_grid_per_side = config.pos_emb_height
+        self.use_ij_pos_encoding = config.use_ij_pos_encoding
 
     def _position_embeddings(self, grid: Sequence[Sequence[int]]) -> mx.array:
         side = self.num_grid_per_side
@@ -110,9 +111,10 @@ class PatchEmbedder(nn.Module):
         all_weights = [[] for _ in range(4)]
 
         for temporal, height, width in grid:
-            # Matches the trained order: the reference samples the grid with
-            # `meshgrid(pos_h, pos_w, indexing="xy")`, so height and width swap roles.
-            temporal, height, width = int(temporal), int(width), int(height)
+            temporal, height, width = int(temporal), int(height), int(width)
+            if not self.use_ij_pos_encoding:
+                # Glimmer 1.0 was trained with meshgrid(pos_h, pos_w, indexing="xy").
+                height, width = width, height
             h_grid = (np.arange(height, dtype=np.float32) + 0.5) * (side / height) - 0.5
             w_grid = (np.arange(width, dtype=np.float32) + 0.5) * (side / width) - 0.5
             h0, w0 = (
