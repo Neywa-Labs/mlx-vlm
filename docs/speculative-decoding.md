@@ -77,16 +77,18 @@ registry, copied model view, or parameter-wrapper layer.
 
 ## DFlash2 candidate scores
 
-Use `CandidateSelector.select` for tokens alone. If a verifier needs the draft
-distribution, call `select_with_scores` with the same inputs when drafting.
-It returns the selected tokens `[batch, steps]` and two aligned arrays of
-candidate token IDs and scores `[batch, steps, top_k]`. Each step uses the
-previously selected token to score its candidates, starting with the anchor.
+Use `CandidateSelector.select` for tokens alone. When a verifier needs the
+draft distribution, call `select_with_scores` during drafting. It returns
+selected tokens `[batch, steps]`, candidate vocabulary IDs and scores
+(both `[batch, steps, top_k]`). Each score includes the contribution from
+the anchor or the previous selection. IDs and scores share the same order,
+which need not be sorted.
 
-For categorical sampling, apply the same temperature and filters as the
-proposal sampler before normalizing over candidates. For greedy selection,
-the chosen token has probability one. The target can still assign probability
-to tokens outside the candidate set.
+Both methods call `sampler.sample_proposal(scores)` if available. It returns
+one index into each candidate row. For categorical proposals, apply the
+proposal sampler's temperature and filters to the returned scores before
+normalizing over candidates. Without `sample_proposal`, selection is greedy
+and the chosen token has probability one.
 
 ## Exact verification
 

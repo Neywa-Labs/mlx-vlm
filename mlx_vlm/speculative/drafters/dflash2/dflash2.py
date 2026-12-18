@@ -147,7 +147,8 @@ class CandidateSelector(nn.Module):
         tokens, candidates, score_rows = self._select(
             hidden, logits, anchor_ids, sampler, collect_scores=True
         )
-        return tokens, candidates, mx.stack(score_rows, axis=1)
+        # Detach the shortlist from argpartition's full-vocabulary index buffer.
+        return tokens, mx.asarray(candidates, copy=True), mx.stack(score_rows, axis=1)
 
     def _select(
         self,
@@ -174,7 +175,8 @@ class CandidateSelector(nn.Module):
             )
             scores = unary[:, position] + edges
             if collect_scores:
-                score_rows.append(scores)
+                # Keep a view of the original scores if the sampler rescales in place.
+                score_rows.append(scores[:])
             selected = (
                 sample_proposal(scores)
                 if callable(sample_proposal)
