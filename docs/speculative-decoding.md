@@ -75,6 +75,19 @@ Existing model hooks remain supported for other architectures during migration;
 new models should use the ordinary forward/cache contract. There is no target
 registry, copied model view, or parameter-wrapper layer.
 
+## DFlash2 candidate scores
+
+Use `CandidateSelector.select` for tokens alone. If a verifier needs the draft
+distribution, call `select_with_scores` with the same inputs when drafting.
+It returns the selected tokens `[batch, steps]` and two aligned arrays of
+candidate token IDs and scores `[batch, steps, top_k]`. Each step uses the
+previously selected token to score its candidates, starting with the anchor.
+
+For categorical sampling, apply the same temperature and filters as the
+proposal sampler before normalizing over candidates. For greedy selection,
+the chosen token has probability one. The target can still assign probability
+to tokens outside the candidate set.
+
 ## Exact verification
 
 A normal multi-token target forward is not automatically equivalent to repeated
