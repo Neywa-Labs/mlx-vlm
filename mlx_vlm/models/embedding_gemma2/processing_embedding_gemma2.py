@@ -536,5 +536,18 @@ class EmbeddingGemma2Processor(ProcessorMixin):
             EmbeddingGemma2VideoProcessor(**config.get("video_processor", {})),
         ]
 
+    @classmethod
+    def _resolve_subprocessors(
+        cls, pretrained_model_name_or_path, processor_dict, **kwargs
+    ):
+        # Transformers 5.27 calls this hook instead of _get_arguments_from_pretrained.
+        # Its default resolves the Torch-backed video processor.
+        names = ("feature_extractor", "image_processor", "tokenizer", "video_processor")
+        parts = cls._get_arguments_from_pretrained(
+            pretrained_model_name_or_path, processor_dict, **kwargs
+        )
+        options = {k: v for k, v in kwargs.items() if k in processor_dict}
+        return {**processor_dict, **dict(zip(names, parts))}, options
+
 
 install_auto_processor_patch("embedding_gemma2", EmbeddingGemma2Processor)
