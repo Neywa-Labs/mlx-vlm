@@ -14,7 +14,8 @@ from ..generate import (
     generate,
     stream_generate,
 )
-from ..prompt_utils import apply_chat_template, extract_text_from_content
+from ..prompt_utils import extract_text_from_content
+from ..prompt_utils import prepare_chat_prompt as apply_chat_template
 from ..speculative.utils import run_speculative_server_rounds
 from ..structured import build_json_schema_logits_processor
 from ..tools import (

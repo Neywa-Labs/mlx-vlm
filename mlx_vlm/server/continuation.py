@@ -25,6 +25,7 @@ from pydantic import ValidationError
 from starlette.requests import HTTPConnection
 from starlette.responses import JSONResponse
 
+from ..prompt_utils import PreparedChatPrompt
 from .schemas import ContinuationOptions
 from .sessions import InferenceSession, SessionOutput
 
@@ -37,7 +38,7 @@ class Generation:
     tenant: str
     path: str
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    prompt: str | None = None
+    prompt: str | PreparedChatPrompt | None = None
     initial_prefix: str = ""
     parts: list[str] = field(default_factory=list)
     touched: float = field(default_factory=time.monotonic)
@@ -191,6 +192,7 @@ class StreamState:
         self.record = record
         self.closed = False
         self.resuming = checkpoint is not None
+        self.prefill_prompt = None
         self.prefix = (
             record.initial_prefix + "".join(record.parts) if self.resuming else ""
         )
@@ -491,6 +493,10 @@ def render_prompt(template, *args, **kwargs):
         last[key] = (last.get(key) or "") + marker
         kwargs.update(add_generation_prompt=False, preserve_thinking=True)
         rendered = template(processor, config, messages, *rest, **kwargs)
+        prepared = rendered if isinstance(rendered, PreparedChatPrompt) else None
+        if prepared is not None:
+            rendered = prepared.text
+            base = base.text
         if marker not in rendered:
             raise ValueError(
                 "This model's template cannot continue the interrupted message."
@@ -508,6 +514,9 @@ def render_prompt(template, *args, **kwargs):
         state.previous = {"content": len(content), "reasoning": len(reasoning)}
         state.remaining = dict(state.previous)
         state.delivered = dict(state.previous)
+        if prepared is not None:
+            state.prefill_prompt = prepared.prefix(len(rendered))
+            return prepared.prefix(boundary)
         return rendered[:boundary]
     return template(*args, **kwargs)
 
@@ -522,7 +531,10 @@ def prepare_generation(prompt, images, audio, args, videos):
             "Resume must restore the retained decoder, not rebuild its prompt."
         )
     record.prompt = prompt
-    prompt += state.prefix
+    if state.prefill_prompt is not None:
+        prompt = state.prefill_prompt
+    elif state.prefix:
+        prompt += state.prefix
     args = copy.copy(args)
     args.skip_special_tokens = False
     return prompt, images, audio, args, videos

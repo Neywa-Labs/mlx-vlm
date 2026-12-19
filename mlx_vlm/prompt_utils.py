@@ -1,8 +1,47 @@
 import json
 import warnings
+from dataclasses import dataclass
 from enum import Enum
-from functools import partial
-from typing import Any, Dict, List, Union
+from functools import cached_property, partial
+from typing import Any, Callable, Dict, List, Union
+
+
+@dataclass(frozen=True)
+class PreparedChatPrompt:
+    """Keep the encoder's token boundaries while text remains available to response parsers."""
+
+    segments: tuple[tuple[str, bool], ...]
+    tokenize_segment: Callable
+
+    @cached_property
+    def text(self):
+        return "".join(text for text, _ in self.segments)
+
+    @cached_property
+    def input_ids(self):
+        return [
+            token
+            for text, special in self.segments
+            for token in self.tokenize_segment(text, allow_special=special)
+        ]
+
+    def prefix(self, length):
+        """Cut a continuation prompt before encoding its unfinished final segment."""
+        pieces = []
+        for text, special in self.segments:
+            if length <= 0:
+                break
+            pieces.append((text[:length], special))
+            length -= len(text)
+        return PreparedChatPrompt(tuple(pieces), self.tokenize_segment)
+
+    def append_control(self, suffix):
+        return PreparedChatPrompt(
+            (*self.segments, (suffix, True)), self.tokenize_segment
+        )
+
+    def __str__(self):
+        return self.text
 
 
 class MessageFormat(Enum):
@@ -954,6 +993,17 @@ def get_chat_template(
 
     chat_template_override = kwargs.get("chat_template", None)
 
+    if (
+        chat_template_override is None
+        and getattr(processor, "uses_native_chat_encoder", False) is True
+    ):
+        return processor.apply_chat_template(
+            messages,
+            tokenize=tokenize,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+
     def _template_references_kw(template_processor: Any, name: str) -> bool:
         templates = [
             chat_template_override,
@@ -1045,6 +1095,7 @@ def apply_chat_template(
     return_messages: bool = False,
     num_images: int = 0,
     num_audios: int = 0,
+    prepare_for_generation: bool = False,
     **kwargs,
 ) -> Union[List[Dict[str, Any]], str, Any]:
     """
@@ -1084,6 +1135,21 @@ def apply_chat_template(
         from .utils import get_model_type
 
         model_type = get_model_type(config)
+
+    if (
+        getattr(processor, "uses_native_chat_encoder", False) is True
+        and kwargs.get("chat_template") is None
+    ):
+        messages = processor.chat_messages(
+            prompt, num_images, num_audios, kwargs.get("video")
+        )
+        if return_messages:
+            return messages
+        if prepare_for_generation:
+            return processor.tokenizer.encode_chat(
+                messages, add_generation_prompt=add_generation_prompt, **kwargs
+            )
+        return get_chat_template(processor, messages, add_generation_prompt, **kwargs)
 
     # Use standard formatting for text-only models.
     if model_type.lower() not in MODEL_CONFIG:
@@ -1229,3 +1295,8 @@ def apply_chat_template(
         return messages[-1]
 
     return get_chat_template(processor, messages, add_generation_prompt, **kwargs)
+
+
+def prepare_chat_prompt(*args, **kwargs):
+    """Prepare a chat for generation, retaining model-native token boundaries."""
+    return apply_chat_template(*args, prepare_for_generation=True, **kwargs)
