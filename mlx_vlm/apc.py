@@ -53,9 +53,20 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import (
+    Any,
+    BinaryIO,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Optional,
+    Sequence,
+    Tuple,
+)
 
 import mlx.core as mx
 import numpy as np
@@ -722,14 +733,58 @@ def _safe_namespace(name: str) -> str:
     return safe[:128]
 
 
-def _read_safetensors_header(path: Path) -> Optional[Tuple[dict, dict, int]]:
+_EXACT_DIGEST_KEY = "apc_exact_sha256"
+_EXACT_DIGEST_SLOT = re.compile(rb'"apc_exact_sha256"\s*:\s*"([a-f0-9]{64})"')
+_EXACT_DIGEST_EMPTY = b"0" * 64
+
+
+def _exact_file_digest(stream: BinaryIO) -> Tuple[int, bytes, bytes]:
+    """Hash the whole safetensors file with its own digest slot zeroed."""
+    length_bytes = stream.read(8)
+    header_length = int.from_bytes(length_bytes, "little")
+    if len(length_bytes) != 8 or not 0 < header_length <= 64 * 1024 * 1024:
+        raise ValueError("invalid exact checkpoint header length")
+    header = stream.read(header_length)
+    if len(header) != header_length:
+        raise ValueError("truncated exact checkpoint header")
+    slots = list(_EXACT_DIGEST_SLOT.finditer(header))
+    if len(slots) != 1:
+        raise ValueError("invalid exact checkpoint digest slot")
+    slot = slots[0]
+    start, end = slot.span(1)
+    digest = hashlib.sha256(length_bytes)
+    digest.update(header[:start])
+    digest.update(_EXACT_DIGEST_EMPTY)
+    digest.update(header[end:])
+    for chunk in iter(lambda: stream.read(1 << 20), b""):
+        digest.update(chunk)
+    return 8 + start, slot[1], digest.hexdigest().encode("ascii")
+
+
+def _seal_exact_file(path: Path) -> None:
+    with path.open("r+b") as stream:
+        offset, _, digest = _exact_file_digest(stream)
+        stream.seek(offset)
+        stream.write(digest)
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _require_exact_digest(stream: BinaryIO) -> None:
+    _, expected, actual = _exact_file_digest(stream)
+    if expected != actual:
+        raise ValueError("exact checkpoint checksum mismatch")
+    stream.seek(0)
+
+
+def _read_safetensors_header(path: Path | BinaryIO) -> Optional[Tuple[dict, dict, int]]:
     """Read a safetensors header without touching tensor payload bytes.
 
     Returns ``(tensor_entries, metadata, data_start)`` where ``data_start`` is
     the absolute file offset of the tensor data buffer.
     """
     try:
-        with open(path, "rb") as f:
+        with path.open("rb") if isinstance(path, Path) else nullcontext(path) as f:
             head_bytes = f.read(8)
             if len(head_bytes) < 8:
                 return None
@@ -1007,7 +1062,7 @@ def _mlx_array_from_safetensors_bytes(buf, entry: dict) -> Optional[mx.array]:
 
 
 def _read_safetensors_tensor(
-    path: Path, data_start: int, entry: dict
+    path: Path | BinaryIO, data_start: int, entry: dict
 ) -> Optional[mx.array]:
     if entry.get(_EMPTY_TENSOR_MARKER) is True:
         try:
@@ -1019,7 +1074,7 @@ def _read_safetensors_tensor(
         return None
     start, end, _ = bounds
     try:
-        with open(path, "rb") as f:
+        with path.open("rb") if isinstance(path, Path) else nullcontext(path) as f:
             f.seek(data_start + start)
             raw = f.read(end - start)
             if len(raw) != end - start:
@@ -1167,7 +1222,13 @@ class DiskBlockStore:
         *,
         overrides: Optional[dict] = None,
     ):
-        self.dir = Path(root) / _safe_namespace(namespace)
+        self.verify_exact = str(
+            _setting(overrides, "disk_verify_exact", "APC_DISK_VERIFY_EXACT", False)
+        ).lower() in ("1", "true", "yes")
+        root = Path(root)
+        if self.verify_exact:
+            root = root / "verified-exact-v1"
+        self.dir = root / _safe_namespace(namespace)
         self.dir.mkdir(parents=True, exist_ok=True)
         self.max_bytes = max_bytes
         self.evictions = 0  # cumulative shard deletions by _maybe_evict
@@ -1342,6 +1403,18 @@ class DiskBlockStore:
         for p in self.dir.glob(f"*{self.SUFFIX}"):
             if not p.is_file() or self._is_canonical_store_file(p):
                 continue
+            if self.verify_exact:
+                # Another store instance can be opening the same namespace.
+                owner = re.search(r"\.(\d+)-\d+\.safetensors$", p.name)
+                if owner is not None:
+                    try:
+                        os.kill(int(owner[1]), 0)
+                    except ProcessLookupError:
+                        pass
+                    except PermissionError:
+                        continue
+                    else:
+                        continue
             try:
                 p.unlink()
                 n += 1
@@ -1379,6 +1452,8 @@ class DiskBlockStore:
                         pass
                     continue
                 if self._is_canonical_exact(p):
+                    if self.verify_exact and _EXACT_DIGEST_KEY not in metadata:
+                        continue
                     try:
                         cache_hash = int(metadata.get("cache_hash", ""))
                     except (TypeError, ValueError):
@@ -1632,7 +1707,39 @@ class DiskBlockStore:
         min_capacity_tokens: Optional[int],
         prefix_len: Optional[int] = None,
     ) -> Optional[Tuple[Tuple[int, ...], int, List[Any]]]:
-        parsed = self._open_shard_header(path)
+        if not self.verify_exact:
+            restored = self._decode_exact_cache(
+                path, self._open_shard_header(path), min_capacity_tokens, prefix_len
+            )
+        else:
+            try:
+                with path.open("rb") as stream:
+                    _require_exact_digest(stream)
+                    # Decode from the same inode even if eviction or a writer
+                    # replaces the pathname while the reader is active.
+                    restored = self._decode_exact_cache(
+                        stream,
+                        _read_safetensors_header(stream),
+                        min_capacity_tokens,
+                        prefix_len,
+                    )
+            except (OSError, ValueError) as error:
+                logger.warning("APC exact checkpoint verification failed: %s", error)
+                return None
+        if restored is not None:
+            try:
+                os.utime(path, None)
+            except OSError:
+                pass
+        return restored
+
+    def _decode_exact_cache(
+        self,
+        path: Path | BinaryIO,
+        parsed: Optional[Tuple[dict, dict, int]],
+        min_capacity_tokens: Optional[int],
+        prefix_len: Optional[int],
+    ) -> Optional[Tuple[Tuple[int, ...], int, List[Any]]]:
         if parsed is None:
             return None
         tensor_entries, metadata, data_start = parsed
@@ -1680,15 +1787,11 @@ class DiskBlockStore:
             prompt_cache.append(loaded)
         if eval_targets:
             mx.eval(eval_targets)
-        try:
-            os.utime(path, None)
-        except OSError:
-            pass
         return token_ids, extra_hash, prompt_cache
 
     def _load_exact_cache_entry(
         self,
-        path: Path,
+        path: Path | BinaryIO,
         tensor_entries: dict,
         metadata: dict,
         data_start: int,
@@ -2605,7 +2708,18 @@ class DiskBlockStore:
     ) -> bool:
         path = self._shard_path(shard_id)
         # Already on disk? Just dedup.
-        if path.exists():
+        already_present = path.exists()
+        if (
+            already_present
+            and self.verify_exact
+            and isinstance(payload, _DiskExactCacheSnapshot)
+        ):
+            try:
+                with path.open("rb") as stream:
+                    _require_exact_digest(stream)
+            except (OSError, ValueError):
+                already_present = False
+        if already_present:
             with self._index_lock:
                 # Make sure index reflects it (e.g. after restart).
                 if isinstance(payload, _DiskExactCacheSnapshot):
@@ -2900,6 +3014,8 @@ class DiskBlockStore:
             ),
             "store_id": self._exact_id_for(snapshot.cache_hash),
         }
+        if self.verify_exact:
+            metadata[_EXACT_DIGEST_KEY] = _EXACT_DIGEST_EMPTY.decode("ascii")
         arrays: dict[str, mx.array] = {}
         for i, c in enumerate(snapshot.prompt_cache):
             if not self._snapshot_exact_cache_entry(c, f"c{i}", arrays, metadata):
@@ -2916,8 +3032,26 @@ class DiskBlockStore:
         tag = f"{os.getpid()}-{threading.get_ident()}"
         tmp = path.parent / f"{path.stem}.{tag}{self.SUFFIX}"
         try:
+            previous_size = path.stat().st_size
+        except FileNotFoundError:
+            previous_size = None
+        try:
             mx.save_safetensors(str(tmp), arrays, metadata=metadata)
+            if self.verify_exact:
+                _seal_exact_file(tmp)
             os.replace(tmp, path)
+            if self.verify_exact:
+                try:
+                    fd = os.open(path.parent, os.O_RDONLY)
+                    try:
+                        os.fsync(fd)
+                    finally:
+                        os.close(fd)
+                except OSError as error:
+                    logger.warning(
+                        "APC synced snapshot but could not sync its directory: %s",
+                        error,
+                    )
         finally:
             # A failed MLX serialization can leave a zero-byte sibling. It is
             # never a valid cache shard and should not survive until restart.
@@ -2925,10 +3059,21 @@ class DiskBlockStore:
                 tmp.unlink(missing_ok=True)
             except OSError:
                 pass
-        try:
-            self._disk_bytes += path.stat().st_size
-        except OSError:
-            pass
+        if self.verify_exact and previous_size is not None:
+            # Repair may replace a file whose actual size diverged from the
+            # byte count recorded when it was published.
+            self._disk_bytes = 0
+            for stored in self.dir.glob(f"*{self.SUFFIX}"):
+                if self._is_canonical_store_file(stored):
+                    try:
+                        self._disk_bytes += stored.stat().st_size
+                    except FileNotFoundError:
+                        pass
+        else:
+            try:
+                self._disk_bytes += path.stat().st_size - (previous_size or 0)
+            except OSError:
+                pass
         with self._index_lock:
             self._exact_index[int(snapshot.cache_hash)] = path
         self._maybe_evict()
