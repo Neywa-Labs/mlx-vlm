@@ -8,6 +8,9 @@ from typing import Any, Optional
 
 tool_call_start: str = "<|channel|>commentary to="
 tool_call_end: str = "<|call|>"
+# gpt-oss finishes a tool call by generating <|call|>, one of its stop tokens, so
+# a complete call normally reaches the parser WITHOUT the end marker.
+tool_call_end_is_stop: bool = True
 
 _name_re = re.compile(r"(?:functions\.)?([^\s<|]+)")
 
