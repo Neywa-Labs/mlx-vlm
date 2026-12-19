@@ -127,11 +127,44 @@ class CandidateSelector(nn.Module):
         anchor_ids: mx.array,
         sampler: Callable[[mx.array], mx.array],
     ) -> mx.array:
+        tokens, _, _ = self._select(
+            hidden, logits, anchor_ids, sampler, collect_scores=False
+        )
+        return tokens
+
+    def select_with_scores(
+        self,
+        hidden: mx.array,
+        logits: mx.array,
+        anchor_ids: mx.array,
+        sampler: Callable[[mx.array], mx.array],
+    ) -> tuple[mx.array, mx.array, mx.array]:
+        """Return selected tokens, candidate token IDs, and their aligned scores.
+
+        Each score row includes the edge from the anchor or the preceding
+        selected token, before the sampler applies temperature or filtering.
+        """
+        tokens, candidates, score_rows = self._select(
+            hidden, logits, anchor_ids, sampler, collect_scores=True
+        )
+        # Detach the shortlist from argpartition's full-vocabulary index buffer.
+        return tokens, mx.asarray(candidates, copy=True), mx.stack(score_rows, axis=1)
+
+    def _select(
+        self,
+        hidden: mx.array,
+        logits: mx.array,
+        anchor_ids: mx.array,
+        sampler: Callable[[mx.array], mx.array],
+        *,
+        collect_scores: bool,
+    ) -> tuple[mx.array, mx.array, list[mx.array]]:
         candidates = mx.argpartition(logits, -self.top_k, axis=-1)[..., -self.top_k :]
         unary = mx.take_along_axis(logits, candidates, axis=-1)
         hidden = self.hidden_projection(hidden)
         predecessor = anchor_ids.reshape(-1)
         path = []
+        score_rows = []
         sample_proposal = getattr(sampler, "sample_proposal", None)
         for position in range(hidden.shape[1]):
             edges = mx.sum(
@@ -141,6 +174,9 @@ class CandidateSelector(nn.Module):
                 axis=-1,
             )
             scores = unary[:, position] + edges
+            if collect_scores:
+                # Keep a view of the original scores if the sampler rescales in place.
+                score_rows.append(scores[:])
             selected = (
                 sample_proposal(scores)
                 if callable(sample_proposal)
@@ -150,7 +186,7 @@ class CandidateSelector(nn.Module):
                 candidates[:, position], selected[:, None], axis=-1
             )[:, 0]
             path.append(predecessor)
-        return mx.stack(path, axis=1)
+        return mx.stack(path, axis=1), candidates, score_rows
 
 
 class DFlash2DraftModel(DFlashDraftModel):

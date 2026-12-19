@@ -2112,6 +2112,32 @@ def test_ricursive_dflash_verification_and_rotating_rollback(
         )
 
 
+def test_dflash2_candidate_scores_follow_the_sampled_path():
+    dflash2 = module("speculative.drafters.dflash2")
+    selector = dflash2.CandidateSelector(
+        NS(selector_top_k=2, selector_rank=1, hidden_size=1, vocab_size=4)
+    )
+    selector.hidden_projection.weight = mx.ones((1, 1))
+    selector.predecessor_codebook.weight = mx.arange(4, dtype=mx.float32)[:, None]
+    selector.successor_codebook.weight = mx.array([0.0, 1.0, 3.0, 2.0])[:, None]
+
+    def pick_lower_score(scores):
+        # Reverse the ranking in place so the first step selects token 1 over 3.
+        scores *= -1
+        return mx.argmax(scores, axis=-1)
+
+    sampler = Mock(sample_proposal=pick_lower_score)
+    hidden = mx.ones((1, 2, 1))
+    logits = mx.array([[[0.0, 3.0, 1.0, 4.0], [0.0, 1.0, 2.0, 4.0]]])
+    anchors = mx.array([2])
+    tokens, ids, scores = selector.select_with_scores(hidden, logits, anchors, sampler)
+    equal(tokens, mx.array([[1, 2]]))
+    equal(tokens, selector.select(hidden, logits, anchors, sampler))
+    equal(mx.sort(ids), mx.array([[[1, 3], [2, 3]]]))
+    ordered = mx.take_along_axis(scores, mx.argsort(ids), axis=-1)
+    equal(ordered, mx.array([[[5.0, 8.0], [5.0, 6.0]]]))
+
+
 @parametrize("family", ["dflash2", "ricursive-dflash2"])
 @parametrize("batch", [1, 2, 4])
 def test_dflash2_batched_drafting_keeps_independent_caches(family, batch):
