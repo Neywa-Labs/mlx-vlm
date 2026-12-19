@@ -2,6 +2,8 @@
 
 Adapted from Goekdeniz-Guelmez/mlx-lm-lora's GRPO optimizations: exact rollout
 IDs, CPU rewards, completion-only scoring, and synchronized gradient chunks.
+With tool functions, each rollout is a multi-turn tool-use episode (see
+``tools.py``); tool results stay in the context but are masked from the loss.
 """
 
 from functools import partial
@@ -25,6 +27,7 @@ from mlx_vlm.trainer.vlm.grpo.rewards import (
     accuracy_reward,
     calculate_rewards_and_advantages,
 )
+from mlx_vlm.trainer.vlm.grpo.tools import ToolEnvironment, resolve_tools
 
 
 def _cache_frozen_vision(model, rows):
@@ -73,12 +76,7 @@ def _media_logit_bias(model):
     return {token: -float("inf") for token in media_token_ids}
 
 
-def generate_grpo(model, tokenizer, rows, args, *, on_token=None):
-    """Bound KV concurrency to one completion, retaining EOS in training IDs."""
-    from mlx_vlm.generate import generate_step
-
-    logit_bias = _media_logit_bias(model)
-
+def _stop_tokens(tokenizer, args):
     eos = getattr(tokenizer, "eos_token_ids", None)
     if eos is None:
         eos = getattr(tokenizer, "eos_token_id", None)
@@ -90,7 +88,118 @@ def generate_grpo(model, tokenizer, rows, args, *, on_token=None):
         if args.end_answer_token
         else []
     )
-    completions, texts, indices = [], [], []
+    return eos, end_ids
+
+
+def _sample_turn(model, ids, attention, media, args, max_tokens, stops, on_token):
+    """Sample one assistant turn: its tokens and why it stopped."""
+    from mlx_vlm.generate import generate_step
+
+    logit_bias, eos, end_ids = stops
+    tokens, reason = [], "length"
+    options = dict(media)
+    pixels = options.pop("pixel_values", None)
+    stream = generate_step(
+        ids[None, :],
+        model,
+        pixels,
+        attention[None, :],
+        max_tokens=max_tokens,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+        min_p=args.min_p,
+        logit_bias=logit_bias or None,
+        **options,
+    )
+    try:
+        for token, logps in stream:
+            token = int(token)
+            if on_token is not None:
+                on_token(token, logps)
+            tokens.append(token)
+            if token in eos:
+                reason = "stop"
+                break
+            if end_ids and tokens[-len(end_ids) :] == end_ids:
+                reason = "answer"
+                break
+    finally:
+        stream.close()
+    if not tokens:
+        raise ValueError("GRPO generation produced an empty completion.")
+    return tokens, reason
+
+
+def _tool_rollout(sample, ids, tokenizer, args, tools, row_tools, eos):
+    """Alternate sampled turns with tool results until the model answers.
+
+    The completion keeps the exact sampled IDs; tool results and template
+    markup between turns are appended as tokens with a False mask.
+    """
+    completion, mask, messages, calls = [], [], [], []
+    truncated = False
+    for turn in range(args.max_tool_turns + 1):
+        context = (
+            mx.concatenate([ids, mx.array(completion, dtype=ids.dtype)])
+            if completion
+            else ids
+        )
+        tokens, reason = sample(context, args.max_completion_length - len(completion))
+        completion += tokens
+        mask += [True] * len(tokens)
+        text = tokenizer.decode(tokens[:-1] if tokens[-1] in eos else tokens)
+        truncated = reason == "length"
+        # Only a finished turn can call tools; "answer" ends the episode.
+        parsed = tools.parse(text, row_tools) if reason == "stop" else None
+        if parsed is None or not parsed.calls or turn == args.max_tool_turns:
+            messages.append({"role": "assistant", "content": text})
+            break
+        assistant = tools.assistant_message(parsed)
+        results = [tools.call(call) for call in parsed.calls]
+        between = tools.continuation(
+            assistant, results, tokenizer.decode([tokens[-1]]), row_tools
+        )
+        if len(completion) + len(between) >= args.max_completion_length:
+            # No room to show the results and sample a reply.
+            messages.append(dict(assistant, content=text))
+            truncated = True
+            break
+        completion += between
+        mask += [False] * len(between)
+        calls += results
+        messages.append(assistant)
+        messages += [
+            {
+                "role": "tool",
+                "tool_call_id": call["id"],
+                "name": result["name"],
+                "content": result["content"],
+            }
+            for call, result in zip(assistant["tool_calls"], results)
+        ]
+    return {
+        "tokens": completion,
+        "mask": mask,
+        "text": text,
+        "messages": messages,
+        "tool_calls": calls,
+        "truncated": truncated,
+    }
+
+
+def generate_rollouts(model, tokenizer, rows, args, *, on_token=None, tools=None):
+    """Sample ``group_size`` completions per row, one at a time.
+
+    Each rollout is a dict with the sampled ``tokens`` (EOS kept), the decoded
+    ``text`` given to rewards, and the row ``index``. With a
+    :class:`~mlx_vlm.trainer.vlm.grpo.tools.ToolEnvironment`, rollouts run
+    multi-turn and also carry ``mask`` (False for tool-result tokens),
+    ``messages``, ``tool_calls`` and ``truncated``; ``text`` is the final turn.
+    """
+    stops = _media_logit_bias(model), *_stop_tokens(tokenizer, args)
+    eos = stops[1]
+    rollouts = []
     training = model.training
     try:
         model.eval()
@@ -111,49 +220,79 @@ def generate_grpo(model, tokenizer, rows, args, *, on_token=None):
                 for k, v in inputs.items()
                 if k not in {"input_ids", "attention_mask"}
             }
+
+            def sample(context, max_tokens):
+                attention = (
+                    inputs["attention_mask"]
+                    if context is ids
+                    else mx.ones(context.shape, dtype=inputs["attention_mask"].dtype)
+                )
+                return _sample_turn(
+                    model, context, attention, media, args, max_tokens, stops, on_token
+                )
+
             for _ in range(args.group_size):
-                tokens = []
-                options = dict(media)
-                pixels = options.pop("pixel_values", None)
-                stream = generate_step(
-                    ids[None, :],
-                    model,
-                    pixels,
-                    inputs["attention_mask"][None, :],
-                    max_tokens=args.max_completion_length,
-                    temperature=args.temperature,
-                    top_p=args.top_p,
-                    top_k=args.top_k,
-                    min_p=args.min_p,
-                    logit_bias=logit_bias or None,
-                    **options,
-                )
-                try:
-                    for token, logps in stream:
-                        token = int(token)
-                        if on_token is not None:
-                            on_token(token, logps)
-                        tokens.append(token)
-                        if token in eos or (
-                            end_ids and tokens[-len(end_ids) :] == end_ids
-                        ):
-                            break
-                finally:
-                    stream.close()
-                if not tokens:
-                    raise ValueError("GRPO generation produced an empty completion.")
-                completions.append(mx.array(tokens, dtype=mx.int32))
-                texts.append(
-                    tokenizer.decode(tokens[:-1] if tokens[-1] in eos else tokens)
-                )
-                indices.append(index)
-        return completions, texts, indices
+                if tools is None:
+                    tokens, _ = sample(ids, args.max_completion_length)
+                    rollout = {
+                        "tokens": tokens,
+                        "text": tokenizer.decode(
+                            tokens[:-1] if tokens[-1] in eos else tokens
+                        ),
+                    }
+                else:
+                    rollout = _tool_rollout(
+                        sample, ids, tokenizer, args, tools, row.get("tools"), eos
+                    )
+                rollouts.append(dict(rollout, index=index))
+        return rollouts
     finally:
         model.train(training)
 
 
+def generate_grpo(model, tokenizer, rows, args, *, on_token=None, tools=None):
+    """Bound KV concurrency to one completion, retaining EOS in training IDs.
+
+    Returns ``(completion_ids, texts, row_indices)``; use
+    :func:`generate_rollouts` for tool-call transcripts and masks.
+    """
+    rollouts = generate_rollouts(
+        model, tokenizer, rows, args, on_token=on_token, tools=tools
+    )
+    return (
+        [mx.array(r["tokens"], dtype=mx.int32) for r in rollouts],
+        [r["text"] for r in rollouts],
+        [r["index"] for r in rollouts],
+    )
+
+
+def _sampled_tokens(sample):
+    """Trained completion tokens; tool results inside a completion are masked."""
+    mask = sample.get("completion_mask")
+    if mask is None:
+        return sample["batch"]["input_ids"].shape[1] - sample["start"] - 1
+    return int(mask.sum().item())
+
+
+def _tool_metrics(rollouts):
+    calls = [len(r["tool_calls"]) for r in rollouts]
+    errors = sum(call["error"] for r in rollouts for call in r["tool_calls"])
+    return {
+        "tool_calls_mean": mx.array(sum(calls) / len(calls), dtype=mx.float32),
+        "tool_error_ratio": mx.array(errors / max(sum(calls), 1), dtype=mx.float32),
+    }
+
+
 def prepare_rollout(
-    model, tokenizer, rows, args, reward_funcs, reward_weights, *, sampling_logits=None
+    model,
+    tokenizer,
+    rows,
+    args,
+    reward_funcs,
+    reward_weights,
+    *,
+    sampling_logits=None,
+    tools=None,
 ):
     scores = []
 
@@ -166,24 +305,40 @@ def prepare_rollout(
         scores.append(score)
 
     rows = _cache_frozen_vision(model, rows)
-    completions, texts, indices = generate_grpo(
-        model, tokenizer, rows, args, on_token=record if sampling_logits else None
+    rollouts = generate_rollouts(
+        model,
+        tokenizer,
+        rows,
+        args,
+        on_token=record if sampling_logits else None,
+        tools=tools,
     )
+    indices = [r["index"] for r in rollouts]
+    extra = None
+    if tools is not None:
+        extra = {
+            "completion_messages": [r["messages"] for r in rollouts],
+            "tool_calls": [r["tool_calls"] for r in rollouts],
+        }
     advantages, metrics = calculate_rewards_and_advantages(
         reward_funcs,
         [rows[i]["prompt"] for i in indices],
-        texts,
+        [r["text"] for r in rollouts],
         [rows[i]["answer"] for i in indices],
         # One completion per prompt (PPO) normalizes across the batch instead.
         indices if args.group_size > 1 else [0] * len(indices),
         metadata=[rows[i].get("metadata", {}) for i in indices],
         reward_weights=reward_weights,
         epsilon=args.advantage_epsilon,
+        extra_kwargs=extra,
     )
+    if tools is not None:
+        metrics.update(_tool_metrics(rollouts))
     samples = []
     offset = 0
-    for position, (completion, index) in enumerate(zip(completions, indices)):
-        inputs = rows[index]["inputs"]
+    for position, rollout in enumerate(rollouts):
+        completion = mx.array(rollout["tokens"], dtype=mx.int32)
+        inputs = rows[rollout["index"]]["inputs"]
         prompt = inputs["input_ids"]
         ids = mx.concatenate([prompt, completion])[None, :]
         batch = dict(inputs, input_ids=ids, attention_mask=mx.ones_like(ids))
@@ -194,10 +349,19 @@ def prepare_rollout(
                 "advantage": advantages[position : position + 1],
             }
         )
+        mask = rollout.get("mask")
+        generated = completion.size if mask is None else sum(mask)
+        if mask is not None:
+            samples[-1]["completion_mask"] = mx.array(mask)[None, :]
+            samples[-1]["truncated"] = rollout["truncated"]
         if sampling_logits is not None:
-            end = offset + completion.size
-            samples[-1]["old_logps"] = mx.stack(scores[offset:end])[None, :]
-            offset = end
+            old = mx.stack(scores[offset : offset + generated])
+            if generated != completion.size:
+                # Tool results were not sampled; their scores stay masked.
+                positions = mx.array([i for i, m in enumerate(mask) if m])
+                old = mx.zeros((completion.size,), old.dtype).at[positions].add(old)
+            samples[-1]["old_logps"] = old[None, :]
+            offset += generated
     return {"samples": samples, "reward_metrics": metrics}
 
 
@@ -211,7 +375,16 @@ def make_task(
     reward_funcs=None,
     reward_weights=None,
     sampling_logits=None,
+    tools=None,
+    tool_funcs=None,
 ):
+    """Build the GRPO task; ``tool_funcs`` turns rollouts into tool-use episodes.
+
+    ``tools`` is the OpenAI-style schema list rendered into every prompt by the
+    chat template. ``tool_funcs`` (callables, or ``{name: callable}``) run the
+    calls the model makes; schemas are generated from their docstrings when
+    ``tools`` is omitted. ``tools`` alone only shows tools; nothing is run.
+    """
     if processing_class is None:
         raise ValueError("GRPO requires processing_class for decoding rollouts.")
     tokenizer = getattr(processing_class, "tokenizer", processing_class)
@@ -237,6 +410,19 @@ def make_task(
         raise ValueError("reward_funcs must contain callable reward functions.")
     if reward_weights is not None and len(reward_weights) != len(reward_funcs):
         raise ValueError("reward_weights must match reward_funcs.")
+    tools, tool_funcs = resolve_tools(tools, tool_funcs)
+    environment = None
+    if tool_funcs is not None:
+        environment = ToolEnvironment.from_processor(
+            processing_class,
+            model.config,
+            tool_funcs,
+            tools,
+            parser_name=args.tool_parser,
+            chat_template_kwargs=_get_option(
+                dataset_config or args, "chat_template_kwargs"
+            ),
+        )
 
     blocked = list(_media_logit_bias(model)) if sampling_logits else []
 
@@ -269,10 +455,14 @@ def make_task(
             if args.beta
             else mx.stop_gradient(logps)
         )
+        # Tool results inside a completion were not sampled; never train them.
+        mask = sample.get("completion_mask")
+        if mask is None:
+            mask = mx.ones_like(logps, dtype=mx.bool_)
         loss, metrics = grpo_objective(
             logps,
             ref,
-            mx.ones_like(logps, dtype=mx.bool_),
+            mask,
             sample["advantage"],
             old_logps=sample.get("old_logps"),
             policy_logps=policy_logps,
@@ -284,7 +474,11 @@ def make_task(
             grpo_loss_type=args.grpo_loss_type,
         )
         metrics.update(vlm_batch_metrics(batch, policy))
-        metrics["num_tokens"] = mx.array(logps.size)
+        metrics["num_tokens"] = (
+            mask.sum().astype(mx.int32)
+            if "completion_mask" in sample
+            else mx.array(logps.size)
+        )
         metrics["num_reference_tokens"] = mx.array(
             batch["input_ids"].size - 1 if args.beta else 0
         )
@@ -297,6 +491,11 @@ def make_task(
                 mx.arange(batch["input_ids"].shape[1])[None, :] > start,
                 batch["input_ids"].shape,
             )
+            if "completion_mask" in sample:
+                completion_mask = mx.concatenate(
+                    [completion_mask[:, : start + 1], sample["completion_mask"]],
+                    axis=1,
+                )
             return add_mtp_loss(
                 policy,
                 {**batch, "completion_mask": completion_mask},
@@ -310,24 +509,19 @@ def make_task(
         # Group rewards are fixed before chunking. Match the full objective's
         # denominator exactly for unequal completion lengths (especially BNPO).
         samples = rollout["samples"]
-        total_tokens = sum(
-            sample["batch"]["input_ids"].shape[1] - sample["start"] - 1
-            for sample in samples
-        )
+        token_counts = [_sampled_tokens(sample) for sample in samples]
+        total_tokens = sum(token_counts)
         loss, metrics, gradients = mx.array(0.0), {}, None
         training = policy.training
         try:
             # Qwen's training path provides differentiable recurrence ops.
             policy.train()
-            for sample in samples:
+            for sample, token_count in zip(samples, token_counts):
                 result = compute(policy, sample)
                 if with_grad:
                     (value, info), grad = result
                 else:
                     value, info = result
-                token_count = (
-                    sample["batch"]["input_ids"].shape[1] - sample["start"] - 1
-                )
                 weight = (
                     token_count / total_tokens
                     if args.grpo_loss_type == "bnpo"
@@ -364,8 +558,11 @@ def make_task(
             metrics["average_generated_tokens"] = mx.array(total_tokens / len(samples))
             metrics["hit_max_tokens_ratio"] = mx.array(
                 sum(
-                    s["batch"]["input_ids"].shape[1] - s["start"] - 1
-                    == args.max_completion_length
+                    s.get(
+                        "truncated",
+                        s["batch"]["input_ids"].shape[1] - s["start"] - 1
+                        == args.max_completion_length,
+                    )
                     for s in samples
                 )
                 / len(samples)
@@ -411,6 +608,7 @@ def make_task(
                 reward_funcs,
                 reward_weights,
                 sampling_logits=sampling_logits,
+                tools=environment,
             )
 
     return TrainingTask(
@@ -418,7 +616,11 @@ def make_task(
         batches=batches,
         prepare_dataset=lambda rows: CacheDataset(
             GRPOVisionDataset(
-                rows, model.config, processing_class, config=dataset_config or args
+                rows,
+                model.config,
+                processing_class,
+                config=dataset_config or args,
+                tools=tools,
             ),
             max_size=args.cache_size,
             process=False,

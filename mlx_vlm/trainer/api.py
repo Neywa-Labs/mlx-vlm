@@ -46,7 +46,10 @@ class Trainer:
     Provide ``processing_class`` for VLMs (``task="asr"`` models preprocess
     audio themselves and pick the objective), and a separate frozen
     ``reference_model`` for DPO or GRPO/PPO with KL regularization. GRPO/PPO accept
-    batched ``reward_funcs`` and optional ``reward_weights``. Configure adapters/dtype on the model before
+    batched ``reward_funcs`` and optional ``reward_weights``. For agentic RL,
+    GRPO/PPO also take ``tools`` (OpenAI-style JSON schemas rendered into each
+    prompt) and ``tool_funcs`` (the Python callables that run the model's calls
+    during rollouts). Configure adapters/dtype on the model before
     construction. ``prepared=True`` skips preprocessing for the low-level API.
     A custom ``TrainingTask`` extends this API without editing the engine.
     Training requires an explicit MLX ``optimizer``; configure its learning
@@ -67,6 +70,8 @@ class Trainer:
         reference_model=None,
         reward_funcs=None,
         reward_weights=None,
+        tools=None,
+        tool_funcs=None,
         dataset_config=None,
         prepared=False,
         training_callback=None,
@@ -112,9 +117,16 @@ class Trainer:
             elif reference_model is not None:
                 raise ValueError("reference_model is only used by DPO, GRPO or PPO.")
             if algorithm in {"grpo", "ppo"}:
-                options.update(reward_funcs=reward_funcs, reward_weights=reward_weights)
+                options.update(
+                    reward_funcs=reward_funcs,
+                    reward_weights=reward_weights,
+                    tools=tools,
+                    tool_funcs=tool_funcs,
+                )
             elif reward_funcs is not None or reward_weights is not None:
                 raise ValueError("Reward callbacks are only used by GRPO or PPO.")
+            elif tools is not None or tool_funcs is not None:
+                raise ValueError("Tool rollouts are only used by GRPO or PPO.")
             if task == "vlm" and processing_class is not None:
                 tokenizer = getattr(processing_class, "tokenizer", processing_class)
                 pad_id = getattr(tokenizer, "pad_token_id", None)
