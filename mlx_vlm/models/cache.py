@@ -1902,7 +1902,7 @@ class BatchKVCache(_BaseCache):
 
         # No cache has content so make an empty one
         if max_length == 0:
-            return BatchKVCache([0] * len(caches))
+            return cls([0] * len(caches))
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
@@ -1947,6 +1947,84 @@ class BatchKVCache(_BaseCache):
         if self.keys is None:
             return 0
         return self.keys.nbytes + self.values.nbytes
+
+
+class RaggedKVCache(KVCache):
+    """Use per-row write positions for batched speculative decoding."""
+
+    @classmethod
+    def merge(cls, caches):
+        return RaggedBatchKVCache.merge(caches)
+
+    def prefix_cache_merge(self, rows, prefix_lens):
+        return self.merge(rows)
+
+
+class RaggedBatchKVCache(BatchKVCache):
+    """Roll back a row's cursor without relocating its accepted keys."""
+
+    single_type = RaggedKVCache
+
+    def __init__(self, left_padding):
+        super().__init__(left_padding)
+        self._ragged = False
+
+    def update_and_fetch(self, keys, values):
+        if not self._ragged:
+            return super().update_and_fetch(keys, values)
+        length = keys.shape[2]
+        end = self._idx + length
+        if end > self.keys.shape[2]:
+            capacity = ((end + self.step - 1) // self.step) * self.step
+            pad = [(0, 0), (0, 0), (0, capacity - self.keys.shape[2]), (0, 0)]
+            self.keys, self.values = mx.pad(self.keys, pad), mx.pad(self.values, pad)
+        positions = (self.offset + self.left_padding)[:, None] + mx.arange(length)
+        positions = positions[:, None, :, None]
+        self.keys = mx.put_along_axis(self.keys, positions, keys, axis=2)
+        self.values = mx.put_along_axis(self.values, positions, values, axis=2)
+        self.offset += length
+        self._idx = end
+        return self.keys[..., :end, :], self.values[..., :end, :]
+
+    def make_mask(self, N, **kwargs):
+        if not self._ragged:
+            return super().make_mask(N, **kwargs)
+        rows = (self.offset + self.left_padding)[:, None] + mx.arange(N)
+        columns = mx.arange(self._idx + N)
+        return (
+            (columns <= rows[..., None]) & (columns >= self.left_padding[:, None, None])
+        )[:, None]
+
+    def trim_right(self, padding):
+        self.offset -= mx.array(padding, mx.int32)
+        self._ragged = True
+
+    def extend(self, other):
+        super().extend(other)
+        self._ragged = self._ragged or other._ragged
+
+    def extract(self, idx):
+        result = self.single_type()
+        if idx < 0:
+            idx += self.batch_size
+        if not 0 <= idx < self.batch_size:
+            raise IndexError("BatchKVCache row index out of range")
+        if self.keys is not None:
+            start, length = self.left_padding[idx].item(), self.offset[idx].item()
+            result.keys = mx.contiguous(
+                self.keys[idx : idx + 1, :, start : start + length]
+            )
+            result.values = mx.contiguous(
+                self.values[idx : idx + 1, :, start : start + length]
+            )
+            result.offset = length
+        return result
+
+    @BatchKVCache.state.setter
+    def state(self, value):
+        BatchKVCache.state.fset(self, value)
+        self._ragged = self.keys is not None
+        self._right_padding = None
 
 
 class BatchRotatingKVCache(_BaseCache):
@@ -2164,7 +2242,10 @@ class BatchRotatingKVCache(_BaseCache):
         mask = linds >= rinds
         mask &= linds < rinds + window_size
         in_place = N == 1 and self._lengths is None
-        if (trim_size := self._idx - self.max_size + int(not in_place)) > 0:
+        # A block append first restores chronological order. In a wrapped
+        # ring the write cursor can be near zero even though the ring is full.
+        end = self.keys.shape[2] if self.rotated and not in_place else self._idx
+        if (trim_size := end - self.max_size + int(not in_place)) > 0:
             left_padding = left_padding - trim_size
 
         rotated = in_place and (self.rotated or self._idx >= self.max_size)

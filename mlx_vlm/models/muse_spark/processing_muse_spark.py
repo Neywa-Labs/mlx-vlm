@@ -10,7 +10,7 @@ from transformers.feature_extraction_utils import BatchFeature
 from transformers.processing_utils import ProcessorMixin
 
 from ..base import install_auto_processor_patch, load_chat_template, to_mlx
-from ..muse_glimmer.processing_muse_glimmer import _extract_final_channel
+from ..muse_utils import _extract_final_channel, expand_media, video_replacements
 from .config import ModelConfig
 from .image_processing import IMAGE_PATCH, ImageProcessor, image_tokens
 from .video_processing import MuseSparkVideoProcessor
@@ -160,23 +160,9 @@ class MuseSparkProcessor(ProcessorMixin):
             video_inputs = self.video_processor(
                 videos, video_metadata=video_metadata, fps=fps
             )
-            replacements = []
-            for grid, timestamps in zip(
-                video_inputs["video_grid_thw"], video_inputs.pop("timestamps")
-            ):
-                count = int(grid[1] * grid[2] // self.video_processor.merge_size**2)
-                groups = [
-                    self.video_processor.frame_timestamp_format.format(
-                        timestamp=timestamp
-                    )
-                    + self.video_token * count
-                    for timestamp in timestamps
-                ]
-                replacements.append(
-                    "<|vid_start|>"
-                    + "<|vid_frame_separator|>".join(groups)
-                    + "<|vid_end|>"
-                )
+            replacements = video_replacements(
+                self.video_token, self.video_processor, video_inputs
+            )
             prompts = self._expand(prompts, self.video_token, replacements)
             data.update(video_inputs)
         if audio is not None:
@@ -209,21 +195,7 @@ class MuseSparkProcessor(ProcessorMixin):
             return BatchFeature(data)
         return BatchFeature(data, tensor_type=return_tensors)
 
-    @staticmethod
-    def _expand(prompts, marker, replacements):
-        count = sum(prompt.count(marker) for prompt in prompts)
-        if count != len(replacements):
-            raise ValueError(
-                f"The text has {count} {marker} placeholders for {len(replacements)} inputs."
-            )
-        replacements = iter(replacements)
-        expanded = []
-        for prompt in prompts:
-            parts = prompt.split(marker)
-            expanded.append(
-                parts[0] + "".join(next(replacements) + part for part in parts[1:])
-            )
-        return expanded
+    _expand = staticmethod(expand_media)
 
     def decode(self, *args, **kwargs):
         return self.tokenizer.decode(*args, **kwargs)

@@ -1141,7 +1141,7 @@ def test_qwen3_5_padding_mask_follows_in_place_updates(factory, trigger):
 
 @pytest.mark.parametrize("window", [4, 8, 16])
 @pytest.mark.parametrize("prefix_length", [0, 3, 8, 20])
-@pytest.mark.parametrize("parts", [(3, 1), (1, 1, 1, 1)])
+@pytest.mark.parametrize("parts", [(3, 1), (1, 3), (1, 1, 1, 1)])
 @pytest.mark.parametrize("right_padded", [False, True])
 def test_batch_rotating_masks_match_prefill_and_decode_layouts(
     window, prefix_length, parts, right_padded
@@ -3064,7 +3064,7 @@ def test_consumed_exact_merge_preserves_retained_apc_snapshots(managers):
         same_arrays(result.state, reference.state)
 
 
-@parametrize("kind", ["qsa", "deepseek", "composite", "ring-indexed"])
+@parametrize("kind", ["qsa", "deepseek", "composite", "ring-indexed", "ragged"])
 def test_disk_custom_state(kind, managers, monkeypatch):
     # This checks serialization, not the host-dependent disk admission guard.
     monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
@@ -3087,6 +3087,11 @@ def test_disk_custom_state(kind, managers, monkeypatch):
             (1, 6, 2)
         )
         caches, length = [C.CacheList(rotating, *pools)], 40
+    elif kind == "ragged":
+        caches, length = [
+            sample("RaggedKVCache", 12),
+            sample("RotatingKVCache", 12),
+        ], 12
     elif kind == "composite":
         caches, length = [
             (sample("SimpleKVCache", 12), C.SimpleKVCache()),
