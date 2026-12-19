@@ -5309,6 +5309,101 @@ def test_ernie55_cache_merge_extract_filter_and_reset():
     )
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize(
+    "length,steps", [(16383, 1), (16384, 1), (16387, 1), (16387, 2)]
+)
+def test_qsa_strided_decode_matches_packed(monkeypatch, dtype, length, steps):
+    from mlx_vlm.models.qwen4_exp import qsa_kernel as qsa
+
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("The indexed QSA kernel needs the Metal backend")
+
+    mx.random.seed(42)
+    dim = 64
+    q = mx.random.normal((2, 4, steps, dim)).astype(dtype)
+    # Different head pitches, nonzero offsets, and non-unit token/feature strides.
+    k = mx.random.normal((2, 2, length + 9, dim * 2)).astype(dtype)
+    v = mx.random.normal((2, 2, length * 2, dim)).astype(dtype)
+    k = k[:, :, 1 : length + 1, 1::2]
+    v = v[:, :, 1::2, :]
+    ends = mx.array([[length], [length - 1]]) - mx.arange(steps)[None, :]
+    blocks = mx.broadcast_to(mx.array([1023, 0, -1, 3]), (2, steps, 4))
+    mx.eval(k, v)
+
+    def attend():
+        return dispatch_qsa_attention(
+            q,
+            k,
+            v,
+            blocks,
+            ends,
+            cache=None,
+            scale=dim**-0.5,
+            block_size=4,
+            causal=True,
+            mask=None,
+            allow_sparse_decode=True,
+            mask_factory=lambda: pytest.fail("expected indexed attention"),
+        )
+
+    # Both explicit packing and the default implicit packing in metal_kernel
+    # would silently lose the optimization while still returning correct values.
+    packed = length < 16384 or steps != 1
+    qsa._qsa_sparse_attention_kernel.cache_clear()
+    with (
+        patch.object(mx.fast, "metal_kernel", wraps=mx.fast.metal_kernel) as factory,
+        patch.object(mx, "contiguous", wraps=mx.contiguous) as pack,
+    ):
+        actual = attend()
+        assert factory.call_args.kwargs["ensure_row_contiguous"] == packed
+        for tensor in (k, v):
+            assert any(c.args[0] is tensor for c in pack.call_args_list) == packed
+    monkeypatch.setattr(qsa, "_STRIDED_DECODE_MIN_TOKENS", length + 1)
+    expected = attend()
+    assert mx.array_equal(actual, expected).item()
+
+
+def test_qsa_decode_after_warm_batch_merge():
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("The indexed QSA kernel needs the Metal backend")
+
+    # Appending one token to two APC rows leaves spare capacity between heads.
+    length = 16384
+    rows = []
+    for row in range(2):
+        cache = QSAKVCache()
+        keys = mx.zeros((1, 2, length, 32), mx.float16)
+        values = (
+            keys + mx.array([1 + 2 * row, 2 + 2 * row], mx.float16)[None, :, None, None]
+        )
+        cache.update_and_fetch(keys, values)
+        rows.append([cache])
+    merged, count = warm_exact(rows, [length, length])
+    assert count == length
+    cache = merged[0]
+    new = mx.zeros((2, 2, 1, 32), mx.float16)
+    k, v = cache.update_and_fetch(new, new)
+    result = dispatch_qsa_attention(
+        mx.zeros((2, 4, 1, 32), mx.float16),
+        k,
+        v,
+        mx.full((2, 1, 1), length // 4 - 1, mx.int32),
+        mx.full((2, 1), length + 1, mx.int32),
+        cache=cache,
+        scale=32**-0.5,
+        block_size=4,
+        causal=True,
+        mask=None,
+        allow_sparse_decode=True,
+        mask_factory=lambda: pytest.fail("expected indexed attention"),
+    )
+    # Uniform attention over four prefix values and a zero-valued tail.
+    expected = mx.array([[1, 1, 2, 2], [3, 3, 4, 4]], mx.float32) * 0.8
+    expected = mx.broadcast_to(expected[:, :, None, None], result.shape)
+    assert mx.array_equal(result, expected.astype(mx.float16)).item()
+
+
 @pytest.mark.parametrize(
     "block_size,tail",
     [(4, 3), (33, 32), (64, 0), (64, 32), (64, 33), (64, 40), (64, 63), (129, 128)],
