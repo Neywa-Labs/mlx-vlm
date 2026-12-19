@@ -5070,6 +5070,74 @@ def test_paddleocr_vl_rejects_image_placeholder_mismatch(text, count):
         processor(images=[image, image], text=text)
 
 
+def test_batch_pixel_limits_require_the_native_image_processor():
+    from mlx_vlm.generate import batch_generate
+
+    processor = _make_processor("qwen3_vl")  # Uses a substitute image processor.
+    with pytest.raises(TypeError, match="does not support min_pixels"):
+        batch_generate(
+            Mock(), processor, images=["unused.png"], prompts=["test"], min_pixels=1024
+        )
+
+
+def test_qwen3_vl_batch_pixel_limits_apply_to_each_shape_group():
+    from mlx_vlm.generate import ar
+
+    processor = _make_processor("qwen3_vl")
+    processor.image_processor = m.qwen3.Qwen3VLImageProcessor(min_pixels=1024)
+    processor.tokenizer.special_tokens = {processor.image_token: 100}
+    processor.detokenizer = Mock()
+    images = [Image.new("RGB", (side, side)) for side in (64, 96, 64)]
+    model = MagicMock(config=NS(model_type="qwen3_5"))
+    with (
+        patch.object(ar, "apply_chat_template", return_value=processor.image_token),
+        patch.object(ar, "BatchGenerator") as generator,
+    ):
+        gen = generator.return_value
+        gen.has_work = False
+        gen.insert.side_effect = [[0, 1], [2]]
+        gen.stats.return_value = ar.BatchStats()
+        ar.batch_generate(
+            model, processor, images=images, prompts=["describe"] * 3, max_pixels=1024
+        )
+
+    calls = model.get_input_embeddings.call_args_list
+    assert len(calls) == 2
+    grids = [grid for call in calls for grid in call.kwargs["image_grid_thw"].tolist()]
+    assert grids == [[1, 2, 2]] * 3
+    assert all("max_pixels" not in call.kwargs for call in generator.call_args_list)
+    assert "max_pixels" not in processor.tokenizer.last_kwargs
+
+
+def test_paddleocr_vl_batch_pixel_limits_are_per_call(tiny_paddleocr_vl):
+    from mlx_vlm.generate import batch_generate
+
+    model, processor = tiny_paddleocr_vl
+    images = [Image.new("RGB", (112, 112), color) for color in ("red", "blue")]
+    for options, side in [
+        ({}, 8),
+        ({"max_pixels": 56 * 56}, 4),
+        ({"min_pixels": 168 * 168}, 12),
+        ({"min_pixels": 784, "max_pixels": 84 * 84}, 6),
+        ({"min_pixels": None, "max_pixels": None}, 8),
+        ({}, 8),
+    ]:
+        with patch.object(
+            model, "get_input_embeddings", wraps=model.get_input_embeddings
+        ) as embed:
+            batch_generate(
+                model,
+                processor,
+                images=images,
+                prompts=["OCR:", "OCR:"],
+                max_tokens=1,
+                manage_wired_limit=False,
+                **options,
+            )
+            grid = embed.call_args.kwargs["image_grid_thw"]
+            assert grid.tolist() == [[1, side, side]] * 2
+
+
 def test_paddleocr_vl_image_limits_reach_image_processor():
     # PaddleOCR-VL-1.8's "Spotting:" task needs a larger max_pixels; the
     # processor used to drop these kwargs (and ignored `size`) silently.

@@ -1292,6 +1292,51 @@ def test_batch_generate_rejects_unsupported_audio_batch(mock_model, mock_process
         )
 
 
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"max_pixels": 0}, "max_pixels must be positive"),
+        ({"min_pixels": -1}, "min_pixels must be positive"),
+        ({"min_pixels": 4096, "max_pixels": 1024}, "min_pixels must not exceed"),
+    ],
+)
+def test_batch_generate_rejects_invalid_pixel_limits(
+    mock_model, mock_processor, options, message
+):
+    with pytest.raises(ValueError, match=message):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"],
+            **options,
+        )
+
+
+@pytest.mark.parametrize("media", [{}, {"audios": ["a"]}, {"videos": ["v"]}])
+def test_batch_generate_pixel_limits_require_images(mock_model, mock_processor, media):
+    with pytest.raises(TypeError, match="image-only batch"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"] if media else None,
+            max_pixels=4096,
+            **media,
+        )
+
+
+def test_batch_generate_rejects_unsupported_pixel_limits(mock_model, mock_processor):
+    with pytest.raises(TypeError, match="does not support min_pixels"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"],
+            max_pixels=4096,
+        )
+
+
 class TestBatchGenerate:
     """Tests for the batch_generate function."""
 

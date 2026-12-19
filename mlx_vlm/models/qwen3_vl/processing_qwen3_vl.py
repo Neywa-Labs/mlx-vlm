@@ -789,6 +789,7 @@ def _qwen_vl_video_kwargs(pretrained_model_name_or_path, default_patch_size: int
 
 
 class Qwen3VLProcessor(ProcessorMixin):
+    batch_pixel_limit_processor = Qwen3VLImageProcessor
     attributes = ["image_processor", "tokenizer", "video_processor"]
     valid_kwargs = ["chat_template"]
     image_processor_class = "AutoImageProcessor"

@@ -35,6 +35,16 @@ DEFAULT_DIFFUSION_MAX_DENOISING_STEPS = 48
 generation_stream = _generation_stream.generation_stream
 
 
+def validate_pixel_limits(min_pixels: int | None, max_pixels: int | None) -> None:
+    """Check explicit image bounds without changing processor defaults."""
+    if min_pixels is not None and min_pixels <= 0:
+        raise ValueError("min_pixels must be positive")
+    if max_pixels is not None and max_pixels <= 0:
+        raise ValueError("max_pixels must be positive")
+    if min_pixels is not None and max_pixels is not None and min_pixels > max_pixels:
+        raise ValueError("min_pixels must not exceed max_pixels")
+
+
 class DiffusionRNG:
     """Request-owned PRNG keys using the same split order as MLX's global RNG."""
 

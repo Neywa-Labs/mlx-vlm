@@ -46,6 +46,8 @@ class GenerateKwargs(TypedDict, total=False):
     input_ids: mx.array
     pixel_values: Any
     mask: Any
+    min_pixels: int | None
+    max_pixels: int | None
     resize_shape: tuple[int, int] | None
     eos_tokens: list[int] | list[str] | None
     stopping_criteria: Any

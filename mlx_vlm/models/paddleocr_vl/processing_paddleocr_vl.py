@@ -224,6 +224,7 @@ class ImageProcessor(BaseImageProcessor):
 
 
 class PaddleOCRVLProcessor(ProcessorMixin):
+    batch_pixel_limit_processor = ImageProcessor
     attributes = ["image_processor", "tokenizer"]
     valid_kwargs = ["chat_template"]
     image_processor_class = "AutoImageProcessor"

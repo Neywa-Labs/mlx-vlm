@@ -88,6 +88,27 @@ Increase `max_tokens` for longer answers. This batches the inputs to one functio
 call; the server's [continuous batching](https://github.com/Blaizzy/mlx-vlm#continuous-batching)
 handles requests arriving over time.
 
+### Per-image pixel limits
+
+For image batches using the native PaddleOCR-VL or Qwen3-VL processors
+(including Qwen3.5), pass `min_pixels` or `max_pixels` to control the pixel
+area of each image during preprocessing. The same limits apply to every image
+in the call. Later calls without overrides use the processor's defaults.
+Use positive values, with `min_pixels <= max_pixels` when specifying both.
+Choose bounds that accommodate the processor's patch size and spatial merging.
+
+For example, use the original images and prompts from the example above
+with Qwen3.5 and limit each image to 262,144 pixels.
+
+```python
+model, processor = load("mlx-community/Qwen3.5-4B-MLX-4bit")
+response = batch_generate(
+    model, processor, images=image_paths, prompts=prompts,
+    max_pixels=262144, max_tokens=1,  # Only measure the input token count.
+)
+print(response.stats.prompt_tokens)
+```
+
 ## Streaming tool calls
 
 With `stream: true`, Chat Completions sends argument fragments in

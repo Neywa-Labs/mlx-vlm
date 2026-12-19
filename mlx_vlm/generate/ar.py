@@ -56,6 +56,7 @@ from .common import (
     generation_stream,
     maybe_quantize_kv_cache,
     resolve_sampling_defaults,
+    validate_pixel_limits,
     wired_limit,
 )
 from .types import GenerateKwargs, ProcessorLike, Unpack
@@ -3788,6 +3789,9 @@ def batch_generate(
        group_by_shape (bool): If ``True``, group same-shaped images for efficient
           batch processing.
        track_image_sizes (bool): If ``True``, track and return original image sizes.
+       min_pixels, max_pixels (int): Optional pixel area bounds per image for
+          this call with native PaddleOCR-VL or Qwen3-VL processors. Both
+          bounds must be positive and min_pixels must not exceed max_pixels.
        kwargs: The remaining options get passed to :obj:`BatchGenerator`.
           See :obj:`BatchGenerator` for more details.
 
@@ -3797,6 +3801,21 @@ def batch_generate(
     from PIL import Image
 
     from ..utils import process_image
+
+    min_pixels = kwargs.get("min_pixels")
+    max_pixels = kwargs.get("max_pixels")
+    if min_pixels is not None or max_pixels is not None:
+        validate_pixel_limits(min_pixels, max_pixels)
+        if not images or audios is not None or videos is not None:
+            raise TypeError("min_pixels and max_pixels require an image-only batch")
+        # A **kwargs processor can pass unknown options to its tokenizer.
+        # Only use explicitly declared pairs, including for custom subclasses.
+        expected = vars(type(processor)).get("batch_pixel_limit_processor")
+        if expected is not type(getattr(processor, "image_processor", None)):
+            raise TypeError(
+                f"{type(processor).__name__} does not support min_pixels or "
+                "max_pixels with this image processor in batch_generate"
+            )
 
     processor.detokenizer.reset()
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
@@ -4026,6 +4045,12 @@ def _generate_batch(
     }
     fps = video_sampling_kwargs.setdefault("fps", 1)
 
+    image_limits = {}
+    for key in ("min_pixels", "max_pixels"):
+        value = kwargs.pop(key, None)
+        if images is not None and value is not None:
+            image_limits[key] = value
+
     num_images_list = [
         1 if i < (len(images) if images is not None else 0) else 0
         for i in range(len(prompts))
@@ -4063,6 +4088,7 @@ def _generate_batch(
         resize_shape=resize_shape,
         add_special_tokens=add_special_tokens,
         **video_sampling_kwargs,
+        **image_limits,
         pad_to_uniform_size=False,  # Since images are pre-grouped by shape, they're already uniform size
     )
     input_ids = inputs.get("input_ids", None)
