@@ -99,8 +99,12 @@ def _xml_call(text, tools, module):
         value = body if end < 0 else body[:end]
         value = value.removeprefix("\n").removesuffix("\n")
         if end < 0:
-            # Keep possible closing-tag fragments out of string values.
-            value = _without_marker_tail(value, "</parameter>").removesuffix("\n")
+            # Keep possible closing tags out of string values. The model may
+            # close the function without closing its last parameter.
+            value = value.partition("</function>")[0]
+            for tag in ("</parameter>", "</function>"):
+                value = _without_marker_tail(value, tag)
+            value = value.removesuffix("\n")
             if properties.get(key, {}).get(
                 "type"
             ) in module._string_types and not "null".startswith(value.lower()):
