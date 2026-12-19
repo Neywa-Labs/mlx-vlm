@@ -1217,6 +1217,36 @@ class TestContinuation:
         finally:
             continuation.ACTIVE.reset(token)
 
+    def test_open_message_keeps_generation_prompt_history_omits(self):
+        # Gemma 4 opens an empty thought channel in the generation prompt but
+        # renders a past model turn without it.
+        def template(processor, config, messages, add_generation_prompt, **kwargs):
+            text = "".join(
+                f"<|turn>{m['role'].replace('assistant', 'model')}\n"
+                f"{m['content']}<turn|>\n"
+                for m in messages
+            )
+            if add_generation_prompt:
+                text += "<|turn>model\n<|channel>thought\n<channel|>"
+            return text
+
+        asked = [{"role": "user", "content": "Describe the sea."}]
+        cut = "The sea is wide"
+        record = continuation.Generation(
+            {"continue_final_message": True}, "tenant", "/chat/completions"
+        )
+        state = continuation.StreamState(record)
+        token = continuation.ACTIVE.set(state)
+        try:
+            head = continuation.render_prompt(
+                template, None, None, asked + [{"role": "assistant", "content": cut}]
+            )
+            prompt, *_ = continuation.prepare_generation(head, None, None, Args(), None)
+        finally:
+            continuation.ACTIVE.reset(token)
+        turn = template(None, None, asked, add_generation_prompt=True)
+        assert prompt == turn + cut
+
     @pytest.mark.parametrize(
         "failure",
         ["missing", "tenant", "endpoint", "expired", "evicted", "cursor", "offset"],
