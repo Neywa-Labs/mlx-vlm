@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import math
 from bisect import bisect_right
-from dataclasses import replace
 from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -12,14 +11,7 @@ import mlx.nn as nn
 
 from ...speculative.cache_state import start_speculative_cache
 from ..base import LanguageModelOutput
-from ..cache import (
-    ArraysCache,
-    BatchKVCache,
-    KVCache,
-    QuantizedKVCache,
-    _kv_memory_profile,
-    dynamic_roll,
-)
+from ..cache import ArraysCache, BatchKVCache, KVCache, QuantizedKVCache, dynamic_roll
 from ..quantized_verifier import (
     singleton_quantized_linear,
     supports_optimized_affine_head,
@@ -38,6 +30,7 @@ from ..qwen3_5.language import (
 from ..qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
 from ..qwen3_5_moe.language import Qwen3_5MoeSparseMoeBlock
 from .config import ModelConfig, TextConfig
+from .qsa_cache import _QSAIndexCache
 from .qsa_kernel import dispatch_qsa_attention
 
 
@@ -51,49 +44,8 @@ def _row_invariant_quantized_projection(linear, x: mx.array) -> mx.array:
     return linear(x)
 
 
-def _append_indexer_positions(
-    cached: Optional[mx.array], position_ids: mx.array
-) -> mx.array:
-    if cached is None:
-        return position_ids
-    if cached.ndim == 3 and position_ids.ndim == 2:
-        position_ids = mx.broadcast_to(
-            position_ids[None],
-            (cached.shape[0], *position_ids.shape),
-        )
-    elif cached.ndim == 2 and position_ids.ndim == 3:
-        cached = mx.broadcast_to(cached[None], (position_ids.shape[0], *cached.shape))
-    elif cached.ndim != position_ids.ndim:
-        raise ValueError(
-            "QSA position IDs must be 2-D text positions or 3-D MRoPE positions, "
-            f"got cached={cached.shape} and current={position_ids.shape}."
-        )
-    return mx.concatenate([cached, position_ids], axis=-1)
-
-
-def _qsa_memory_profile(c, token_count):
-    profile = _kv_memory_profile(getattr(c, "kv_cache", c), token_count)
-    length = 0 if c.index_keys is None else c.index_keys.shape[1]
-    index_bytes = 0
-    if length:
-        key_bytes = c.index_keys.nbytes / length
-        position_bytes = c.index_position_ids.nbytes / length
-        # Until the compression ratio is known, allow one summary per key.
-        block_bytes = key_bytes / (c.index_block_ratio or 1)
-        index_bytes = key_bytes + position_bytes + block_bytes
-    return replace(
-        profile,
-        source_bytes=c.nbytes,
-        fixed_bytes=math.ceil((profile.step - 1) * profile.bytes_per_token),
-        bytes_per_token=profile.bytes_per_token + index_bytes,
-        step=1,
-    )
-
-
-class QSAKVCache(KVCache):
+class QSAKVCache(_QSAIndexCache, KVCache):
     """KV cache with the raw indexer keys and multimodal positions used by QSA."""
-
-    memory_profile = _qsa_memory_profile
 
     # Hybrid/TurboQuant caches do not currently expose a way to carry the
     # indexer's unprojected keys. Uniform quantization uses the specialized
@@ -106,17 +58,6 @@ class QSAKVCache(KVCache):
         self.index_position_ids = None
         self.index_block_keys = None
         self.index_block_ratio = None
-
-    def update_indexer(self, keys: mx.array, position_ids: mx.array):
-        if self.index_keys is None:
-            self.index_keys = keys
-            self.index_position_ids = position_ids
-        else:
-            self.index_keys = mx.concatenate([self.index_keys, keys], axis=1)
-            self.index_position_ids = _append_indexer_positions(
-                self.index_position_ids, position_ids
-            )
-        return self.index_keys, self.index_position_ids
 
     @property
     def state(self):
@@ -162,9 +103,7 @@ class QSAKVCache(KVCache):
     def trim(self, n):
         n = min(self.offset, n)
         super().trim(n)
-        if self.index_keys is not None:
-            self.index_keys = self.index_keys[:, : self.offset]
-            self.index_position_ids = self.index_position_ids[..., : self.offset]
+        self._trim_indexer(self.offset)
         self.clear_index_blocks()
         return n
 
@@ -174,7 +113,7 @@ class QSAKVCache(KVCache):
             cache.keys = mx.contiguous(self.keys[idx : idx + 1])
             cache.values = mx.contiguous(self.values[idx : idx + 1])
             cache.offset = self.offset
-        if self.index_keys is not None:
+        if self._index_keys is not None:
             cache.index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
             if self.index_position_ids.ndim == 3:
                 cache.index_position_ids = mx.contiguous(
@@ -193,7 +132,7 @@ class QSAKVCache(KVCache):
         if self.keys is not None:
             self.keys = self.keys[batch_indices]
             self.values = self.values[batch_indices]
-        if self.index_keys is not None:
+        if self._index_keys is not None:
             self.index_keys = self.index_keys[batch_indices]
             if self.index_position_ids.ndim == 3:
                 self.index_position_ids = self.index_position_ids[:, batch_indices]
@@ -226,7 +165,7 @@ class QSAKVCache(KVCache):
                 mx.array([self.offset], dtype=mx.int32),
                 padding.astype(mx.int32),
             )
-        if self.index_keys is not None:
+        if self._index_keys is not None:
             index_keys = self.index_keys[:, : self.offset]
             positions = self.index_position_ids[..., : self.offset]
             if pad:
@@ -241,7 +180,6 @@ class QSAKVCache(KVCache):
                 )
             batch.index_keys = index_keys
             batch.index_position_ids = positions
-            batch.index_offset = index_keys.shape[1]
         if pad == 0 and self.index_block_keys is not None:
             batch.index_block_keys = self.index_block_keys
             batch.index_block_ratio = self.index_block_ratio
@@ -269,24 +207,22 @@ class QSAKVCache(KVCache):
     @property
     def nbytes(self):
         size = super().nbytes
-        if self.index_keys is not None:
-            size += self.index_keys.nbytes + self.index_position_ids.nbytes
+        if self._index_keys is not None:
+            size += self._index_keys.nbytes + self.index_position_ids.nbytes
         if self.index_block_keys is not None:
             size += self.index_block_keys.nbytes
         return size
 
 
-class BatchQSAKVCache:
+class BatchQSAKVCache(_QSAIndexCache):
     """Batch KV cache that keeps QSA keys and text/MRoPE positions aligned."""
 
-    memory_profile = _qsa_memory_profile
     step = BatchKVCache.step
 
     def __init__(self, left_padding):
         self.kv_cache = BatchKVCache(left_padding)
         self.index_keys = None
         self.index_position_ids = None
-        self.index_offset = 0
         self.index_block_keys = None
         self.index_block_ratio = None
 
@@ -317,19 +253,9 @@ class BatchQSAKVCache:
     def update_and_fetch(self, keys, values):
         return self.kv_cache.update_and_fetch(keys, values)
 
-    def update_indexer(self, keys: mx.array, position_ids: mx.array):
-        if self.index_keys is None:
-            self.index_keys = keys
-            self.index_position_ids = position_ids
-        else:
-            self.index_keys = mx.concatenate(
-                [self.index_keys[:, : self.index_offset], keys], axis=1
-            )
-            self.index_position_ids = _append_indexer_positions(
-                self.index_position_ids[..., : self.index_offset], position_ids
-            )
-        self.index_offset = self.index_keys.shape[1]
-        return self.index_keys, self.index_position_ids
+    @property
+    def index_offset(self):
+        return self._index_length
 
     def prepare(self, **kwargs):
         right_padding = kwargs.get("right_padding")
@@ -361,7 +287,7 @@ class BatchQSAKVCache:
         self.kv_cache.filter(batch_indices)
         trimmed = previous_length - self.kv_cache._idx
         self.clear_index_blocks()
-        if self.index_keys is None:
+        if self._index_keys is None:
             return
         self.index_keys = self.index_keys[batch_indices]
         if self.index_position_ids.ndim == 3:
@@ -371,7 +297,6 @@ class BatchQSAKVCache:
         if trimmed > 0:
             self.index_keys = self.index_keys[:, trimmed:]
             self.index_position_ids = self.index_position_ids[..., trimmed:]
-            self.index_offset -= trimmed
 
     @staticmethod
     def _promote_positions(positions, sample_positions):
@@ -451,7 +376,6 @@ class BatchQSAKVCache:
             self.index_position_ids = mx.concatenate(
                 [left[1], right[1]], axis=position_axis
             )
-            self.index_offset = target
 
     def extract(self, idx):
         cache = QSAKVCache()
@@ -462,7 +386,7 @@ class BatchQSAKVCache:
                 base.values,
                 base.offset,
             )
-        if self.index_keys is not None:
+        if self._index_keys is not None:
             padding = int(self.left_padding[idx].item())
             cache.index_keys = mx.contiguous(
                 self.index_keys[idx : idx + 1, padding : self.index_offset]
@@ -521,7 +445,6 @@ class BatchQSAKVCache:
         out.index_position_ids = mx.concatenate(
             [row[1] for row in rows], axis=position_axis
         )
-        out.index_offset = target
         summaries = [cache.index_block_keys for cache in caches]
         ratios = [cache.index_block_ratio for cache in caches]
         if (
@@ -545,7 +468,7 @@ class BatchQSAKVCache:
 
     def trim(self, n):
         trimmed = self.kv_cache.trim(n)
-        self.index_offset = max(0, self.index_offset - trimmed)
+        self._trim_indexer(max(0, self.index_offset - trimmed))
         self.clear_index_blocks()
         return trimmed
 
@@ -558,16 +481,8 @@ class BatchQSAKVCache:
         )
         return (
             kv_state,
-            (
-                None
-                if self.index_keys is None
-                else self.index_keys[:, : self.index_offset]
-            ),
-            (
-                None
-                if self.index_position_ids is None
-                else self.index_position_ids[..., : self.index_offset]
-            ),
+            self.index_keys,
+            self.index_position_ids,
             self.index_block_keys,
             self.index_block_ratio,
         )
@@ -597,7 +512,6 @@ class BatchQSAKVCache:
                 self.kv_cache.offset = kv_state[2]
         else:
             self.kv_cache.state = kv_state
-        self.index_offset = 0 if self.index_keys is None else self.index_keys.shape[1]
 
     @classmethod
     def from_state(cls, state, meta_state):
@@ -618,17 +532,16 @@ class BatchQSAKVCache:
     @property
     def nbytes(self):
         extra = 0
-        if self.index_keys is not None:
-            extra = self.index_keys.nbytes + self.index_position_ids.nbytes
+        if self._index_keys is not None:
+            extra = self._index_keys.nbytes + self.index_position_ids.nbytes
         if self.index_block_keys is not None:
             extra += self.index_block_keys.nbytes
         return self.kv_cache.nbytes + extra
 
 
-class QSAQuantizedKVCache(QuantizedKVCache):
+class QSAQuantizedKVCache(_QSAIndexCache, QuantizedKVCache):
     """Uniformly quantized QSA cache that retains float indexer state."""
 
-    memory_profile = _qsa_memory_profile
     preserve_auxiliary_kv_state = True
 
     def __init__(self, group_size: int = 64, bits: int = 8):
@@ -637,17 +550,6 @@ class QSAQuantizedKVCache(QuantizedKVCache):
         self.index_position_ids = None
         self.index_block_keys = None
         self.index_block_ratio = None
-
-    def update_indexer(self, keys: mx.array, position_ids: mx.array):
-        if self.index_keys is None:
-            self.index_keys = keys
-            self.index_position_ids = position_ids
-        else:
-            self.index_keys = mx.concatenate([self.index_keys, keys], axis=1)
-            self.index_position_ids = _append_indexer_positions(
-                self.index_position_ids, position_ids
-            )
-        return self.index_keys, self.index_position_ids
 
     @property
     def state(self):
@@ -688,9 +590,7 @@ class QSAQuantizedKVCache(QuantizedKVCache):
     def trim(self, n):
         n = min(self.offset, n)
         super().trim(n)
-        if self.index_keys is not None:
-            self.index_keys = self.index_keys[:, : self.offset]
-            self.index_position_ids = self.index_position_ids[..., : self.offset]
+        self._trim_indexer(self.offset)
         self.clear_index_blocks()
         return n
 
@@ -700,7 +600,7 @@ class QSAQuantizedKVCache(QuantizedKVCache):
             cache.keys = tuple(mx.contiguous(x[idx : idx + 1]) for x in self.keys)
             cache.values = tuple(mx.contiguous(x[idx : idx + 1]) for x in self.values)
             cache.offset = self.offset
-        if self.index_keys is not None:
+        if self._index_keys is not None:
             cache.index_keys = mx.contiguous(self.index_keys[idx : idx + 1])
             if self.index_position_ids.ndim == 3:
                 cache.index_position_ids = mx.contiguous(
@@ -719,7 +619,7 @@ class QSAQuantizedKVCache(QuantizedKVCache):
         if self.keys is not None:
             self.keys = tuple(x[batch_indices] for x in self.keys)
             self.values = tuple(x[batch_indices] for x in self.values)
-        if self.index_keys is not None:
+        if self._index_keys is not None:
             self.index_keys = self.index_keys[batch_indices]
             if self.index_position_ids.ndim == 3:
                 self.index_position_ids = self.index_position_ids[:, batch_indices]
@@ -731,8 +631,8 @@ class QSAQuantizedKVCache(QuantizedKVCache):
     @property
     def nbytes(self):
         size = 0 if self.keys is None else super().nbytes
-        if self.index_keys is not None:
-            size += self.index_keys.nbytes + self.index_position_ids.nbytes
+        if self._index_keys is not None:
+            size += self._index_keys.nbytes + self.index_position_ids.nbytes
         if self.index_block_keys is not None:
             size += self.index_block_keys.nbytes
         return size
