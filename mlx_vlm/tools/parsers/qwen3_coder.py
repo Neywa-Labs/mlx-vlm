@@ -40,6 +40,20 @@ def _get_arguments_config(func_name: str, tools: Optional[Any]) -> dict:
 def _convert_param_value(param_value: str, param_name: str, param_config: dict) -> Any:
     """Convert parameter value based on its type in the schema."""
     param = param_config.get(param_name)
+    if isinstance(param, dict) and isinstance(param.get("type"), list):
+        # Union type, e.g. ["string", "null"] from Optional[str]: a union that
+        # admits a string keeps the text, "null" is None when null is admitted,
+        # anything else converts with the first non-null type.
+        types = [t.strip().lower() for t in param["type"] if isinstance(t, str)]
+        if param_value.lower() == "null" and "null" in types:
+            return None
+        if any(t in _string_types for t in types):
+            return param_value
+        rest = [t for t in types if t != "null"]
+        single = {k: v for k, v in param.items() if k != "type"}
+        if rest:
+            single["type"] = rest[0]
+        return _convert_param_value(param_value, param_name, {param_name: single})
     if (
         isinstance(param, dict)
         and isinstance(param.get("type"), str)

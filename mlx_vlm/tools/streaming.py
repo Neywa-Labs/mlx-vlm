@@ -101,9 +101,18 @@ def _xml_call(text, tools, module):
         if end < 0:
             # Keep possible closing-tag fragments out of string values.
             value = _without_marker_tail(value, "</parameter>").removesuffix("\n")
-            if properties.get(key, {}).get(
-                "type"
-            ) in module._string_types and not "null".startswith(value.lower()):
+            # A union type such as ["string", "null"] streams as a string.
+            param_type = properties.get(key)
+            param_type = (
+                param_type.get("type") if isinstance(param_type, dict) else None
+            )
+            if not isinstance(param_type, list):
+                param_type = [param_type]
+            is_string = any(
+                isinstance(t, str) and t.strip().lower() in module._string_types
+                for t in param_type
+            )
+            if is_string and not "null".startswith(value.lower()):
                 prefix = json.dumps(arguments, ensure_ascii=False)[:-1]
                 separator = ", " if arguments else ""
                 return [
