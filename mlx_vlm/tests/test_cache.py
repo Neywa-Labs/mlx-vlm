@@ -5369,6 +5369,48 @@ def test_qsa_indexed_kernel_attends_the_whole_incomplete_tail(block_size, tail, 
     )
 
 
+@pytest.mark.parametrize("invariant", [True, False])
+def test_qwen4_left_padded_decode_keeps_sparse_selection(invariant):
+    arch = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+    fields = copy.deepcopy(model_case("qwen4_exp")["config"]["text_config"])
+    fields.update(indexer_budget=8, indexer_compress_ratio=4)
+    config = build_config(
+        importlib.import_module("mlx_vlm.models.qwen4_exp"), fields, "TextConfig"
+    )
+    mx.random.seed(17)
+    attention = arch.Qwen4ExpAttention(config)
+    attention.eval()
+    forward = arch.Qwen4ExpBatchInvariantForward()
+
+    def prefill(length, seed):
+        cache = QSAKVCache()
+        x = mx.random.normal((1, length, config.hidden_size), key=mx.random.key(seed))
+        attention(x, mask="causal", cache=cache)
+        return cache
+
+    def decode(x, cache):
+        mask = arch._create_qwen4_exp_attention_mask(x, cache)
+        if invariant:
+            return forward._qsa_attention(attention, x, cache, None, mask)
+        return attention(x, mask=mask, cache=cache)
+
+    # The first row is past the sparse budget, the second one is within it.
+    lengths = (24, 5)
+    steps = mx.random.normal((3, 2, 1, config.hidden_size), key=mx.random.key(9))
+    alone = []
+    for row, length in enumerate(lengths):
+        cache = prefill(length, row)
+        alone.append([decode(step[row : row + 1], cache) for step in steps])
+    batch = BatchQSAKVCache.merge([prefill(n, row) for row, n in enumerate(lengths)])
+    assert batch.left_padding.tolist() == [0, 19]
+    for index, step in enumerate(steps):
+        output = decode(step, batch)
+        for row in range(2):
+            assert mx.allclose(
+                output[row : row + 1], alone[row][index], rtol=1e-4, atol=1e-5
+            ).item()
+
+
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
 @pytest.mark.parametrize("original_format", [False, True])
 def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoint):
