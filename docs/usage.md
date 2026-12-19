@@ -399,7 +399,8 @@ corrections across repeated compaction, cold/warm APC, cache reset, server resta
 and client-authored summaries through Chat Completions and Messages. Each case
 starts a fresh server and keeps its log in pytest's temporary directory. The
 small synthetic recall task is a regression check, not a general summary-quality
-benchmark. Without the model environment variable, only the real-inference cases
+benchmark. The ORCHID replay and the port-correction case print a before/after
+fact table. Without the model environment variable, only the real-inference cases
 are skipped; the ordinary compaction protocol tests still run.
 
 ## MoE Offloading

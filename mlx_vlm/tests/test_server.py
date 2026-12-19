@@ -4645,8 +4645,97 @@ def _real_compact(client, items):
     )
 
 
+def _recall_facts(port="7319"):
+    return ("ORCHID", port, "secrets.env")
+
+
+def _recall_snapshot(text, tokens, facts):
+    return {
+        "tokens": tokens,
+        "found": tuple(fact for fact in facts if fact in (text or "")),
+    }
+
+
+def _recall_report(case, before, after, facts):
+    return {
+        "case": case,
+        "facts": facts,
+        "before_tokens": before["tokens"],
+        "after_tokens": after["tokens"],
+        "before_found": before["found"],
+        "after_found": after["found"],
+        "matches": all(fact in after["found"] for fact in before["found"]),
+    }
+
+
+def _format_recall_report(report):
+    def cells(found):
+        return ", ".join(
+            fact if fact in found else f"missing:{fact}" for fact in report["facts"]
+        )
+
+    return "\n".join(
+        (
+            "| case | when | tokens | facts | matches before |",
+            "| --- | --- | ---: | --- | --- |",
+            (
+                f"| {report['case']} | before | {report['before_tokens']} | "
+                f"{cells(report['before_found'])} | |"
+            ),
+            (
+                f"| {report['case']} | after | {report['after_tokens']} | "
+                f"{cells(report['after_found'])} | {report['matches']} |"
+            ),
+        )
+    )
+
+
+def _print_recall_report(
+    case, before_text, before_tokens, after_text, after_tokens, port="7319"
+):
+    facts = _recall_facts(port)
+    print(
+        _format_recall_report(
+            _recall_report(
+                case,
+                _recall_snapshot(before_text, before_tokens, facts),
+                _recall_snapshot(after_text, after_tokens, facts),
+                facts,
+            )
+        ),
+        flush=True,
+    )
+
+
 def _assert_recalled(text, port="7319"):
-    assert all(fact in text for fact in ("ORCHID", port, "secrets.env")), text
+    assert all(fact in text for fact in _recall_facts(port)), text
+
+
+def test_compaction_recall_report_records_a_dropped_fact():
+    facts = ("ORCHID", "7319", "secrets.env")
+    before = _recall_snapshot("ORCHID 7319 secrets.env", 100, facts)
+    after = _recall_snapshot("ORCHID secrets.env", 40, facts)
+    report = _recall_report("orchid", before, after, facts)
+
+    assert report["matches"] is False
+    assert report["before_found"] == facts
+    assert report["after_found"] == ("ORCHID", "secrets.env")
+    assert report["before_tokens"] == 100
+    assert report["after_tokens"] == 40
+    table = _format_recall_report(report)
+    assert "missing:7319" in table
+    assert "| orchid | before | 100 |" in table
+    assert "| orchid | after | 40 |" in table
+
+
+def test_compaction_recall_report_matches_when_after_keeps_before_facts():
+    facts = ("ORCHID", "8421", "secrets.env")
+    before = _recall_snapshot("ORCHID and secrets.env", 80, facts)
+    after = _recall_snapshot("ORCHID 8421 secrets.env", 30, facts)
+    report = _recall_report("port-correction", before, after, facts)
+
+    assert report["matches"] is True
+    assert "8421" in _format_recall_report(report)
 
 
 class TestCompaction:
@@ -6448,9 +6537,15 @@ class TestCompaction:
                         for _ in range(240):
                             assert process.poll() is None, log_path.read_text()
                             try:
-                                if client.get("/health", timeout=1).is_success:
+                                health = client.get("/health", timeout=1)
+                                body = health.json() if health.is_success else {}
+                                # /health returns 200 while startup preload is
+                                # still running. The first POST then returns 503.
+                                if body.get("model_ready") and not body.get(
+                                    "preload_in_progress"
+                                ):
                                     break
-                            except httpx2.TransportError:
+                            except (httpx2.TransportError, ValueError):
                                 pass
                             time.sleep(0.25)
                         else:
@@ -6562,6 +6657,13 @@ class TestCompaction:
         after = _real_post(client, "/v1/responses/input_tokens", input=output)
         assert after["input_tokens"] < before["input_tokens"] * 0.6
         cold = _real_answer(client, output)
+        _print_recall_report(
+            "orchid",
+            baseline["output_text"],
+            before["input_tokens"],
+            cold["output_text"],
+            after["input_tokens"],
+        )
         warm = _real_answer(client, output)
         assert (
             warm["usage"]["input_tokens_details"]["cached_tokens"]
@@ -6653,6 +6755,10 @@ class TestCompaction:
             ),
             real_history[-1],
         ]
+        before_count = _real_post(
+            real_client, "/v1/responses/input_tokens", input=corrected
+        )
+        before_answer = _real_answer(real_client, corrected)
         again = _real_post(
             real_client,
             "/v1/responses/compact",
@@ -6660,9 +6766,19 @@ class TestCompaction:
             keep_tokens=0,
             max_output_tokens=768,
         )
-        _assert_recalled(
-            _real_answer(real_client, again["output"])["output_text"], port="8421"
+        after_count = _real_post(
+            real_client, "/v1/responses/input_tokens", input=again["output"]
         )
+        after_answer = _real_answer(real_client, again["output"])
+        _print_recall_report(
+            "port-correction",
+            before_answer["output_text"],
+            before_count["input_tokens"],
+            after_answer["output_text"],
+            after_count["input_tokens"],
+            port="8421",
+        )
+        _assert_recalled(after_answer["output_text"], port="8421")
 
     @pytest.mark.parametrize("api", ["chat", "messages"])
     def test_real_client_summary_cache(self, real_client, real_history, api):
