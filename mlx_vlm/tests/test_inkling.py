@@ -1,7 +1,10 @@
 """Kernel parity and fallback tests for Inkling and Inkling 2."""
 
+from functools import partial
+
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 import pytest
 
 import mlx_vlm.models.inkling.language as lang
@@ -560,3 +563,198 @@ def test_grouped_experts_only_run_for_multitoken_inference(
     model.train(train)
     x = mx.zeros((1, length, 64))
     mx.eval(model(x, speculative_verify=verify))
+
+
+def _requires_metal():
+    if not mx.metal.is_available() or mx.default_device() != mx.gpu:
+        pytest.skip("Requires Metal")
+
+
+def _strided(shape, dtype, seed, scale=1.0):
+    # Every other column, so kernels see non-contiguous inputs.
+    wide = (*shape[:-1], 2 * shape[-1])
+    return (scale * mx.random.normal(wide, key=mx.random.key(seed))).astype(dtype)[
+        ..., ::2
+    ]
+
+
+def _softmax_mix_reference(states, query, normalize_keys, normalize_values):
+    s = np.stack([np.array(v.astype(mx.float32)) for v in states], -2)
+    s = s.astype(np.float64)
+    q = np.array(query.astype(mx.float32)).reshape(-1, s.shape[-1]).astype(np.float64)
+    normalized = s / np.sqrt(np.mean(s**2, -1, keepdims=True) + 1e-6)
+    keys = normalized if normalize_keys else s
+    scores = q @ np.swapaxes(keys, -1, -2) / np.sqrt(s.shape[-1])
+    weights = np.exp(scores - scores.max(-1, keepdims=True))
+    weights /= weights.sum(-1, keepdims=True)
+    return weights @ (normalized if normalize_values else s)
+
+
+@pytest.mark.parametrize(
+    "rows,width,rank,dtype",
+    [
+        ((1, 1), 2304, 64, mx.float32),
+        ((4, 1), 2304, 64, mx.float32),
+        ((1, 8), 192, 8, mx.bfloat16),
+        ((2, 3), 64, 16, mx.float32),
+    ],
+)
+def test_inkling2_message_controller_kernel_matches_mlx(rows, width, rank, dtype):
+    from mlx_vlm.models.inkling2.kernels import message_controller
+
+    _requires_metal()
+
+    # Normalized +-2^t rows round to +-1 in BF16, and small integer multiples of
+    # 2^-9 sum exactly in FP32, so the BF16 down projection cannot depend on
+    # accumulation order and the result must match MLX tightly.
+    def signs(shape, seed, scale):
+        wide = (*shape[:-1], 2 * shape[-1])
+        bits = mx.random.bernoulli(shape=wide, key=mx.random.key(seed))
+        return (mx.where(bits, scale, -scale)).astype(dtype)[..., ::2]
+
+    def grid(shape, seed, step):
+        values = mx.random.randint(-8, 9, shape, key=mx.random.key(seed))
+        return (values * step).astype(mx.bfloat16)
+
+    row_scale = 2.0 ** (mx.arange(rows[0] * rows[1]) % 4 - 1).reshape(*rows, 1)
+    x, msg = signs((*rows, width), 10, row_scale), signs((*rows, width), 11, 0.25)
+    if rows != (1, 1):
+        # A NaN row stays NaN without leaking into the rows sharing its weights.
+        x[0, -1, 0] = float("nan")
+    down = grid((rank, 2 * width), 12, 2**-9)
+    forget, gain = (grid((width, rank), s, 2**-7) for s in (13, 14))
+    pair = mx.concatenate([mx.fast.rms_norm(v, None, 1e-6) for v in (x, msg)], -1)
+    hidden = (pair.astype(mx.bfloat16) @ down.T).astype(mx.float32)
+    expected = (1 - mx.tanh(hidden @ forget.T)) * x + mx.tanh(hidden @ gain.T) * msg
+    actual = message_controller(x, msg, down, forget, gain, 1e-6)
+    assert actual is not None
+    assert actual.shape == x.shape and actual.dtype == expected.dtype
+    assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5, equal_nan=True).item()
+
+
+@pytest.mark.parametrize(
+    "op,states,queries,normalize_values,rows,width",
+    [
+        ("residual", 1, 1, True, (1, 1), 2304),
+        ("residual", 4, 3, True, (4, 1), 2304),
+        ("residual", 5, 3, False, (1, 8), 192),
+        ("residual", 8, 1, True, (2, 3), 192),
+        ("query", 2, 4, False, (1, 1), 2304),
+        ("query", 3, 4, False, (4, 1), 2304),
+        ("query", 3, 4, False, (1, 8), 192),
+    ],
+)
+def test_inkling2_softmax_mix_kernels_match_fp64(
+    op, states, queries, normalize_values, rows, width
+):
+    from mlx_vlm.models.inkling2 import kernels
+
+    _requires_metal()
+    query = mx.random.normal((queries, width), key=mx.random.key(40))
+    if op == "residual":
+        # BF16 blocks with an FP32 partial, as DecoderLayer passes them.
+        inputs = [
+            _strided((*rows, width), mx.float32 if i == states - 1 else mx.bfloat16, i)
+            for i in range(states)
+        ]
+        query = query[0] if queries == 1 else query
+        actual = kernels.attention_residual(inputs, query, normalize_values)
+        expected = _softmax_mix_reference(inputs, query, True, normalize_values)
+    else:
+        bank = mx.fast.rms_norm(
+            _strided((*rows, states, width), mx.float32, 30), None, 1e-6
+        )
+        actual = kernels.message_query_attention(bank, query)
+        inputs = [bank[..., i, :] for i in range(states)]
+        expected = _softmax_mix_reference(inputs, query, False, False)
+    assert actual is not None and actual.dtype == mx.float32
+    assert actual.shape == (*rows, queries, width)
+    assert np.allclose(np.array(actual), expected, atol=1e-5, rtol=1e-5)
+
+
+def _controller(k, rows=1, rank=8, dtype=mx.bfloat16, x_dtype=mx.float32):
+    x = mx.zeros((rows, 64), x_dtype)
+    gate = mx.zeros((64, rank), dtype)
+    return k.message_controller(x, x, mx.zeros((rank, 128), dtype), gate, gate, 1e-6)
+
+
+def _residual(k, states=2, queries=1, rows=1, mismatch=False):
+    inputs = [mx.zeros((rows, 64))] * states
+    if mismatch:
+        inputs[-1] = mx.zeros((rows + 1, 64))
+    return k.attention_residual(inputs, mx.zeros((queries, 64)), True)
+
+
+def _query(k, states=2, queries=4):
+    return k.message_query_attention(mx.zeros((1, states, 64)), mx.zeros((queries, 64)))
+
+
+@pytest.mark.parametrize(
+    "device,metal,call",
+    [
+        *[(mx.cpu, True, f) for f in (_controller, _residual, _query)],
+        *[(mx.gpu, False, f) for f in (_controller, _residual, _query)],
+        (mx.gpu, True, partial(_controller, rows=9)),
+        (mx.gpu, True, partial(_controller, rank=65)),
+        (mx.gpu, True, partial(_controller, dtype=mx.float32)),
+        (mx.gpu, True, partial(_controller, x_dtype=mx.float16)),
+        (mx.gpu, True, partial(_residual, states=9)),
+        (mx.gpu, True, partial(_residual, queries=5)),
+        (mx.gpu, True, partial(_residual, rows=0)),
+        (mx.gpu, True, partial(_residual, mismatch=True)),
+        (mx.gpu, True, partial(_query, states=9)),
+        (mx.gpu, True, partial(_query, queries=5)),
+    ],
+)
+def test_inkling2_loop_kernels_fallback(monkeypatch, device, metal, call):
+    from mlx_vlm.models.inkling2 import kernels
+
+    for name in ("_message_controller_kernels", "_softmax_mix_kernel"):
+        monkeypatch.setattr(kernels, name, _forbid(name))
+    monkeypatch.setattr(mx.metal, "is_available", lambda: metal)
+    monkeypatch.setattr(mx, "default_device", lambda: device)
+    assert call(kernels) is None
+
+
+def test_inkling2_loop_modules_use_kernels_only_in_inference(monkeypatch):
+    from mlx.utils import tree_map
+
+    from mlx_vlm.models.inkling2 import kernels
+    from mlx_vlm.models.inkling2.config import LoopConfig
+    from mlx_vlm.models.inkling2.language import AttentionResidual, MessageController
+
+    cfg = Inkling2TextConfig(
+        hidden_size=64,
+        n_layers_per_attn_res_block=1,
+        loop_config=LoopConfig(1, 2, 2, 8),
+    )
+    mx.random.seed(7)
+    controller, residual = MessageController(cfg), AttentionResidual(cfg, 3)
+    for module in (controller, residual):
+        params = module.parameters()
+        module.update(tree_map(lambda p: 0.1 * mx.random.normal(p.shape), params))
+    controller.set_dtype(mx.bfloat16)
+    x, msg, block = (
+        mx.random.normal((1, 2, 64), key=mx.random.key(s)) for s in range(3)
+    )
+    calls = []
+    for name in ("message_controller", "attention_residual"):
+
+        def counted(*args, _kernel=getattr(kernels, name), _name=name):
+            calls.append(_name)
+            return _kernel(*args)
+
+        monkeypatch.setattr(kernels, name, counted)
+    controller.eval(), residual.eval()
+    expected = [controller(x, msg), residual([block], x)]
+    assert calls == ["message_controller", "attention_residual"]
+
+    for name in ("message_controller", "attention_residual"):
+        monkeypatch.setattr(kernels, name, _forbid(f"inference-only {name}"))
+    controller.train(), residual.train()
+    losses = [lambda v: controller(v, msg), lambda v: residual([block], v)]
+    for loss, reference in zip(losses, expected):
+        # Exact kernel parity is covered above; this checks the training path.
+        assert mx.allclose(loss(x), reference, atol=1e-2, rtol=1e-2).item()
+        grad = mx.grad(lambda v: loss(v).sum())(x)
+        assert mx.all(mx.isfinite(grad)).item() and mx.any(grad != 0).item()
