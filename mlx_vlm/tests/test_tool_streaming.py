@@ -444,3 +444,45 @@ def test_token_limit_preserves_incomplete_stream_status():
         '<tool_call>{"name":"write_file","arguments":{"content":"unfinished'
     )
     assert state.finish([], incomplete=True) == []
+
+
+UNION_TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "read_file",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": ["string", "null"]},
+                    "limit": {"type": ["integer", "null"]},
+                },
+            },
+        },
+    }
+]
+
+
+@pytest.mark.parametrize(
+    "path, limit, expected",
+    [
+        ("demo.py", "20", {"limit": 20, "path": "demo.py"}),
+        ("null", "null", {"limit": None, "path": None}),
+        ("123", "null", {"limit": None, "path": "123"}),
+    ],
+)
+def test_xml_union_types_stream_and_parse(path, limit, expected):
+    module = load_tool_module("qwen3_coder")
+    text = (
+        "<tool_call><function=read_file>"
+        f"<parameter=limit>\n{limit}\n</parameter>"
+        f"<parameter=path>\n{path}\n</parameter>"
+        "</function></tool_call>"
+    )
+    state = ToolCallDeltaState(module, UNION_TOOLS)
+    for char in text:
+        state.feed(char)
+    result = process_tool_calls(text, module, UNION_TOOLS)
+    assert not result.errors
+    assert json.loads(result.calls[0]["function"]["arguments"]) == expected
+    assert state.finish(result.calls) == []
