@@ -53,6 +53,7 @@ import re
 import threading
 import time
 from collections import OrderedDict
+from copy import copy
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple
@@ -63,6 +64,7 @@ import numpy as np
 from ._stream_cleanup import clear_mlx_streams
 from .apc_adapters import (
     build_prefix_cache_plan_from_caches,
+    cache_memory_components,
     reserve_checkpoint_capacity,
 )
 from .apc_coordinator import APCCoordinator, PrefillMemoryPlan
@@ -3371,6 +3373,53 @@ class APCManager:
                     boundary = max(boundary, shared)
         return boundary
 
+    def _reserve_disk_checkpoint(
+        self, prompt_cache: List[Any], prefix_len: int, capacity: int
+    ) -> bool:
+        """Materialize a fresh disk checkpoint without committing failed plans."""
+        plan = copy(self.memory_plan)
+        size = _cache_nbytes(prompt_cache)
+        prefill_reserve = plan.observe_cache(prompt_cache, prefix_len, live_bytes=size)
+        expanded = plan.restore_bytes(prompt_cache, prefix_len, capacity)
+        if self._make_room(max(prefill_reserve, 2 * expanded)):
+            targets = []
+            for entry in prompt_cache:
+                reserve_checkpoint_capacity(
+                    entry, min_capacity_tokens=capacity, eval_targets=targets
+                )
+            if targets:
+                mx.eval(targets)
+        else:
+            # The disk loader owns these entries. Expand one layer at a time
+            # so only that layer needs both source and output buffers live.
+            layers = [
+                cache_memory_components([entry], prefix_len) for entry in prompt_cache
+            ]
+            if any(profile.fallback for layer in layers for profile in layer):
+                return False
+            for entry, profiles in zip(prompt_cache, layers):
+                old = sum(profile.source_bytes for profile in profiles)
+                new = sum(max(p.source_bytes, p.footprint(capacity)) for p in profiles)
+                allocation = old + new if new > old else 0
+                prefill_reserve = plan.reserve_bytes(_cache_nbytes(prompt_cache))
+                if not self._make_room(max(prefill_reserve, allocation)):
+                    return False
+                targets = []
+                reserve_checkpoint_capacity(
+                    entry, min_capacity_tokens=capacity, eval_targets=targets
+                )
+                if targets:
+                    mx.eval(targets)
+                if allocation:
+                    del targets
+                    mx.clear_cache()
+            if not self._make_room(plan.reserve_bytes(_cache_nbytes(prompt_cache))):
+                return False
+        self._prefill_reserve_bytes = self.memory_plan.observe(
+            plan.components, live_bytes=_cache_nbytes(prompt_cache)
+        )
+        return True
+
     def lookup_exact_cache(
         self,
         token_ids: Sequence[int],
@@ -3469,36 +3518,18 @@ class APCManager:
                         and len(stored_tokens) == disk_prefix_len
                         and token_tuple[:disk_prefix_len] == stored_tokens
                     ):
-                        size = _cache_nbytes(prompt_cache)
-                        self._prefill_reserve_bytes = self.memory_plan.observe_cache(
-                            prompt_cache, disk_prefix_len, live_bytes=size
-                        )
-                        expanded_bytes = self.memory_plan.restore_bytes(
+                        if not self._reserve_disk_checkpoint(
                             prompt_cache, disk_prefix_len, prompt_capacity_tokens
-                        )
-                        if not self._make_room(2 * expanded_bytes):
+                        ):
                             with self.lock:
                                 self.stats.memory_skips += 1
                             restore_deferred = True
-                            # Drop disk buffers and credit before memory fallback.
+                            # Release any partially expanded disk buffers before
+                            # trying the selected RAM snapshot.
                             loaded = prompt_cache = None
-                            self._prefill_reserve_bytes = (
-                                self.memory_plan.reserve_bytes()
-                            )
+                            mx.clear_cache()
                         else:
-                            eval_targets = []
-                            for entry in prompt_cache:
-                                reserve_checkpoint_capacity(
-                                    entry,
-                                    min_capacity_tokens=prompt_capacity_tokens,
-                                    eval_targets=eval_targets,
-                                )
-                            if eval_targets:
-                                mx.eval(eval_targets)
                             size = _cache_nbytes(prompt_cache)
-                            self._prefill_reserve_bytes = (
-                                self.memory_plan.reserve_bytes(size)
-                            )
                             # Retain a copy; generation mutates the returned cache.
                             # Reads run unlocked. Resets leave tensors valid but move
                             # hit counts to the new stats window.
