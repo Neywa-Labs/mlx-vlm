@@ -4278,6 +4278,88 @@ def test_turboquant_prefill_attention_matches_dequantized_attention():
     assert diff < 1e-4
 
 
+def test_turboquant_mse_keys_use_folded_query_prefill_path(monkeypatch):
+    mx.random.seed(7)
+    B, Hkv, Hq, L, T, D = 1, 2, 4, 3, 12, 32
+    keys = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    values = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    queries = mx.random.normal((B, Hq, L, D)).astype(mx.float32)
+    cache = TurboQuantKVCache(bits=4.0)
+    cache.update_and_fetch(keys, values)
+    keys_state, values_state = cache.state
+    assert isinstance(cache.key_codec, tq._TurboQuantMSECodec)
+
+    calls = []
+
+    def fake_mse_score(q_rot, state, bits, codebook):
+        calls.append(tuple(q_rot.shape))
+        assert q_rot.shape == (B, Hkv, (Hq // Hkv) * L, D)
+        indices = tq._unpack_lowbit(state.indices, bits, D).astype(mx.int32)
+        rotated = mx.take(codebook, indices, axis=0)
+        scores = mx.einsum("bhrd,bhtd->bhrt", q_rot, rotated)
+        return mx.expand_dims(
+            scores * state.norms.astype(mx.float32)[:, :, None, :], axis=3
+        )
+
+    def fake_value_kernel(bits, repeat_count, dims_per_lane):
+        assert repeat_count == (Hq // Hkv) * L
+
+        def kernel(
+            *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+        ):
+            weights, norms, indices, codebook = inputs
+            state = tq.TurboQuantMSEState(norms, indices)
+            dequantized = cache.value_codec.dequantize(state).astype(mx.float32)
+            flat_values = dequantized.reshape(B * Hkv, T, D)
+            out = mx.einsum("brt,btd->brd", weights, flat_values)
+            rotated = cache.value_codec._rotate_forward(out)
+            return [rotated.reshape(output_shapes[0])]
+
+        return kernel
+
+    monkeypatch.setattr(tq, "_metal_mse_score", fake_mse_score)
+    monkeypatch.setattr(tq, "_single_tile_value_weighted_sum_kernel", fake_value_kernel)
+    scale = D**-0.5
+    fast = cache.prefill_attention(queries, scale=scale, mask=None)
+    assert calls == [(B, Hkv, (Hq // Hkv) * L, D)]
+    assert fast is not None and fast.shape == queries.shape
+
+    dequantized_keys, dequantized_values = cache.dequantize(keys_state, values_state)
+    reference = mx.fast.scaled_dot_product_attention(
+        queries,
+        dequantized_keys.astype(queries.dtype),
+        dequantized_values.astype(queries.dtype),
+        scale=scale,
+        mask=None,
+    )
+    assert mx.max(mx.abs(fast - reference)).item() < 1e-4
+
+
+def test_turboquant_mse_prefill_fast_path_matches_dense_reference_on_metal():
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels are unavailable on this host")
+    mx.random.seed(11)
+    B, Hkv, Hq, L, T, D = 1, 2, 4, 3, 12, 32
+    keys = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    values = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    queries = mx.random.normal((B, Hq, L, D)).astype(mx.float32)
+    cache = TurboQuantKVCache(bits=4.0)
+    cache.update_and_fetch(keys, values)
+    scale = D**-0.5
+    fast = cache.prefill_attention(queries, scale=scale, mask=None)
+    assert fast is not None
+
+    dequantized_keys, dequantized_values = cache.dequantize()
+    reference = mx.fast.scaled_dot_product_attention(
+        queries,
+        dequantized_keys.astype(queries.dtype),
+        dequantized_values.astype(queries.dtype),
+        scale=scale,
+        mask=None,
+    )
+    assert mx.max(mx.abs(fast - reference)).item() < 1e-4
+
+
 def test_resolve_kv_bits_validates_overrides():
     with pytest.raises(ValueError):
         resolve_kv_bits(4, 0.5, None)
