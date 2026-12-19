@@ -1,4 +1,4 @@
-"""Speech recognition training over the shared engine.
+"""Speech training over the shared engine (recognition here, synthesis in tts).
 
 Models carry the interface ``asr.models.normalize_model`` attaches:
 ``prepare_example(audio, text, language)``, ``forward_logits(**inputs)`` and
@@ -22,7 +22,7 @@ from mlx_vlm.trainer.common.utils import (
     save_trainable_weights,
 )
 from mlx_vlm.trainer.datasets.loading import CacheDataset
-from mlx_vlm.trainer.losses.cross_entropy import cross_entropy
+from mlx_vlm.trainer.losses.cross_entropy import codebook_cross_entropy
 from mlx_vlm.trainer.losses.ctc import ctc_loss
 from mlx_vlm.trainer.vlm.cross_entropy.runtime import _logits_from_output
 
@@ -103,15 +103,33 @@ def iterate_examples(
         yield batch
 
 
-def sft_objective(model, example, *, loss_fn=cross_entropy):
-    """Next-token cross-entropy; prompts and audio placeholders are never targets."""
+def sft_objective(model, example, *, loss_fn=codebook_cross_entropy):
+    """Next-token cross-entropy; prompts and audio placeholders are never targets.
+
+    ``forward_logits`` sees the whole sequence and its logits at t score token
+    t + 1. Tokens may be frames of K codebooks (ids [T, K], logits
+    [1, T, K, V] or one [1, T, V_k] per codebook). A model that aligns its own
+    targets, such as masked prediction, returns ``(logits, labels)``.
+    """
     ids = example["input_ids"][None]
     inputs = {
         k: v for k, v in example.items() if k not in ("input_ids", "completion_mask")
     }
-    logits = _logits_from_output(model.forward_logits(input_ids=ids[:, :-1], **inputs))
-    mask = example["completion_mask"][None, 1:]
-    return loss_fn(logits.astype(mx.float32), ids[:, 1:], mask)
+    output = model.forward_logits(input_ids=ids, **inputs)
+    if isinstance(output, tuple):
+        logits, labels = output
+    else:
+        mask = example["completion_mask"][None].astype(mx.bool_)
+        mask = mask.reshape(mask.shape + (1,) * (ids.ndim - mask.ndim))
+        labels = mx.where(mask, ids, -100)[:, 1:]
+        logits = (
+            [head[:, :-1] for head in output]
+            if isinstance(output, list)
+            else _logits_from_output(output)[:, :-1]
+        )
+    if isinstance(logits, list):
+        return loss_fn([head.astype(mx.float32) for head in logits], labels)
+    return loss_fn(logits.astype(mx.float32), labels)
 
 
 def ctc_objective(model, example):
@@ -145,10 +163,15 @@ def per_example(loss, frozen_norms=()):
     return batched
 
 
-def make_task(model, args, processing_class=None, dataset_config=None):
+OBJECTIVES = {"sft": sft_objective, "ctc": ctc_objective}
+
+
+def make_task(
+    model, args, processing_class=None, dataset_config=None, objectives=OBJECTIVES
+):
     """Bind the model's own preprocessing to the objective it trains with."""
     language = getattr(dataset_config, "language", None) or "en"
-    loss = ctc_objective if model.training_objective == "ctc" else sft_objective
+    loss = objectives[model.training_objective]
     frozen_norms = [
         layer
         for layer in model.modules()
@@ -163,7 +186,8 @@ def make_task(model, args, processing_class=None, dataset_config=None):
         # Some mlx-audio encoders read lengths or offsets on the host.
         # Trace the tensor loss separately and still differentiate the
         # entire forward pass, including a trainable audio encoder.
-        loss_fn = mx.compile(cross_entropy) if compiled else cross_entropy
+        loss_fn = codebook_cross_entropy
+        loss_fn = mx.compile(loss_fn) if compiled else loss_fn
         objective = partial(sft_objective, loss_fn=loss_fn)
         return nn.value_and_grad(model, per_example(objective, frozen_norms))
 
