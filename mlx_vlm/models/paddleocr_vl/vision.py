@@ -6,6 +6,7 @@ import mlx.nn as nn
 from ..interpolate import bilinear_interpolate
 from ..rope_utils import rotate_half
 from .config import VisionConfig
+from .rotary import _fused_rotary_qkv
 
 
 def check_array_shape(arr):
@@ -38,6 +39,29 @@ def apply_rotary_pos_emb_vision(tensor, freqs) -> mx.array:
 
     output = (tensor * cos) + (rotate_half(tensor) * sin)
     return output.astype(orig_dtype)
+
+
+def _rotary_qkv(projected, freqs, num_heads):
+    batch, seq, _ = projected.shape
+    qkv = projected.reshape(batch, seq, 3, num_heads, -1).transpose(2, 0, 1, 3, 4)
+    q = apply_rotary_pos_emb_vision(qkv[0], freqs)
+    k = apply_rotary_pos_emb_vision(qkv[1], freqs)
+    return tuple(t.transpose(0, 2, 1, 3) for t in (q, k, qkv[2]))
+
+
+fused_rotary_qkv = mx.custom_function(_fused_rotary_qkv)
+
+
+@fused_rotary_qkv.vjp
+def _fused_rotary_vjp(primals, cotangents, _outputs):
+    # Evaluation-mode callers may still differentiate the image features.
+    x, freqs = primals
+    _, grads = mx.vjp(
+        lambda x, f: list(_rotary_qkv(x, f, 16)),
+        [x, freqs],
+        [g[..., :72] for g in cotangents],
+    )
+    return tuple(grads)
 
 
 class VisionRotaryEmbedding(nn.Module):
@@ -236,16 +260,6 @@ class Attention(nn.Module):
             x = mx.expand_dims(x, axis=0)
 
         batch_size, seq_length, _ = x.shape
-        qkv = (
-            self.qkv(x)
-            .reshape(batch_size, seq_length, 3, self.num_heads, -1)
-            .transpose(2, 0, 1, 3, 4)
-        )
-        q, k, v = qkv[0], qkv[1], qkv[2]
-
-        q = apply_rotary_pos_emb_vision(q, rotary_pos_emb)
-        k = apply_rotary_pos_emb_vision(k, rotary_pos_emb)
-
         attention_mask = None
         if cu_seqlens is not None:
             cu_seqlens_list = [int(length) for length in cu_seqlens.tolist()]
@@ -258,13 +272,35 @@ class Attention(nn.Module):
                 for start, end in zip(cu_seqlens_list[:-1], cu_seqlens_list[1:]):
                     attention_mask[:, start:end, start:end] = 0
 
-        q = q.transpose(0, 2, 1, 3)
-        k = k.transpose(0, 2, 1, 3)
-        v = v.transpose(0, 2, 1, 3)
+        projected = self.qkv(x)
+        if (
+            not self.training
+            and attention_mask is None
+            and self.num_heads == 16
+            and self.head_dim == 72
+            and seq_length >= 512
+            and projected.dtype == mx.bfloat16
+            and 0 < projected.size <= 2**32
+            and rotary_pos_emb.shape == (seq_length, 36)
+            and rotary_pos_emb.dtype == mx.float32
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+            and hasattr(mx.fast, "metal_kernel")
+            # Match MLX's padding policy for long, unmasked BF16 attention.
+            and hasattr(mx.metal, "is_nax_available")
+            and mx.metal.is_nax_available()
+            and hasattr(mx, "config")
+            and mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1) == 1
+        ):
+            q, k, v = fused_rotary_qkv(projected, rotary_pos_emb)
+        else:
+            q, k, v = _rotary_qkv(projected, rotary_pos_emb, self.num_heads)
 
         output = mx.fast.scaled_dot_product_attention(
             q, k, v, scale=self.scale, mask=attention_mask
         )
+        if output.shape[-1] != self.head_dim:
+            output = output[..., : self.head_dim]
         output = output.transpose(0, 2, 1, 3)
         output = output.reshape(batch_size, seq_length, -1)
         if unbatched:

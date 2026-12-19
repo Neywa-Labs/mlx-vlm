@@ -736,6 +736,100 @@ def test_rfdetr_small_variant_matches_checkpoint_layout():
     assert [f.shape for f in features] == [(1, 32, 32, 384)] * 4
 
 
+_metal_only = pytest.mark.skipif(
+    not mx.metal.is_available() or mx.default_device() != mx.gpu,
+    reason="Requires Metal",
+)
+
+
+@_metal_only
+@pytest.mark.parametrize("batch,length", [(1, 512), (2, 604)])
+def test_paddle_rotary_qkv_layout(batch, length):
+    from mlx_vlm.models.paddleocr_vl import vision
+
+    packed = mx.random.normal((batch, length, 3 * 16 * 72)).astype(mx.bfloat16)
+    freqs = mx.random.uniform(low=0, high=128, shape=(length, 36))
+    reference = vision._rotary_qkv(packed, freqs, 16)
+    outputs = vision.fused_rotary_qkv(packed, freqs)
+    for value, expected in zip(outputs, reference, strict=True):
+        assert value.shape == (batch, 16, length, 96)
+        assert value.dtype == mx.bfloat16
+        assert mx.array_equal(value[..., :72], expected).item()
+        assert (value[..., 72:] == 0).all().item()
+
+
+@_metal_only
+def test_paddle_rotary_qkv_gradients():
+    from mlx_vlm.models.paddleocr_vl import vision
+
+    x = mx.random.normal((1, 10, 3456)).astype(mx.bfloat16)
+    freqs = mx.random.uniform(shape=(10, 36))
+    grads = [mx.random.normal((1, 16, 10, 96)).astype(mx.bfloat16) for _ in range(3)]
+    _, expected = mx.vjp(
+        lambda a, b: list(vision._rotary_qkv(a, b, 16)),
+        [x, freqs],
+        [g[..., :72] for g in grads],
+    )
+    _, actual = mx.vjp(
+        lambda a, b: list(vision.fused_rotary_qkv(a, b)), [x, freqs], grads
+    )
+    for got, want in zip(actual, expected, strict=True):
+        assert mx.allclose(got, want, atol=1e-5, rtol=1e-5).item()
+
+
+@_metal_only
+@pytest.mark.parametrize("padding,disable_nax", [(0, False), (1, False), (1, True)])
+def test_paddle_rotary_attention_dispatch(padding, disable_nax):
+    from mlx_vlm.models.paddleocr_vl import vision
+
+    if not hasattr(mx, "config"):
+        pytest.skip("Requires MLX configuration overrides")
+    layer = Attention(dim=1152, num_heads=16)
+    layer.set_dtype(mx.bfloat16)
+    x = mx.random.normal((512, 1152)).astype(mx.bfloat16)
+    freqs = mx.random.uniform(low=0, high=48, shape=(512, 36))
+    cu = mx.array([0, 512])
+    nax = getattr(mx.metal, "is_nax_available", lambda: False)() and not disable_nax
+    with (
+        patch.object(mx.metal, "is_nax_available", return_value=nax, create=True),
+        mx.config.scoped_update(MLX_SDPA_PAD_HEAD_DIM=padding),
+        patch.object(vision, "fused_rotary_qkv", wraps=vision.fused_rotary_qkv) as fn,
+    ):
+        layer.train()
+        expected = layer(x, cu, freqs)
+        fn.assert_not_called()
+        layer.eval()
+        actual = layer(x, cu, freqs)
+        if nax and padding:
+            fn.assert_called_once()
+        else:
+            fn.assert_not_called()
+        assert mx.array_equal(actual, expected).item()
+
+
+@pytest.mark.parametrize(
+    "length,ends,dtype",
+    [
+        (511, [0, 511], mx.bfloat16),
+        (512, [0, 256, 512], mx.bfloat16),
+        (512, [0, 512], mx.float16),
+        (512, [0, 512], mx.float32),
+    ],
+)
+def test_paddle_rotary_attention_fallback(length, ends, dtype):
+    from mlx_vlm.models.paddleocr_vl import vision
+
+    layer = Attention(dim=1152, num_heads=16)
+    layer.set_dtype(dtype)
+    layer.eval()
+    x = mx.zeros((length, 1152), dtype=dtype)
+    freqs = mx.zeros((length, 36))
+    with patch.object(vision, "fused_rotary_qkv") as fn:
+        result = layer(x, mx.array(ends), freqs)
+        fn.assert_not_called()
+        assert result.shape == x.shape
+
+
 def test_paddle_attention_uses_no_mask_for_single_segment():
     attention = Attention(dim=8, num_heads=2)
     hidden_states = mx.random.uniform(shape=(4, 8))
