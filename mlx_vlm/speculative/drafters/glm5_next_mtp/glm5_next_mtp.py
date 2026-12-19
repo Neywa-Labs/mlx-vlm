@@ -11,7 +11,11 @@ from ....models.cache import (
     KVCache,
     PoolingCache,
 )
-from ....models.glm5_next.language import Glm5NextAttention, Glm5NextMoE
+from ....models.glm5_next.language import (
+    Glm5NextAttention,
+    Glm5NextMoE,
+    unfused_quantization_path,
+)
 from ...cache_state import start_speculative_cache
 from ...common import _prepare_ragged_mtp_replay
 from ..mtp_base import AutoregressiveMTPDraftModel
@@ -83,6 +87,27 @@ class Glm5NextMTPDraftModel(AutoregressiveMTPDraftModel):
     @property
     def quant_predicate(self):
         return lambda _path, _module: True
+
+    def quantization_path_aliases(self, path):
+        # The checkpoint keys per-layer quantization by the source layer name.
+        if path.startswith("mtp_block."):
+            path = path[len("mtp_block.") :]
+        elif not path.startswith(("enorm", "hnorm", "eh_proj")):
+            return ()
+        paths = [path]
+        if (unfused := unfused_quantization_path(path)) is not None:
+            paths.append(unfused)
+        layer = self.args.num_hidden_layers
+        return tuple(
+            f"{prefix}layers.{layer}.{p}"
+            for p in paths
+            for prefix in (
+                "model.language_model.",
+                "language_model.model.",
+                "model.",
+                "",
+            )
+        )
 
     def make_cache(self, left_padding: Optional[List[int]] = None) -> List[CacheList]:
         indexer = self.mtp_block.self_attn.indexer

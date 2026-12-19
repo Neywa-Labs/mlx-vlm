@@ -6726,6 +6726,73 @@ def test_glm_quantized_head_sanitization_loads_strictly():
     model.load_weights(list(model.sanitize(checkpoint | head).items()), strict=True)
 
 
+def _load_with_unfused_quantization(make_model, overrides):
+    """Quantize ``overrides`` modules to 8 bits, then reload with the
+    checkpoint-style config that names them by their unfused source keys."""
+    from mlx_vlm.utils import load_model_weights
+
+    source = make_model()
+    nn.quantize(
+        source,
+        group_size=32,
+        bits=8,
+        class_predicate=lambda path, _: path in overrides,
+    )
+    weights = dict(tree_flatten(source.parameters()))
+    quantization = {"group_size": 32, "bits": 4}
+    quantization.update(
+        {key: {"group_size": 32, "bits": 8} for key in overrides.values()}
+    )
+    model = load_model_weights(
+        make_model(), {"quantization": quantization}, weights, Path("."), strict=True
+    )
+    for path in overrides:
+        assert dict(model.named_modules())[path].bits == 8, path
+
+
+def test_glm_fused_projections_use_unfused_per_layer_quantization():
+    module = importlib.import_module("mlx_vlm.models.glm5_next")
+    config = module.ModelConfig(
+        text_config=tiny_config("glm", hidden_size=32),
+        vision_config=module.VisionConfig(
+            depth=1,
+            hidden_size=16,
+            intermediate_size=32,
+            out_hidden_size=32,
+            projection_intermediate_size=32,
+            num_heads=2,
+            image_size=8,
+            patch_size=2,
+        ),
+    )
+    layers = "language_model.model.layers"
+    _load_with_unfused_quantization(
+        lambda: module.Model(config),
+        {
+            f"{layers}.1.mlp.shared_experts.gate_up_proj": "model.layers.1.mlp.shared_experts.gate_proj",
+            f"{layers}.0.mlp.gate_up_proj": "model.layers.0.mlp.gate_proj",
+            f"{layers}.0.self_attn.qkv_proj": f"{layers}.0.self_attn.q_proj",
+            f"{layers}.0.self_attn.fbg_a_proj": f"{layers}.0.self_attn.f_a_proj",
+            f"{layers}.1.self_attn.qkv_a_proj": "model.layers.1.self_attn.q_a_proj",
+        },
+    )
+
+
+def test_glm_mtp_drafter_uses_source_layer_quantization():
+    from mlx_vlm.speculative.drafters import glm5_next_mtp
+
+    text_config = tiny_config("glm", hidden_size=32)
+    layer = f"model.layers.{text_config.num_hidden_layers}"
+    _load_with_unfused_quantization(
+        lambda: glm5_next_mtp.Model(glm5_next_mtp.ModelConfig(text_config=text_config)),
+        {
+            "mtp_block.mlp.shared_experts.gate_up_proj": f"{layer}.mlp.shared_experts.gate_proj",
+            "mtp_block.self_attn.qkv_a_proj": f"{layer}.self_attn.q_a_proj",
+            "eh_proj": f"{layer}.eh_proj",
+        },
+    )
+
+
 def test_moondream2_sanitize_remaps_checkpoint_layout():
     from mlx_vlm.models.moondream2 import Model
 
