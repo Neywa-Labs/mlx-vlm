@@ -665,6 +665,8 @@ scoring. Decider, Laya, [d1-3B](mlx_vlm/models/d1/README.md), and
 [Qwen-Audio-3.1-Jev-Tiny](mlx_vlm/models/qwen_audio_jev/README.md) supports
 these three decision types for audio and emits a decision every 160 ms in
 streaming mode.
+[Gemma-video-classifier-1](mlx_vlm/models/gemma_video_classifier/README.md)
+supports `choice` and `bool` for images and video.
 Consult each model's README for criteria and calibration details.
 
 ### Server (FastAPI)
