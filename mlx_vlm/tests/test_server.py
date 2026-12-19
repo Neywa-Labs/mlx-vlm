@@ -2072,6 +2072,56 @@ def test_get_cached_model_reloads_after_worker_exits(monkeypatch):
     generators[0].stop_and_join.assert_called_once_with()
 
 
+def test_model_switch_waits_for_requests_holding_the_old_model(monkeypatch):
+    generators = []
+
+    def make(model_path, adapter_path=None, **kwargs):
+        resources = NS(), NS(), NS(model_type="qwen2_vl")
+        generator = NS(
+            model=resources[0],
+            processor=resources[1],
+            config=resources[2],
+            wait_until_ready=lambda: resources,
+            stop_and_join=MagicMock(),
+        )
+        generators.append(generator)
+        return generator
+
+    monkeypatch.setattr(server._app_module, "ResponseGenerator", make)
+    monkeypatch.setattr(server._app_module._apc, "from_env", lambda *a, **kw: None)
+    monkeypatch.setattr(server._app_module.gc, "collect", lambda: None)
+    monkeypatch.setattr(server._app_module.mx, "clear_cache", lambda: None)
+    _reset_runtime(monkeypatch, model_cache={})
+
+    async def endpoint(scope, receive, send):
+        await asyncio.to_thread(server.get_cached_model, scope["path"].strip("/"))
+        if scope["path"] == "/model-a":
+            # Request A has its model but has not submitted its turn yet.
+            loaded_a.set()
+            await asyncio.sleep(0.3)
+            stopped_during_a.append(generators[0].stop_and_join.called)
+
+    async def run():
+        nonlocal loaded_a
+        loaded_a = asyncio.Event()
+        app = server._app_module._TextModelLeaseMiddleware(endpoint)
+        request = lambda path: app(
+            {"type": "http", "path": path}, AsyncMock(), AsyncMock()
+        )
+        a = asyncio.create_task(request("/model-a"))
+        await loaded_a.wait()
+        await asyncio.gather(a, request("/model-b"))
+
+    loaded_a, stopped_during_a = None, []
+    asyncio.run(run())
+
+    assert stopped_during_a == [False]
+    generators[0].stop_and_join.assert_called_once_with()
+    assert server.runtime.model_cache.for_kind("text_generation")["model_path"] == (
+        "model-b"
+    )
+
+
 def test_unload_model_cache_group_resets_apc_around_generator_shutdown(monkeypatch):
     events = []
 
