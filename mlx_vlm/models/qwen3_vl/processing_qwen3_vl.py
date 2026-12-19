@@ -348,6 +348,15 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         self.image_std = image_std or [0.5, 0.5, 0.5]
         self.do_convert_rgb = do_convert_rgb
 
+    def to_dict(self):
+        # ImageProcessingMixin records this class's own name, which transformers
+        # has no image processor for, so AutoProcessor could not load a saved or
+        # converted checkpoint. Record the transformers class this one ports.
+        output = super().to_dict()
+        output["image_processor_type"] = "Qwen2VLImageProcessor"
+        output["size"] = self.size
+        return output
+
     def fetch_images(self, images):
         images = _flatten_images(images)
         return [_to_numpy_image(img) for img in images]
