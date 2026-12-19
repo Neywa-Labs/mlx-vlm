@@ -525,6 +525,37 @@ def test_run_lifecycle_completes_and_reports_progress(manager):
     assert RunManager(manager.root).get()["status"] == "completed"
 
 
+def test_duplicate_run_names_require_a_run_id_for_lookup_and_delete(tmp_path):
+    manager = RunManager(tmp_path, Limits())
+    runs = [
+        dict(
+            id="run-old",
+            name="duplicate",
+            status="completed",
+            created_at="2026-01-01T00:00:00+00:00",
+        ),
+        dict(
+            id="run-new",
+            name="duplicate",
+            status="completed",
+            created_at="2026-01-02T00:00:00+00:00",
+        ),
+    ]
+    for run in runs:
+        (manager.root / run["id"]).mkdir(parents=True)
+        manager._save(run)
+
+    with pytest.raises(LookupError, match="Multiple runs named 'duplicate'"):
+        manager.get("duplicate")
+    with pytest.raises(LookupError, match="Multiple runs named 'duplicate'"):
+        manager.delete("duplicate")
+
+    # Exact run ids remain usable and no directory is removed by the failed delete.
+    assert manager.get("run-old")["id"] == "run-old"
+    assert manager.get("run-new")["id"] == "run-new"
+    assert all((manager.root / run["id"]).is_dir() for run in runs)
+
+
 def test_check_reads_nested_schedule_as_json(tmp_path):
     manager = RunManager(tmp_path)
     schedule = {"name": "cosine_decay", "arguments": [1e-5, 20, 1e-6]}
