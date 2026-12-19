@@ -2905,6 +2905,48 @@ def test_image_generation_and_editing(
         fake.cache.assert_called_once_with(model_name, model_kind="image_edit")
 
 
+@pytest.mark.parametrize("method", ["generations", "edits"])
+def test_image_generation_does_not_block_event_loop(monkeypatch, method):
+    edit = method == "edits"
+    started = Event()
+    release = Event()
+
+    def slow_generate(model, request, **kwargs):
+        started.set()
+        if not release.wait(5):
+            raise RuntimeError("test did not release image generation")
+        return _fake_image_result(seed=request.seed)
+
+    monkeypatch.setattr(
+        openai, "edit_image" if edit else "generate_image", slow_generate
+    )
+    model_type = "flux2" if edit else "bonsai"
+    model_name = "black-forest-labs/FLUX.2-klein-9b-kv" if edit else "bonsai-ternary"
+    body = dict(model=model_name, prompt="image", n=1, seed=7, steps=1)
+    if edit:
+        body["image"] = "reference.png"
+
+    async def check():
+        with _endpoint(model_type=model_type):
+            async with httpx2.AsyncClient(
+                transport=httpx2.ASGITransport(app=server.app),
+                base_url="http://test",
+            ) as async_client:
+                task = asyncio.create_task(
+                    async_client.post(f"/v1/images/{method}", json=body)
+                )
+                try:
+                    await asyncio.wait_for(asyncio.to_thread(started.wait, 2), 3)
+                    health = await asyncio.wait_for(async_client.get("/health"), 1)
+                    assert health.status_code == 200
+                finally:
+                    release.set()
+                response = await asyncio.wait_for(task, 5)
+                assert response.status_code == 200, response.text
+
+    asyncio.run(check())
+
+
 @pytest.mark.parametrize(
     "options",
     [
