@@ -199,6 +199,8 @@ class StreamState:
         }
         self.remaining = dict(self.previous)
         self.delivered = dict(self.previous)
+        # Item completion events replay the same text independently of deltas.
+        self.remaining_done = dict(self.previous)
 
     def delta(self, kind, value):
         if not isinstance(value, str):
@@ -250,14 +252,14 @@ class StreamState:
                 "response.reasoning_summary_text.done",
             ):
                 key = "content" if kind == "response.output_text.done" else "reasoning"
-                event["text"] = event.get("text", "")[self.previous[key] :]
+                event["text"] = event.get("text", "")[self.remaining_done[key] :]
             elif kind == "response.output_item.done":
-                self.trim_output([event["item"]])
+                self.trim_output([event["item"]], self.remaining_done)
             elif kind == "response.content_part.done" and "text" in event.get(
                 "part", {}
             ):
                 event["part"]["text"] = event["part"]["text"][
-                    self.previous["content"] :
+                    self.remaining_done["content"] :
                 ]
         if kind in ("response.completed", "response.incomplete") and any(
             self.previous.values()
@@ -274,8 +276,9 @@ class StreamState:
             event["continuation"] = self.checkpoint()
         return event
 
-    def trim_output(self, items):
-        remaining = dict(self.previous)
+    def trim_output(self, items, remaining=None):
+        if remaining is None:
+            remaining = dict(self.previous)
         for item in items:
             key = "reasoning" if item.get("type") == "reasoning" else "content"
             for part in item.get("summary" if key == "reasoning" else "content", []):
