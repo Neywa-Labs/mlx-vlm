@@ -537,6 +537,7 @@ def _dflash_rounds(
     use_model_initial_block_size: bool = True,
     greedy_sampling: bool = True,
     thinking_budget_criteria: Optional[Any] = None,
+    eos_token_ids: Optional[set] = None,
 ) -> Generator[Tuple[int, None], None, None]:
     """DFlash speculative-decoding **round loop**.
 
@@ -575,6 +576,8 @@ def _dflash_rounds(
         thinking_budget_criteria(first_bonus)
     b = first_bonus
     emitted = 1  # the first bonus has already been yielded by the caller
+    if eos_token_ids is not None and b in eos_token_ids:
+        return
 
     while emitted < max_tokens:
         bs = _dflash_next_block_size(
@@ -680,7 +683,9 @@ def _dflash_rounds(
         for tok in new_tokens:
             yield tok, None
             emitted += 1
-            if emitted >= max_tokens:
+            if emitted >= max_tokens or (
+                eos_token_ids is not None and tok in eos_token_ids
+            ):
                 return
 
         verify_out = None
@@ -701,6 +706,7 @@ def _dflash_rounds_batch(
     greedy_sampling: bool = True,
     row_ids: Optional[List[int]] = None,
     thinking_budget_criteria: Optional[List[Any]] = None,
+    eos_token_ids: Optional[set] = None,
 ) -> Generator[Tuple[List[Optional[int]], None], None, None]:
     """Batch DFlash speculative-decoding round loop (B > 1).
 
@@ -747,8 +753,8 @@ def _dflash_rounds_batch(
         if state is not None:
             state(token)
     emitted = [1] * B
-    finished = [False] * B
-    active_idx = list(range(B))  # maps active-slot → original-index
+    finished = [eos_token_ids is not None and token in eos_token_ids for token in b]
+    active_idx = [i for i in range(B) if not finished[i]]
     hidden_by_orig = [hidden[i : i + 1] for i in range(B)]
     draft_batch = (
         getattr(draft_model, "draft_batch_greedy", None) if greedy_sampling else None
@@ -760,6 +766,13 @@ def _dflash_rounds_batch(
             hidden_by_orig = [
                 h[:, -min(h.shape[1], n) :] for h, n in zip(hidden_by_orig, lengths)
             ]
+
+    if 0 < len(active_idx) < B:
+        keep_mx = mx.array(active_idx, dtype=mx.int32)
+        for c in prompt_cache:
+            if hasattr(c, "filter"):
+                c.filter(keep_mx)
+        _filter_rope_deltas(lm, keep_mx, B)
 
     total_emitted = sum(emitted)
 
@@ -916,6 +929,8 @@ def _dflash_rounds_batch(
                     tokens_out[orig] = tok
                     emitted[orig] += 1
                     if emitted[orig] >= max_tokens:
+                        finished[orig] = True
+                    if eos_token_ids is not None and tok in eos_token_ids:
                         finished[orig] = True
                     if stop_check is not None and stop_check(orig, tok):
                         finished[orig] = True
