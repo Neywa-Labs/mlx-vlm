@@ -1102,6 +1102,10 @@ def _response_tool_registry(
             continue
         chat_tool = _response_tool_to_chat_tool(plain)
         if chat_tool is None:
+            logger.warning(
+                "Ignoring unsupported Responses tool type: %r",
+                (plain or {}).get("type") if isinstance(plain, dict) else plain,
+            )
             continue
         chat_tools.append(chat_tool)
         function = chat_tool.get("function", {})
