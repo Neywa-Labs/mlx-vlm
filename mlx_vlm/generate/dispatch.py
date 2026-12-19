@@ -1130,6 +1130,7 @@ def stream_generate(
                     full_input_ids_list[: reused_prefix_len + prefix_len],
                     prompt_cache,
                     extra_hash=apc_extra_hash,
+                    is_final=prefix_len == exact_checkpoint_len,
                 )
 
         gen = generate_step(
