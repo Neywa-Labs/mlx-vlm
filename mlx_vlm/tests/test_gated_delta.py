@@ -139,3 +139,20 @@ def test_mask_and_vector_gate_keep_generic_kernels(monkeypatch):
     assert _rel_l2(y_k, y_r) < 2e-3
     assert _rel_l2(s_k, s_r) < 2e-3
     assert calls["packed"] == 0
+
+
+def test_chunked_backward_does_not_allocate_per_chunk_copies():
+    # Slicing chunk c out of each [.., nC, ..] tensor in a Python loop gave each
+    # slice a full-size VJP scatter, so backward peak memory grew with nC.
+    B, T, H, D = 1, 2048, 4, 32
+    q, k, v, g, beta, _ = _inputs(B, T, H, H, D, D, mx.float32)
+    grad = mx.grad(
+        lambda q, k, v: gd.gated_delta_chunked(q, k, v, g, beta, None, C=16)[0].sum(),
+        argnums=(0, 1, 2),
+    )
+    mx.eval(grad(q, k, v))
+    mx.clear_cache()
+    mx.reset_peak_memory()
+    base = mx.get_active_memory()
+    mx.eval(grad(q, k, v))
+    assert mx.get_peak_memory() - base < 40 * q.nbytes
