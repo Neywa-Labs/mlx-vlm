@@ -1684,6 +1684,54 @@ def test_stream_generate_counts_route_resolution_in_prompt_time(monkeypatch):
     assert result.prompt_tps == pytest.approx(1.0)
 
 
+@pytest.mark.parametrize("rounds", [2, 0])
+def test_stream_generate_reports_speculative_usage(rounds, monkeypatch):
+    drafter = SimpleNamespace(
+        speculative_total_rounds=10,
+        speculative_total_accepted=20.0,
+        speculative_total_drafted=30,
+    )
+
+    def decode(*args, **kwargs):
+        drafter.speculative_total_rounds += rounds
+        drafter.speculative_total_accepted += 5 if rounds else 0
+        drafter.speculative_total_drafted += 8 if rounds else 0
+        yield 7, mx.zeros((4,))
+        yield 8, mx.zeros((4,))
+
+    model = SimpleNamespace(config=MockConfig(), language_model=SimpleNamespace())
+    processor = SimpleNamespace(stopping_criteria=lambda token: False)
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dispatch_module,
+        "make_streaming_detokenizer",
+        lambda _: MagicMock(last_segment=""),
+    )
+    monkeypatch.setattr(dispatch_module, "generate_step", decode)
+    kwargs = dict(
+        input_ids=mx.array([[1]]),
+        pixel_values=None,
+        mask=None,
+        prompt_cache=[],
+        draft_model=drafter,
+        draft_kind="mtp",
+    )
+    *chunks, terminal = dispatch_module.stream_generate(model, processor, "", **kwargs)
+    fields = ("draft_kind", "draft_rounds", "draft_n", "draft_n_accepted")
+    expected = ("mtp", 2, 8, 5) if rounds else (None,) * 4
+    assert chunks
+    assert all(getattr(c, f) is None for c in chunks for f in fields)
+    assert tuple(getattr(terminal, f) for f in fields) == expected
+
+    processor.tokenizer = SimpleNamespace(stopping_criteria=lambda token: False)
+    result = dispatch_module.generate(
+        model, processor, "", stopping_criteria=lambda token: False, **kwargs
+    )
+    assert tuple(getattr(result, f) for f in fields) == expected
+
+
 @pytest.mark.parametrize(
     "geometry",
     ["image_grid_thw", "image_grid_hw", "image_permutations", "image_position_ids"],
