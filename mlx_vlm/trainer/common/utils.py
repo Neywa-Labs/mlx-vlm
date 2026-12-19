@@ -42,6 +42,7 @@ def iterate_batch_indices(
     world_size: int = 1,
     seed: int | None = None,
     group_key: Callable[[int], Any] | None = None,
+    start: int = 0,
 ) -> Iterator[list[int]]:
     """Yield length-grouped local indices, dropping incomplete global batches.
 
@@ -49,11 +50,14 @@ def iterate_batch_indices(
     Each rank must use the same dataset, length key, and seed. Distributed runs
     default to seed 0 so independent process RNG states cannot mix global batches.
     Single-process runs without a seed retain NumPy's global RNG behavior.
+    ``start`` skips already-consumed batches without materializing them.
     """
     if batch_size < 1 or world_size < 1:
         raise ValueError("batch_size and world_size must be positive.")
     if not 0 <= rank < world_size:
         raise ValueError("rank must be in [0, world_size).")
+    if start < 0:
+        raise ValueError("start must be non-negative.")
     if batch_size % world_size:
         raise ValueError("Global batch size must be divisible by world_size.")
     if size < batch_size:
@@ -79,8 +83,17 @@ def iterate_batch_indices(
     local_size = batch_size // world_size
     local_start = rank * local_size
     rng = batch_shuffle_rng(seed, world_size)
+    remaining = start
     while True:
         order = rng.permutation(len(batches)) if train else range(len(batches))
+        if remaining:
+            if remaining >= len(order):
+                if not train:
+                    return
+                remaining -= len(order)
+                continue
+            order = order[remaining:]
+            remaining = 0
         for position in order:
             yield batches[int(position)][local_start : local_start + local_size]
         if not train:

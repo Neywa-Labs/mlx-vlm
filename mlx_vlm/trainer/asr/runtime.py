@@ -83,7 +83,7 @@ class ASRDataset:
 
 
 def iterate_examples(
-    dataset, train=False, seed=None, *, batch_size: int, preprocess=None
+    dataset, train=False, seed=None, *, batch_size: int, preprocess=None, start=0
 ):
     """Yield lists of single examples, sharded across ranks."""
     world = mx.distributed.init()
@@ -96,6 +96,7 @@ def iterate_examples(
         rank=world.rank(),
         world_size=world.size(),
         seed=seed,
+        start=start,
     ):
         batch = [_arrays(dataset[index]) for index in indices]
         if train and preprocess is not None:

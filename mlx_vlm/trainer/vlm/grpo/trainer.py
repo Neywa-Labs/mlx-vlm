@@ -388,7 +388,7 @@ def make_task(
         compute = lambda policy, sample: compute_sample(sample)
         return partial(compute_rollout, compute=compute, with_grad=True)
 
-    def batches(dataset, train=False, seed=None):
+    def batches(dataset, train=False, seed=None, start=0):
         world = mx.distributed.init()
         for indices in iterate_batch_indices(
             len(dataset),
@@ -402,6 +402,7 @@ def make_task(
             seed=seed,
             rank=world.rank(),
             world_size=world.size(),
+            start=start,
         ):
             yield prepare_rollout(
                 model,

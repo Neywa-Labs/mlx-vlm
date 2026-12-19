@@ -624,6 +624,29 @@ def test_sampling_suppresses_only_in_vocabulary_media_slots(tmp_path):
     assert all(kw["logit_bias"] == {7: -float("inf")} for _, _, kw in calls)
 
 
+def test_rollout_batch_cursor_skips_generation_for_completed_batches(tmp_path):
+    args = settings(tmp_path)
+    model = TinyVLM()
+    rows = [row() for _ in range(4)]
+    generate, calls = sampled_stream()
+    with patch.object(
+        import_module("mlx_vlm.generate"), "generate_step", side_effect=generate
+    ):
+        trainer = Trainer(model, args, processing_class=Tokenizer(), prepared=True)
+        stream = trainer.task.batches(rows, train=True, seed=0)
+        next(stream)
+        calls_per_batch = len(calls)
+        next(stream)
+        assert calls_per_batch > 0 and len(calls) == 2 * calls_per_batch
+
+        completed_calls = len(calls)
+        resumed = trainer.task.batches(rows, train=True, seed=0, start=1)
+        next(resumed)
+
+    # start=1 seeks directly to rollout batch 1 instead of regenerating batch 0.
+    assert len(calls) - completed_calls == calls_per_batch
+
+
 def test_preformatted_grpo_prompts_bypass_template_and_preserve_text():
     prompt = "Instruction.\nUser: What is 2 + 2?\nAssistant:"
     seen = []
