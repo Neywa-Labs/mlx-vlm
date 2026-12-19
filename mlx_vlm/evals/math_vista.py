@@ -74,11 +74,13 @@ def normalize_answer(response: str, problem: dict) -> Optional[str]:
                 return choices[idx]
 
         # Try to find "the answer is X" or "answer: X" patterns near the end
+        # The letter must stand alone: "the answer is clearly (B)" is B, not the
+        # "c" of "clearly".
         answer_patterns = [
-            r"(?:the\s+)?answer\s+is\s+\(?([A-Z])\)?",
-            r"answer:\s*\(?([A-Z])\)?",
-            r"choose\s+\(?([A-Z])\)?",
-            r"option\s+\(?([A-Z])\)?",
+            r"(?:the\s+)?answer\s+is\s+\(?([A-Z])\b\)?",
+            r"answer:\s*\(?([A-Z])\b\)?",
+            r"choose\s+\(?([A-Z])\b\)?",
+            r"option\s+\(?([A-Z])\b\)?",
         ]
 
         # Search from the end of the response (last 500 chars)
@@ -92,12 +94,17 @@ def normalize_answer(response: str, problem: dict) -> Optional[str]:
                 if 0 <= idx < len(choices):
                     return choices[idx]
 
-        # Look for patterns like "(A)", "A)", "A.", "A" - prioritize from the end
-        matches = list(re.finditer(r"\(?([A-Z])\)?\.?", response.upper()))
+        # Look for patterns like "(A)", "A)", "A.", "A" - prioritize from the end.
+        # Matched on the original case: upper-casing the text first turned the
+        # article "a" in "which is a good fit" into option A. A lowercase letter
+        # counts only as "(b)" or as the whole response.
+        matches = list(
+            re.finditer(r"\b([A-Z])\b|\(([a-z])\)|^\s*([a-z])\s*$", response)
+        )
         if matches:
             # Try the last few matches first
             for match in reversed(matches[-5:]):
-                letter = match.group(1)
+                letter = "".join(g for g in match.groups() if g).upper()
                 idx = ord(letter) - ord("A")
                 if 0 <= idx < len(choices):
                     return choices[idx]
