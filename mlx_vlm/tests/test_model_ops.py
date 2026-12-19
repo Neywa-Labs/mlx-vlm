@@ -3809,6 +3809,44 @@ def test_convert_dtype_round_trip_preserves_cast_exclusions(tmp_path, dtype, qua
             source = destination
 
 
+@pytest.mark.parametrize("quantize", [False, True])
+def test_convert_mtp_forwards_quantization_mode(tmp_path, quantize):
+    from mlx_vlm.convert import convert
+    from mlx_vlm.tests.test_models import model_case
+
+    config = model_case("qwen3_5")["config"]
+    source = tmp_path / "source"
+    source.mkdir()
+    model = qwen35.Model(qwen35.ModelConfig.from_dict(config))
+    mx.save_safetensors(
+        str(source / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    (source / "config.json").write_text(json.dumps(config))
+    splitter = SimpleNamespace(split=MagicMock())
+
+    with (
+        patch("mlx_vlm.utils.load_processor", return_value=SimpleNamespace()),
+        patch(
+            "mlx_vlm.speculative.drafters.mtp_split.detect_mtp_splitter",
+            return_value=splitter,
+        ),
+    ):
+        convert(
+            str(source),
+            str(tmp_path / "converted"),
+            quantize=quantize,
+            q_bits=4,
+            q_group_size=32,
+            q_mode="mxfp4",
+            mtp=True,
+        )
+
+    splitter.split.assert_called_once()
+    options = splitter.split.call_args.kwargs
+    assert options["q_bits"] == (4 if quantize else None)
+    assert options["q_mode"] == ("mxfp4" if quantize else None)
+
+
 @pytest.mark.parametrize(
     "model_type,quant_method,nested",
     [
