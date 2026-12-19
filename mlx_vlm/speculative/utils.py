@@ -351,6 +351,7 @@ def run_speculative_rounds(
     draft_block_size: Optional[int] = None,
     sampler_is_greedy: bool = False,
     thinking_budget_criteria: Optional[Any] = None,
+    draft_prefilled: bool = False,
 ) -> Generator[Tuple[Any, mx.array], None, None]:
     B = input_ids.shape[0]
     _validate_speculative_sampling(draft_model, sampler_is_greedy)
@@ -370,6 +371,7 @@ def run_speculative_rounds(
                 hidden,
                 shared_kv_states,
                 prompt_tokens=input_ids,
+                draft_prefilled=draft_prefilled,
                 thinking_budget_criteria=thinking_budget_criteria,
                 first_bonus=bonus,
                 max_tokens=max_tokens,
