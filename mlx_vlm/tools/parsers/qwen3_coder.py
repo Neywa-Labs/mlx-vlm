@@ -24,7 +24,7 @@ _obj_types = {"object", "array", "arr"}
 
 
 def _unwrap_union(schema: Any) -> dict:
-    """Rewrite "X or null" as the schema of X with ``nullable`` set.
+    """Normalize union parameters for both streaming and final parsing.
 
     ``union`` marks the result: a value that does not convert stays text.
     """
@@ -40,13 +40,19 @@ def _unwrap_union(schema: Any) -> dict:
     if not isinstance(options, list):
         return schema
     others = [_unwrap_union(o) for o in options if o != {"type": "null"}]
+    nullable = (
+        len(others) < len(options)
+        or bool(schema.get("nullable"))
+        or any(o.get("nullable") for o in others)
+    )
+    # XML carries text. If a string is allowed, preserve values such as "123"
+    # instead of guessing their type after the stream has already emitted them.
+    if any(str(o.get("type")).strip().lower() in _string_types for o in others):
+        return {"type": "string", "nullable": nullable, "union": True}
     if len(others) == 1:
-        inner = others[0]
-        nullable = len(options) > 1 or schema.get("nullable") or inner.get("nullable")
-        return {**inner, "nullable": nullable, "union": True}
+        return {**others[0], "nullable": nullable, "union": True}
     if types:
-        # Several types: "object" reads JSON, "any" reads Python literals.
-        return {"type": "any" if "string" in types else "object", "union": True}
+        return {"type": "object", "union": True}
     return schema
 
 
