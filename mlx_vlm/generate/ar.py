@@ -853,6 +853,38 @@ def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
     return mx.concatenate(rows, axis=0)
 
 
+# Media masks where multimodal processors such as Gemma3 and Gemma4 use 0 for
+# text. A text-only row batched with image rows lacks these keys, so it gets
+# an all-zeros row. Dropping it would shift every later row. HRM's
+# token_type_ids differ, but HRM sends them on every row.
+_ZERO_FILL_PROMPT_KWARGS = frozenset(
+    {"mm_token_type_ids", "token_type_ids", "visual_pos_masks"}
+)
+
+
+def _align_per_row_prompt_kwargs(
+    key: str, indexed_rows: List[Tuple[int, mx.array]], batch_size: int
+) -> List[mx.array]:
+    """Return one row of ``key`` per batch row, zero-filling missing rows.
+
+    Fills only keys in ``_ZERO_FILL_PROMPT_KWARGS``. Returns other keys'
+    rows unchanged.
+    """
+    rows = [row for _, row in indexed_rows]
+    if len(rows) == batch_size or key not in _ZERO_FILL_PROMPT_KWARGS:
+        return rows
+    shapes = [row.shape for row in rows]
+    if any(shape != shapes[0] for shape in shapes):
+        raise ValueError(
+            f"Cannot zero-fill {key!r} for missing batch rows: present rows "
+            f"have different shapes {shapes}"
+        )
+    aligned: List[Optional[mx.array]] = [None] * batch_size
+    for row_index, row in indexed_rows:
+        aligned[row_index] = row
+    return [row if row is not None else mx.zeros_like(rows[0]) for row in aligned]
+
+
 def _merge_prefill_prompt_kwargs(
     prompt_kwargs_list: List[Optional[dict]],
     input_ids: List[List[int]],
@@ -894,11 +926,13 @@ def _merge_prefill_prompt_kwargs(
                     row_v = _pad_sequence_aligned_prompt_kwarg(
                         k, row_v, max_length, left=True
                     )
-                per_row_keys.setdefault(k, []).append(row_v)
+                per_row_keys.setdefault(k, []).append((i, row_v))
             elif k not in merged_kwargs:
                 merged_kwargs[k] = v
     for k, vs in per_row_keys.items():
-        merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+        merged_kwargs[k] = _concat_prompt_kwarg_rows(
+            k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+        )
 
     return inputs_embeds, merged_kwargs
 
@@ -3204,11 +3238,13 @@ class BatchGenerator:
                             max_suffix_len,
                             left=False,
                         )
-                    per_row_keys.setdefault(k, []).append(row_v)
+                    per_row_keys.setdefault(k, []).append((i, row_v))
                 elif k not in merged_kwargs:
                     merged_kwargs[k] = v
         for k, vs in per_row_keys.items():
-            merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+            merged_kwargs[k] = _concat_prompt_kwarg_rows(
+                k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+            )
 
         apc_mode = getattr(self, "apc_mode", "block")
         # bits + group_size + scheme so warm restore matches live _make_cache

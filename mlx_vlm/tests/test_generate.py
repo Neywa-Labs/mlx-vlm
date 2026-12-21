@@ -2230,6 +2230,69 @@ def test_cold_batch_merges_mixed_text_and_mrope_position_ids():
     assert prompt_kwargs["position_ids"][0, 1].tolist() == [7, 7, 7]
 
 
+@pytest.mark.parametrize("text_first", [True, False])
+def test_cold_batch_zero_fills_media_kwargs_for_text_only_rows(text_first):
+    # Regression for #2448: the text row was dropped from media kwargs,
+    # which moved the image row's values to row 0.
+    image_row = {
+        "inputs_embeds": mx.ones((1, 4, 3)) * 2,
+        "mm_token_type_ids": mx.array([[0, 1, 1, 0]], dtype=mx.int32),
+        "token_type_ids": mx.array([[0, 2, 2, 0]], dtype=mx.int32),
+        "visual_pos_masks": mx.array([[0, 1, 1, 0]], dtype=mx.bool_),
+    }
+    text_row = {"inputs_embeds": mx.ones((1, 2, 3))}
+    rows = [text_row, image_row] if text_first else [image_row, text_row]
+    input_ids = [[1, 2], [3, 4, 5, 6]] if text_first else [[3, 4, 5, 6], [1, 2]]
+
+    _, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(rows, input_ids)
+
+    text_idx, image_idx = (0, 1) if text_first else (1, 0)
+    assert prompt_kwargs["mm_token_type_ids"].shape == (2, 4)
+    assert prompt_kwargs["mm_token_type_ids"][text_idx].tolist() == [0, 0, 0, 0]
+    assert prompt_kwargs["mm_token_type_ids"][image_idx].tolist() == [0, 1, 1, 0]
+    assert prompt_kwargs["token_type_ids"][text_idx].tolist() == [0, 0, 0, 0]
+    assert prompt_kwargs["token_type_ids"][image_idx].tolist() == [0, 2, 2, 0]
+    assert prompt_kwargs["visual_pos_masks"][text_idx].tolist() == [False] * 4
+    assert prompt_kwargs["visual_pos_masks"][image_idx].tolist() == [
+        False,
+        True,
+        True,
+        False,
+    ]
+
+
+def test_cold_batch_zero_fills_longer_text_row_between_image_rows():
+    rows = [
+        {
+            "inputs_embeds": mx.ones((1, 2, 2)),
+            "mm_token_type_ids": mx.array([[1, 1]], dtype=mx.int32),
+        },
+        {"inputs_embeds": mx.ones((1, 4, 2))},
+        {
+            "inputs_embeds": mx.ones((1, 3, 2)),
+            "mm_token_type_ids": mx.array([[0, 2, 2]], dtype=mx.int32),
+        },
+    ]
+
+    _, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(
+        rows, [[1, 2], [3, 4, 5, 6], [7, 8, 9]]
+    )
+
+    assert prompt_kwargs["mm_token_type_ids"].tolist() == [
+        [0, 0, 1, 1],
+        [0, 0, 0, 0],
+        [0, 0, 2, 2],
+    ]
+
+
+def test_align_per_row_prompt_kwargs_rejects_mismatched_shapes():
+    a = mx.zeros((1, 3), dtype=mx.int32)
+    b = mx.zeros((1, 4), dtype=mx.int32)
+
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        ar_module._align_per_row_prompt_kwargs("mm_token_type_ids", [(0, a), (2, b)], 3)
+
+
 def test_prompt_processing_batch_slices_native_mrope_position_ids():
     batch = object.__new__(PromptProcessingBatch)
     position_ids = mx.arange(3 * 2 * 5, dtype=mx.int32).reshape(3, 2, 5)
@@ -2313,6 +2376,87 @@ def test_mixed_apc_batch_strips_private_kwargs_before_prefill(budget, chunk_size
     assert "_apc_image_hash" not in captured["prompt_kwargs"]
     assert "_apc_semantic_hash" not in captured["prompt_kwargs"]
     assert captured["prompt_kwargs"]["keep_tensor"].shape == (2, 1)
+
+
+def test_mixed_apc_batch_zero_fills_media_kwargs_for_text_only_rows():
+    # Regression for #2448 in the mixed warm/cold APC prefill.
+    bg = object.__new__(BatchGenerator)
+    bg.apc_manager = object()
+    bg.model = SimpleNamespace(layers=[object()])
+    bg.prefill_step_size = None
+    bg.kv_bits = None
+    bg.kv_group_size = 64
+    bg.kv_quant_scheme = "affine"
+    bg._wire_stack = None
+
+    captured = {}
+
+    def fake_prompt_batch(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    sequences = [
+        (
+            1,
+            list(range(8)),
+            1,
+            {
+                "inputs_embeds": mx.ones((1, 8, 4)),
+                "mm_token_type_ids": mx.array(
+                    [[0, 0, 1, 1, 1, 0, 0, 0]], dtype=mx.int32
+                ),
+                "token_type_ids": mx.array([[0, 0, 2, 2, 2, 0, 0, 0]], dtype=mx.int32),
+                "visual_pos_masks": mx.array(
+                    [[0, 0, 1, 1, 1, 0, 0, 0]], dtype=mx.bool_
+                ),
+            },
+            [],
+            None,
+        ),
+        (
+            2,
+            list(range(6)),
+            1,
+            {"inputs_embeds": mx.ones((1, 6, 4))},
+            [],
+            None,
+        ),
+    ]
+    picks = [
+        {
+            "matched_blocks": [],
+            "prefix_len": 4,
+            "extra_hash": 7,
+            "full_input_ids": list(range(8)),
+        },
+        None,
+    ]
+
+    with (
+        patch.object(BatchGenerator, "_apc_pick_for", side_effect=picks),
+        patch.object(
+            ar_module._apc, "make_warm_batch_kv_cache_multi", return_value=([], 4)
+        ),
+        patch.object(generate_module, "PromptProcessingBatch", fake_prompt_batch),
+    ):
+        batch = bg._build_mixed_prompt_batch(sequences)
+
+    assert batch is not None
+    prompt_kwargs = captured["prompt_kwargs"]
+    # The warm row keeps positions 4 to 7, right-padded to the cold row's
+    # length. The cold text row is all zeros.
+    assert prompt_kwargs["mm_token_type_ids"].tolist() == [
+        [1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+    ]
+    assert prompt_kwargs["token_type_ids"].tolist() == [
+        [2, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+    ]
+    assert prompt_kwargs["visual_pos_masks"].tolist() == [
+        [True, False, False, False, False, False],
+        [False] * 6,
+    ]
 
 
 def test_apc_pick_rejects_image_tokens_and_releases_blocks():
