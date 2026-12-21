@@ -41,6 +41,15 @@ def apply_rotary_pos_emb_vision(tensor, freqs) -> mx.array:
     return output.astype(orig_dtype)
 
 
+def _sdpa_padding_enabled():
+    # MLX caches the first default on this thread. Match its sentinel so we
+    # don't force padding on subsequent short or masked SDPA calls (MLX #5126).
+    if mx.__version__.startswith("0.32."):
+        return mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1) == 1
+    padding = mx.config.get("MLX_SDPA_PAD_HEAD_DIM", -1)
+    return padding < 0 or padding == 1
+
+
 def _rotary_qkv(projected, freqs, num_heads):
     batch, seq, _ = projected.shape
     qkv = projected.reshape(batch, seq, 3, num_heads, -1).transpose(2, 0, 1, 3, 4)
@@ -290,7 +299,7 @@ class Attention(nn.Module):
             and hasattr(mx.metal, "is_nax_available")
             and mx.metal.is_nax_available()
             and hasattr(mx, "config")
-            and mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1) == 1
+            and _sdpa_padding_enabled()
         ):
             q, k, v = fused_rotary_qkv(projected, rotary_pos_emb)
         else:

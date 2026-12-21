@@ -777,8 +777,24 @@ def test_paddle_rotary_qkv_gradients():
         assert mx.allclose(got, want, atol=1e-5, rtol=1e-5).item()
 
 
+@pytest.mark.parametrize("version,default", [("0.32.5", 1), ("0.33.0", -1)])
+def test_paddle_rotary_padding_default(version, default):
+    from mlx_vlm.models.paddleocr_vl import vision
+
+    # Simulate the first read on a fresh thread without changing MLX settings.
+    with (
+        patch.object(mx, "__version__", version),
+        patch.object(mx, "config", create=True) as config,
+    ):
+        config.get.side_effect = lambda key, fallback: fallback
+        assert vision._sdpa_padding_enabled()
+        config.get.assert_called_once_with("MLX_SDPA_PAD_HEAD_DIM", default)
+
+
 @_metal_only
-@pytest.mark.parametrize("padding,disable_nax", [(0, False), (1, False), (1, True)])
+@pytest.mark.parametrize(
+    "padding,disable_nax", [(0, False), (1, False), (1, True), (-1, False)]
+)
 def test_paddle_rotary_attention_dispatch(padding, disable_nax):
     from mlx_vlm.models.paddleocr_vl import vision
 
@@ -800,7 +816,8 @@ def test_paddle_rotary_attention_dispatch(padding, disable_nax):
         fn.assert_not_called()
         layer.eval()
         actual = layer(x, cu, freqs)
-        if nax and padding:
+        auto = padding < 0 and not mx.__version__.startswith("0.32.")
+        if nax and (padding == 1 or auto):
             fn.assert_called_once()
         else:
             fn.assert_not_called()
