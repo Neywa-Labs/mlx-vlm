@@ -39,7 +39,8 @@ def _unwrap_union(schema: Any) -> dict:
         return schema
     if not isinstance(options, list):
         return schema
-    others = [_unwrap_union(o) for o in options if o != {"type": "null"}]
+    others = [_unwrap_union(o) for o in options]
+    others = [o for o in others if o.get("type") != "null"]
     nullable = (
         len(others) < len(options)
         or bool(schema.get("nullable"))

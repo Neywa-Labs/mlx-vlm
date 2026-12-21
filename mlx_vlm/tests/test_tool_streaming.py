@@ -462,6 +462,11 @@ def test_token_limit_preserves_incomplete_stream_status():
         ({"type": ["integer", "string"]}, "123", "123"),
         ({"type": ["string", "integer"]}, "null", "null"),
         ({"type": ["string", "integer", "null"]}, "null", None),
+        (
+            {"anyOf": [{"type": "string"}, {"type": "null", "description": "x"}]},
+            "null",
+            None,
+        ),
         ({"anyOf": [{"type": "string"}, {"type": "integer"}]}, "123", "123"),
         ({"type": ["object", "array"]}, '{"k": true}', {"k": True}),
         (
