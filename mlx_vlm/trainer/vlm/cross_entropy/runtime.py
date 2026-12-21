@@ -362,6 +362,18 @@ def collate_vlm_batch(
     attention_batch = np.zeros((len(samples), padded_length), dtype=np.int32)
     completion_batch = np.zeros((len(samples), padded_length), dtype=np.int32)
     for row, (token_ids, mask) in enumerate(zip(ids, masks)):
+        # Causal training passes input_ids[:, :-1] to the model. A placeholder
+        # in the final column would lose its input slot but keep its features.
+        if (
+            image_token_id is not None
+            and len(token_ids) == padded_length
+            and token_ids[-1] == image_token_id
+            and any(samples[row].get(key) is not None for key in _IMAGE_FIELDS)
+        ):
+            raise ValueError(
+                f"The causal shift would remove image placeholders in VLM row {row}. "
+                "Leave room for a token after the image or increase max_seq_length."
+            )
         input_batch[row, : len(token_ids)] = token_ids
         attention_batch[row, : len(mask)] = mask
         if has_completion:
