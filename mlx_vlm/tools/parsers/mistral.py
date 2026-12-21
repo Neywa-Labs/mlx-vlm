@@ -10,7 +10,7 @@ import regex as re
 #   - v11/tekken tokenizer: ``name[ARGS]{json}`` (Mistral-Small-3.x, Devstral)
 #   - classic v3 tokenizer: a JSON array ``[{"name": ..., "arguments": ...}]``
 #     (Mistral-7B-v0.3, Mixtral, Ministral-8B)
-_tool_call_regex = re.compile(r"\s*(\w+)\[ARGS\]\s*(\{.*\})", re.DOTALL)
+_tool_call_regex = re.compile(r"\s*([\w-]+)\[ARGS\]\s*(\{.*\})", re.DOTALL)
 
 tool_call_start = "[TOOL_CALLS]"
 tool_call_end = ""
