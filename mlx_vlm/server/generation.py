@@ -1,10 +1,10 @@
-import gc
 import logging
 import os
 import time
 from collections import deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from queue import Empty as QueueEmpty
 from queue import Queue
 from threading import Event, Lock, Thread
@@ -31,10 +31,12 @@ from ..generate import (  # noqa: F401 - compatibility re-exported by server.__i
     _make_cache,
     wired_limit,
 )
+from ..generate.common import DiffusionRNG, generation_stream
 from ..generate.diffusion import (
     is_diffusion_model,
     stream_diffusion_generate_from_kwargs,
 )
+from ..load_progress import ModelLoadCancelled
 from ..models.cache import cache_nbytes
 from ..sample_utils import (
     apply_p_less,
@@ -50,7 +52,13 @@ from ..sample_utils import (
 from ..speculative.utils import speculative_stats_since, speculative_stats_snapshot
 from ..structured import ThinkingAwareLogitsProcessor
 from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
-from ..utils import ThinkingBudgetCriteria, load, prepare_inputs, resolve_eos_token_ids
+from ..utils import (
+    ThinkingBudgetCriteria,
+    load,
+    prepare_inputs,
+    resolve_eos_token_ids,
+    should_add_special_tokens,
+)
 from ..vision_cache import processed_image_key
 from .runtime import runtime
 from .sessions import DecodeProgress, InferenceSession
@@ -62,6 +70,18 @@ DEFAULT_LOG_PROGRESS_INTERVAL = 10
 DEFAULT_ENABLE_THINKING = False
 METRICS_HISTORY_LIMIT = 100
 METRICS_RECENT_LIMIT = 32
+_DRAFT_BLOCK_SIZE_FROM_ENV = object()
+_WORKER_STOPPED = "The generation worker stopped. Retry the request."
+_BATCH_SETTINGS = (
+    "temperature",
+    "top_p",
+    "top_k",
+    "seed",
+    "top_n_sigma",
+    "p_less",
+    "typical_p",
+    "logprobs",
+)
 
 
 class PromptTooLongError(ValueError):
@@ -73,6 +93,33 @@ def _get_draft_block_size_from_env():
     return int(draft_block_size_str) if draft_block_size_str else None
 
 
+def get_trust_remote_code():
+    return os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
+
+
+def load_local_drafter(target, path, kind, block_size):
+    """Load a local drafter, retaining autoregressive fallback on incompatibility."""
+    path = path or os.environ.get("MLX_VLM_DRAFT_MODEL")
+    kind = kind or os.environ.get("MLX_VLM_DRAFT_KIND")
+    if not path:
+        return None, None
+    from ..speculative.drafters import load_drafter, validate_drafter_compatibility
+
+    draft, resolved_kind = load_drafter(
+        path, kind=kind, trust_remote_code=get_trust_remote_code()
+    )
+    try:
+        validate_drafter_compatibility(target, draft, resolved_kind)
+    except ValueError as exc:
+        logger.warning(
+            "Speculative drafter is incompatible with the target model; "
+            "falling back to autoregressive generation: %s",
+            exc,
+        )
+        return None, None
+    return draft, resolved_kind
+
+
 def _notify_queues(queues, *items):
     for queue in queues:
         for item in items:
@@ -80,6 +127,15 @@ def _notify_queues(queues, *items):
                 queue.put(item)
             except Exception:
                 break
+
+
+def _close_batch(engine):
+    close = getattr(engine, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            logger.exception("Error closing generation batch")
 
 
 def get_prefill_step_size():
@@ -595,7 +651,9 @@ def _build_metrics_envelope(
     }
 
 
-def load_model_resources(model_path: str, adapter_path: Optional[str]):
+def load_model_resources(
+    model_path: str, adapter_path: Optional[str], *, progress_callback=None
+):
     """
     Loads model, processor, and config based on paths.
     Handles potential loading errors.
@@ -605,16 +663,28 @@ def load_model_resources(model_path: str, adapter_path: Optional[str]):
         if adapter_path:
             logger.info("Loading adapter: %s", adapter_path)
         # Use the load function from utils.py which handles path resolution and loading
-        trust_remote_code = (
-            os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
+        trust_remote_code = get_trust_remote_code()
+        progress_kwargs = (
+            {"progress_callback": progress_callback}
+            if progress_callback is not None
+            else {}
         )
-        model, processor = load(
-            model_path,
-            adapter_path,
-            trust_remote_code=trust_remote_code,
-            expert_cache_gb=get_expert_cache_gb(),
-            max_kv_size=get_configured_context_limit(),
-        )
+        if runtime.distributed_worker is not None:
+            model, processor = runtime.distributed_worker.load(
+                model_path,
+                adapter_path,
+                trust_remote_code=trust_remote_code,
+                **progress_kwargs,
+            )
+        else:
+            model, processor = load(
+                model_path,
+                adapter_path,
+                trust_remote_code=trust_remote_code,
+                expert_cache_gb=get_expert_cache_gb(),
+                max_kv_size=get_configured_context_limit(),
+                **progress_kwargs,
+            )
         if hasattr(model, "system_one"):
             from ..models.d1_lfm3_vl.d1 import REFUSAL
 
@@ -622,6 +692,8 @@ def load_model_resources(model_path: str, adapter_path: Optional[str]):
         config = model.config
         logger.info("Model and processor loaded successfully.")
         return model, processor, config
+    except ModelLoadCancelled:
+        raise
     except Exception as e:
         logger.exception("Error loading model %s: %s", model_path, e)
         raise HTTPException(status_code=400, detail=f"Failed to load model: {e}")
@@ -684,6 +756,7 @@ class GenerationArguments:
     # Internal rendered boundary, never accepted as an unchecked token offset.
     cache_prefix: Optional[str] = None
     cache_checkpoint_len: int = 0
+    emit_prompt_progress: bool = False
 
     def __post_init__(self):
         self.temperature = clamp_temperature(self.temperature)
@@ -815,6 +888,11 @@ class QueuedGenerationRequest:
     queued_at: float = field(default_factory=time.perf_counter)
     session: Optional[InferenceSession] = None
 
+    def fail(self, error):
+        _notify_queues((self.rqueue,), error, None)
+        if self.session is not None and self.session is not self.rqueue:
+            _notify_queues((self.session,), error, None)
+
 
 @dataclass
 class GenerationMetrics:
@@ -923,6 +1001,7 @@ class StreamingToken:
     cached_tokens: int = 0
     token_count: int = 1
     emitted_at: Optional[float] = None
+    prompt_progress: Optional[dict] = None
 
 
 class _DiffusionBlockEmitter:
@@ -1067,8 +1146,12 @@ class ResponseGenerator:
         draft_model_path: Optional[str] = None,
         draft_kind: Optional[str] = None,
         prefill_step_size: Optional[int] = None,
+        load_progress_callback=None,
+        draft_block_size=_DRAFT_BLOCK_SIZE_FROM_ENV,
+        draft_loader=load_local_drafter,
     ):
         self.model_path = model_path
+        self.load_progress_callback = load_progress_callback
         self.adapter_path = adapter_path
         self.model = None
         self.processor = None
@@ -1077,6 +1160,8 @@ class ResponseGenerator:
         self.vision_cache = vision_cache
         self.draft_model_path = draft_model_path
         self.draft_kind_override = draft_kind
+        self.draft_block_size = draft_block_size
+        self.draft_loader = draft_loader
         self.draft_model = None
         self.kv_bits = kv_bits
         self.kv_key_bits = kv_key_bits
@@ -1096,12 +1181,16 @@ class ResponseGenerator:
         self.apc_mode = None
         self.tokenizer = None
         self.requests: Queue = Queue()
+        self._admission_lock = Lock()
         self._stop = False
         self._ready = Event()
         self._load_error: Optional[Exception] = None
         self._cancelled: set = set()
         self._cancel_lock = Lock()
         self._tokenizer_lock = Lock()
+        self._gpu_drained = False
+        if runtime.distributed_worker is not None:
+            runtime.distributed_worker.track_generator(self)
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -1114,14 +1203,32 @@ class ResponseGenerator:
         )
 
     def stop_and_join(self, timeout: float = 10.0):
-        self._stop = True
-        self.requests.put(None)
+        with self._admission_lock:
+            self._stop = True
+            self.requests.put(None)
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
             logger.info(
                 "Generation thread still draining in-flight requests; "
                 "letting it finish in the background."
             )
+
+    def worker_exited(self) -> bool:
+        """True once the generation thread has ended and can take no requests."""
+        thread = getattr(self, "_thread", None)
+        return thread is not None and not thread.is_alive()
+
+    def _fail_queued_requests(self):
+        # Nothing reads the queue once the worker ends; answer what is left so
+        # those callers do not block until their client times out.
+        error = self._load_error or RuntimeError(_WORKER_STOPPED)
+        while True:
+            try:
+                request = self.requests.get_nowait()
+            except QueueEmpty:
+                return
+            if request is not None:
+                request.fail(error)
 
     def wait_until_ready(self, timeout: Optional[float] = None):
         if not self._ready.wait(timeout):
@@ -1158,9 +1265,14 @@ class ResponseGenerator:
                 pass
 
     def _initialize_model(self):
+        callback = getattr(self, "load_progress_callback", None)
         model, processor, config = load_model_resources(
-            self.model_path, self.adapter_path
+            self.model_path,
+            self.adapter_path,
+            **({"progress_callback": callback} if callback is not None else {}),
         )
+        if callback is not None:
+            callback({"stage": "initializing_generator"})
 
         stop_tokens = set(
             resolve_eos_token_ids(
@@ -1171,42 +1283,34 @@ class ResponseGenerator:
         stop_tokens.update(getattr(processor, "additional_eos_token_ids", ()))
 
         draft_model = None
-        draft_kind = self.draft_kind_override or os.environ.get("MLX_VLM_DRAFT_KIND")
-        draft_model_path = self.draft_model_path or os.environ.get(
-            "MLX_VLM_DRAFT_MODEL"
-        )
+        draft_kind = self.draft_kind_override
+        draft_model_path = self.draft_model_path
+        draft_loader = getattr(self, "draft_loader", load_local_drafter)
         if draft_model_path:
-            from ..speculative.drafters import (
-                load_drafter,
-                validate_drafter_compatibility,
-            )
-
+            if callback is not None:
+                callback({"stage": "loading_draft", "draft_model": draft_model_path})
             logger.info(
                 "Loading speculative drafter (%s): %s",
                 draft_kind or "auto",
                 draft_model_path,
             )
-            draft_model, resolved_kind = load_drafter(draft_model_path, kind=draft_kind)
-            if draft_kind is None:
+        if draft_loader is not None:
+            draft_model, resolved_kind = draft_loader(
+                model,
+                draft_model_path,
+                draft_kind,
+                self._effective_draft_block_size(),
+            )
+            if draft_model is not None and draft_kind is None:
                 logger.info("Auto-detected speculative draft kind: %s", resolved_kind)
-            elif resolved_kind != draft_kind:
+            elif draft_model is not None and resolved_kind != draft_kind:
                 logger.warning(
                     "Drafter requires draft kind %s; using it instead of %s.",
                     resolved_kind,
                     draft_kind,
                 )
             draft_kind = resolved_kind
-            try:
-                validate_drafter_compatibility(model, draft_model, draft_kind)
-            except ValueError as e:
-                logger.warning(
-                    "Speculative drafter is incompatible with the target model; "
-                    "falling back to autoregressive generation: %s",
-                    e,
-                )
-                draft_model = None
-                draft_kind = None
-            else:
+            if draft_model is not None:
                 logger.info("Drafter ready; speculative decoding enabled.")
 
         self.model = model
@@ -1223,6 +1327,14 @@ class ResponseGenerator:
             language_model = getattr(model, "language_model", model)
             self.apc_mode = _apc.model_apc_mode(language_model)
 
+    def _effective_draft_block_size(self):
+        size = getattr(self, "draft_block_size", _DRAFT_BLOCK_SIZE_FROM_ENV)
+        return (
+            _get_draft_block_size_from_env()
+            if size is _DRAFT_BLOCK_SIZE_FROM_ENV
+            else size
+        )
+
     def generate(
         self,
         prompt: str,
@@ -1233,11 +1345,17 @@ class ResponseGenerator:
         session: Optional[InferenceSession] = None,
     ) -> Tuple[GenerationContext, "_TokenIterator"]:
         self.wait_until_ready()
+        if self._stop:
+            raise RuntimeError(_WORKER_STOPPED)
         args = args or GenerationArguments(max_tokens=get_server_max_tokens())
-        if session is not None and is_diffusion_model(self.model):
-            raise ValueError(
-                "Inference checkpoints currently require an autoregressive model."
+        if (
+            session is not None
+            and is_diffusion_model(self.model)
+            and not callable(
+                getattr(self.model.language_model, "generate_blocks", None)
             )
+        ):
+            raise ValueError("This diffusion model does not expose resumable blocks.")
         if self.draft_model is not None and args.logits_processors is not None:
             raise ValueError(
                 "Structured response_format is not supported with speculative decoding."
@@ -1268,6 +1386,10 @@ class ResponseGenerator:
         prompt_tokens = _count_prompt_tokens(raw_inputs)
         _check_configured_context_budget(prompt_tokens, args.max_tokens)
 
+        # Evaluate lazy processor outputs (including nested crops and masks)
+        # on the request thread whose MLX streams own them.
+        mx.eval(raw_inputs)
+
         apc_semantic_hash = None
         if getattr(self, "apc_mode", None) is not None:
             pixel_values = raw_inputs.get("pixel_values")
@@ -1282,12 +1404,22 @@ class ResponseGenerator:
                 media={
                     "audio": raw_inputs.get("input_features"),
                     "video": raw_inputs.get("pixel_values_videos"),
+                    "second_per_grid_ts": _apc.video_timing_key(raw_inputs),
                 },
                 model=getattr(self.model, "language_model", self.model),
                 processor=self.processor,
             )
 
         request_id = f"{id(rqueue):x}"
+        if runtime.distributed_worker is not None:
+            from .distributed_schedule import request_scope
+
+            scope = request_scope.get()
+            if scope is None:
+                raise ValueError(
+                    "Distributed generation requires a coordinator request ID"
+                )
+            request_id = scope.next_id()
         queued_request = QueuedGenerationRequest(
             rqueue=rqueue,
             raw_inputs=raw_inputs,
@@ -1312,7 +1444,10 @@ class ResponseGenerator:
             len(audio or []),
             len(videos or []),
         )
-        self.requests.put(queued_request)
+        with self._admission_lock:
+            if self._stop:
+                raise RuntimeError(_WORKER_STOPPED)
+            self.requests.put(queued_request)
 
         # Block until the GPU thread sends back the context
         ctx = rqueue.get()
@@ -1331,11 +1466,8 @@ class ResponseGenerator:
         self, prompt, images=None, audio=None, videos=None, **preprocessing_kwargs
     ) -> dict:
         """CPU-only: tokenize text, load/resize images. Thread-safe."""
-        add_special_tokens = (
-            getattr(self.processor, "chat_template", None) is None
-            if self.model.config.model_type
-            in ["gemma3", "gemma3n", "gemma4", "gemma4_unified"]
-            else True
+        add_special_tokens = should_add_special_tokens(
+            self.model.config.model_type, self.processor
         )
         image_token_index = getattr(self.model.config, "image_token_index", None)
         return prepare_inputs(
@@ -1386,10 +1518,31 @@ class ResponseGenerator:
             "queued_at": request.queued_at,
             "prefill_started_at": now,
             "prefill_processed": -1,
+            "emit_prompt_progress": request.args.emit_prompt_progress,
+            "prompt_tokens": request.prompt_tokens,
             "generated_tokens": 0,
             "decode_started_at": None,
             "last_token_at": None,
         }
+
+    @staticmethod
+    def _emit_prompt_progress(info, status, processed, total):
+        queue = info.get("rqueue")
+        if queue is not None and info.get("emit_prompt_progress", False):
+            queue.put(
+                StreamingToken(
+                    text="",
+                    token=0,
+                    logprobs=0,
+                    finish_reason=None,
+                    token_count=0,
+                    prompt_progress={
+                        "status": status,
+                        "processed_tokens": int(processed),
+                        "total_tokens": int(total),
+                    },
+                )
+            )
 
     def _log_prefill_progress(self, batch_gen, active: dict) -> None:
         """Report each chunked-prefill step without changing generation output."""
@@ -1430,6 +1583,7 @@ class ResponseGenerator:
             if processed <= int(info.get("prefill_processed", -1)):
                 continue
             info["prefill_processed"] = processed
+            self._emit_prompt_progress(info, "in_progress", processed, total)
             percent = 100.0 * processed / total if total > 0 else 100.0
             logger.info(
                 "Prefill progress: request=%s tokens=%d/%d (%.1f%%)",
@@ -1448,6 +1602,9 @@ class ResponseGenerator:
         if prompt_time <= 0 and prompt_tps > 0:
             prompt_time = prompt_tokens / prompt_tps
         info["prefill_processed"] = prompt_tokens
+        ResponseGenerator._emit_prompt_progress(
+            info, "completed", prompt_tokens, prompt_tokens
+        )
         logger.info(
             "Prefill completed: request=%s prompt_tokens=%d cached_tokens=%d "
             "elapsed=%.3fs rate=%.1f tok/s",
@@ -1549,6 +1706,18 @@ class ResponseGenerator:
     def _make_sampler(self, args: GenerationArguments) -> Optional[Callable]:
         if args.temperature == 0:
             return None
+        if runtime.distributed_worker is not None:
+            # Every rank draws from identical row/position keys, including
+            # special filters which otherwise use process-global RNG state.
+            return _PositionedTargetSampler(
+                temperature=args.temperature,
+                top_p=args.top_p,
+                top_k=args.top_k,
+                seed=args.seed,
+                top_n_sigma=args.top_n_sigma,
+                p_less=args.p_less,
+                typical_p=args.typical_p,
+            )
         if args.top_n_sigma > 0:
             return make_sampler(
                 temp=args.temperature,
@@ -1775,7 +1944,13 @@ class ResponseGenerator:
         try:
             self._run_impl()
         finally:
-            self._stop = True
+            with self._admission_lock:
+                self._stop = True
+            self._fail_queued_requests()
+            # Never release a loader's CPU producers/arrays while Metal may
+            # still be waiting on them, including the cancelled-init path.
+            if runtime.distributed_worker is not None:
+                self._synchronize_streams()
             wire_context = getattr(self, "_wire_context", None)
             if wire_context is not None:
                 wire_context.__exit__(None, None, None)
@@ -1794,8 +1969,37 @@ class ResponseGenerator:
                 self.apc_manager = None
                 clear_mlx_streams()
                 mx.clear_cache()
+                self._gpu_drained = True
+                if runtime.distributed_worker is not None:
+                    runtime.distributed_worker.generator_drained(self)
 
-    def _start_batch_request(self, request, batch_gen, active, generation_stream):
+    def _new_batch(self, args):
+        return BatchGenerator(
+            self.model.language_model,
+            self.processor,
+            stop_tokens=self.stop_tokens,
+            sampler=self._make_sampler(args),
+            kv_bits=self.kv_bits,
+            kv_key_bits=getattr(self, "kv_key_bits", None),
+            kv_value_bits=getattr(self, "kv_value_bits", None),
+            kv_key_scheme=getattr(self, "kv_key_scheme", None),
+            kv_value_scheme=getattr(self, "kv_value_scheme", None),
+            kv_group_size=self.kv_group_size,
+            kv_quant_scheme=self.kv_quant_scheme,
+            quantized_kv_start=self.quantized_kv_start,
+            compute_logprobs=bool(args.logprobs),
+            top_logprobs_k=self.top_logprobs_k if args.logprobs else 0,
+            stream=mx.default_stream(mx.default_device()),
+            manage_wired_limit=False,
+            apc_manager=self.apc_manager,
+            draft_model=self.draft_model,
+            draft_kind=self.draft_kind,
+            draft_block_size=self._effective_draft_block_size(),
+            greedy_sampling=args.temperature == 0,
+            prefill_step_size=self._effective_prefill_step_size(),
+        )
+
+    def _start_batch_request(self, request, batch_gen, active):
         rqueue = request.rqueue
         raw_inputs = request.raw_inputs
         prompt_tokens = request.prompt_tokens
@@ -1803,30 +2007,7 @@ class ResponseGenerator:
         images = request.images
         log_state = self._log_prefill_started(request, backend="continuous_batching")
         if batch_gen is None:
-            batch_gen = BatchGenerator(
-                self.model.language_model,
-                self.processor,
-                stop_tokens=self.stop_tokens,
-                sampler=self._make_sampler(args),
-                kv_bits=self.kv_bits,
-                kv_key_bits=getattr(self, "kv_key_bits", None),
-                kv_value_bits=getattr(self, "kv_value_bits", None),
-                kv_key_scheme=getattr(self, "kv_key_scheme", None),
-                kv_value_scheme=getattr(self, "kv_value_scheme", None),
-                kv_group_size=self.kv_group_size,
-                kv_quant_scheme=self.kv_quant_scheme,
-                quantized_kv_start=self.quantized_kv_start,
-                compute_logprobs=bool(args.logprobs),
-                top_logprobs_k=self.top_logprobs_k if args.logprobs else 0,
-                stream=generation_stream,
-                manage_wired_limit=False,
-                apc_manager=self.apc_manager,
-                draft_model=self.draft_model,
-                draft_kind=self.draft_kind,
-                draft_block_size=_get_draft_block_size_from_env(),
-                greedy_sampling=args.temperature == 0,
-                prefill_step_size=self._effective_prefill_step_size(),
-            )
+            batch_gen = self._new_batch(args)
 
         # Vision encoder runs on the GPU thread; text tokenization
         # already happened on the caller thread.
@@ -1873,7 +2054,10 @@ class ResponseGenerator:
             )
             self._next_request_uid = batch_gen.uid_count
         except Exception as e:
-            rqueue.put(e)
+            scheduler = getattr(self, "distributed_schedule", None)
+            if scheduler is not None:
+                scheduler.fail(e)
+            request.fail(e)
             return batch_gen
 
         rqueue.put(GenerationContext(uid=uid, prompt_tokens=prompt_tokens))
@@ -1893,26 +2077,20 @@ class ResponseGenerator:
             ),
             **log_state,
         }
+        self._emit_prompt_progress(active[uid], "started", 0, prompt_tokens)
         return batch_gen
 
     def _batch_key(self, request):
         """Only combine requests with compatible sampling and output settings."""
         args = request.args
-        key = tuple(
-            getattr(args, name)
-            for name in (
-                "temperature",
-                "top_p",
-                "top_k",
-                "seed",
-                "top_n_sigma",
-                "p_less",
-                "typical_p",
-                "logprobs",
-            )
-        )
-        # Speculative iterators own draft state that cannot yet be row-extracted.
-        if self.draft_model is not None and request.session is not None:
+        key = tuple(getattr(args, name) for name in _BATCH_SETTINGS)
+        # DFlash and MTP own extractable per-row state. Other speculative iterators
+        # still require a dedicated group to retain their generator closure.
+        if (
+            self.draft_model is not None
+            and request.session is not None
+            and self.draft_kind not in ("dflash", "mtp")
+        ):
             key += (id(request.session),)
         return key
 
@@ -1924,11 +2102,12 @@ class ResponseGenerator:
                 getattr(checkpoint, "hidden", None),
                 getattr(checkpoint, "shared_kv_states", None),
                 getattr(checkpoint, "prompt_tokens", None),
+                getattr(checkpoint, "_batch_state", None),
                 info.get("gen_kwargs"),
             ]
         )
 
-    def _schedule_continuations(self, groups, suspended, capacity):
+    def _schedule_continuations(self, groups, suspended, capacity, decisions=None):
         """Detach paused rows; readmit ready checkpoints within the shared limit."""
         for key, (engine, active) in groups.items():
             for uid, info in list(active.items()):
@@ -1936,14 +2115,23 @@ class ResponseGenerator:
                 if not isinstance(session, InferenceSession):
                     continue
                 try:
-                    session.check()
-                    if not session.paused:
+                    if decisions is None:
+                        session.check()
+                        paused = session.paused
+                    else:
+                        paused, error = decisions[session]
+                        if error:
+                            raise ValueError(error)
+                    if not paused:
+                        session.distributed_state = "running"
                         continue
                     checkpoint = engine.suspend(uid)
+                    session.distributed_state = "paused"
                     suspended[session] = (key, checkpoint, uid, info)
                     del active[uid]
                 except Exception as error:
                     session.dispose(str(error))
+                    session.distributed_state = "disposed"
                     engine.remove(uid)
                     active.pop(uid, None)
 
@@ -1955,22 +2143,41 @@ class ResponseGenerator:
             for session, state in suspended.items()
         }
         resident = sum(sizes.values())
-        for session in sorted(suspended, key=lambda s: s.touched):
+        for session in sorted(
+            suspended,
+            key=(
+                (lambda s: suspended[s][2])
+                if decisions is not None
+                else (lambda s: s.touched)
+            ),
+        ):
             key, checkpoint, uid, info = suspended[session]
             try:
-                session.check()
-                if resident > budget:
+                if decisions is None:
+                    session.check()
+                    paused = session.paused
+                else:
+                    paused, error = decisions[session]
+                    if error:
+                        raise ValueError(error)
+                if decisions is None and resident > budget:
                     raise ValueError(
                         "The inference checkpoint was evicted to release cache memory. Regenerate the response."
                     )
-                if session.paused:
+                if paused:
                     continue
                 running = sum(len(active) for _, active in groups.values())
                 if capacity is not None and running >= capacity:
                     continue
                 engine, active = groups[key]
+                if engine is None:
+                    # Recreate the compatible engine from its sampling settings.
+                    # A dedicated speculative group can also have a session ID suffix.
+                    args = GenerationArguments(**dict(zip(_BATCH_SETTINGS, key)))
+                    engine = self._new_batch(args)
+                    groups[key] = (engine, active)
                 manager = getattr(engine, "apc_manager", None)
-                if manager is not None:
+                if manager is not None and decisions is None:
                     # Concatenation can allocate the entire merged cache before
                     # releasing either input, not just the incoming row.
                     live_cache = getattr(
@@ -1980,9 +2187,11 @@ class ResponseGenerator:
                     if not manager._make_room(merge_bytes):
                         continue
                 engine.resume(checkpoint)
+                session.distributed_state = "running"
                 active[uid] = info
             except Exception as error:
                 session.dispose(str(error))
+                session.distributed_state = "disposed"
                 BatchGenerator.discard(checkpoint)
             resident -= sizes[session]
             del suspended[session]
@@ -1997,10 +2206,45 @@ class ResponseGenerator:
                     stack.enter_context(session.generating())
             self._step(engine, active)
 
-    def _run_impl(self):
-        """Single GPU thread: owns BatchGenerator, runs tight next() loop."""
+    @staticmethod
+    def _synchronize_streams():
+        mx.synchronize(mx.default_stream(mx.cpu))
+        mx.synchronize(mx.default_stream(mx.default_device()))
+        mx.synchronize(generation_stream)
+
+    def _initialize_distributed(self, worker):
+        # All ranks exchange exactly one result, even if a target failed
+        # before other ranks had a chance to initialize their drafter.
+        error = draft = None
         try:
             self._initialize_model()
+            if self.draft_model_path:
+                draft = {
+                    "snapshot": Path(self.draft_model_path).name,
+                    "kind": self.draft_kind,
+                    "block_size": self._effective_draft_block_size(),
+                }
+            worker.check_loading_cancelled()
+        except Exception as exc:
+            # Retain the loader frames and their arrays until GPU completion.
+            error = exc
+        self._synchronize_streams()
+        worker.finish_loading(error, draft)
+
+    def _run_impl(self):
+        """Own batch scheduling and publish each decode phase before prefill."""
+        try:
+            worker = runtime.distributed_worker
+            if worker is None:
+                self._initialize_model()
+            else:
+                self._initialize_distributed(worker)
+        except ModelLoadCancelled as e:
+            # Do not retain loader frames and their partially materialized weights.
+            self._load_error = ModelLoadCancelled(str(e))
+            self._ready.set()
+            logger.info("Model loading cancelled: %s", self.model_path)
+            return
         except Exception as e:
             self._load_error = e
             self._ready.set()
@@ -2021,15 +2265,60 @@ class ResponseGenerator:
         # A group contains all compatible requests, including resumable ones.
         # Suspended rows own a cache snapshot and small per-request state only.
         groups, suspended = {}, {}
-        max_num_seqs = get_max_num_seqs()
+        admitting = deque()
+        scheduler = None
+        if runtime.distributed_worker is not None:
+            from .distributed_schedule import DistributedBatchScheduler
 
-        while not (
+            scheduler = DistributedBatchScheduler(runtime.distributed_worker)
+        self.distributed_schedule = scheduler
+        try:
+            self._run_batches(groups, suspended, admitting)
+        finally:
+            error = self._load_error or RuntimeError(_WORKER_STOPPED)
+            if scheduler is not None:
+                scheduler.fail_pending(error)
+            for request in admitting:
+                request.fail(error)
+            for _, active in groups.values():
+                for info in active.values():
+                    output = info["rqueue"]
+                    if isinstance(output, InferenceSession):
+                        output.dispose(str(error))
+                    else:
+                        _notify_queues((output,), error, None)
+            for session, (_, checkpoint, _, _) in suspended.items():
+                session.dispose("The model was unloaded. Regenerate the response.")
+                try:
+                    BatchGenerator.discard(checkpoint)
+                except Exception:
+                    logger.exception("Error discarding a suspended batch")
+            for engine, _ in groups.values():
+                _close_batch(engine)
+
+    def _run_batches(self, groups, suspended, admitting):
+        max_num_seqs = get_max_num_seqs()
+        scheduler = self.distributed_schedule
+        while scheduler is not None or not (
             self._stop
             and not any(active for _, active in groups.values())
             and self.requests.empty()
         ):
-            self._schedule_continuations(groups, suspended, max_num_seqs)
-            cancelled = self._drain_cancellations()
+            if scheduler is not None:
+                try:
+                    scheduler.continuations(self, groups, suspended, max_num_seqs)
+                    new_items, cancelled, should_stop = scheduler.next(
+                        self, groups, max_num_seqs
+                    )
+                    admitting.extend(new_items)
+                except Exception as error:
+                    self._load_error = error
+                    break
+                if should_stop:
+                    break
+            else:
+                self._schedule_continuations(groups, suspended, max_num_seqs)
+                cancelled = self._drain_cancellations()
             for engine, active in groups.values():
                 for uid in cancelled.intersection(active):
                     if not engine.remove(uid):
@@ -2038,110 +2327,162 @@ class ResponseGenerator:
                     active.pop(uid)["rqueue"].put(None)
             running = sum(len(active) for _, active in groups.values())
             capacity = None if max_num_seqs is None else max(0, max_num_seqs - running)
-            new_items, should_stop = self._collect_pending_requests(
-                active=bool(running),
-                capacity=capacity,
-                coalesce_s=(
-                    get_speculative_batch_coalesce_s()
-                    if not running and self.draft_model is not None
-                    else 0.0
-                ),
-            )
+            if scheduler is None:
+                new_items, should_stop = self._collect_pending_requests(
+                    active=bool(running),
+                    capacity=capacity,
+                    coalesce_s=(
+                        get_speculative_batch_coalesce_s()
+                        if not running and self.draft_model is not None
+                        else 0.0
+                    ),
+                )
+                admitting.extend(new_items)
             if should_stop and not running:
                 break
-            for request in new_items:
-                key = self._batch_key(request)
-                engine, active = groups.get(key, (None, {}))
+            while admitting:
+                request = admitting[0]
                 try:
-                    engine = self._start_batch_request(
-                        request, engine, active, generation_stream
-                    )
+                    key = self._batch_key(request)
+                    engine, active = groups.get(key, (None, {}))
+                    engine = self._start_batch_request(request, engine, active)
                     groups[key] = (engine, active)
                 except Exception as error:
-                    queues = {id(request.rqueue): request.rqueue}
-                    if request.session is not None:
-                        queues[id(request.session)] = request.session
-                    _notify_queues(queues.values(), error, None)
+                    if scheduler is not None:
+                        scheduler.fail(error)
+                    request.fail(error)
+                admitting.popleft()
 
             for key, (engine, active) in list(groups.items()):
                 if not active:
                     if not any(state[0] == key for state in suspended.values()):
-                        if callable(getattr(engine, "close", None)):
-                            engine.close()
+                        _close_batch(engine)
                         del groups[key]
                     continue
                 try:
                     self._step_group(engine, active)
                 except Exception as error:
+                    if scheduler is not None:
+                        scheduler.fail(error)
                     logger.exception("Error in generation batch")
                     _notify_queues(
                         (info["rqueue"] for info in active.values()), error, None
                     )
-                    for uid in list(active):
-                        engine.remove(uid)
+                    try:
+                        for uid in list(active):
+                            engine.remove(uid)
+                    except Exception:
+                        # Removal evaluates arrays and can hit the same Metal
+                        # out-of-memory error. Drop the engine instead of
+                        # letting the error end the worker thread.
+                        logger.exception("Error releasing a failed batch")
+                        _close_batch(engine)
+                        groups[key] = (None, active)
+                        mx.clear_cache()
                     active.clear()
 
-        for session, (_, checkpoint, _, _) in suspended.items():
-            session.dispose("The model was unloaded. Regenerate the response.")
-            BatchGenerator.discard(checkpoint)
-        suspended.clear()
-        for engine, active in groups.values():
-            for uid, info in active.items():
-                queue = info["rqueue"]
-                if isinstance(queue, InferenceSession):
-                    queue.dispose("The model was unloaded. Regenerate the response.")
-                engine.remove(uid)
-            if callable(getattr(engine, "close", None)):
-                engine.close()
-
     def _run_diffusion(self):
-        """GPU thread loop for diffusion models.
+        """Run diffusion requests, retaining paused iterators at block boundaries.
 
-        Diffusion generation runs one request at a time (batch size 1).
-        Output streams back block-by-block: one queue item per denoised
-        block, plus a final item carrying the finish reason. Non-streaming
-        endpoints aggregate the same items into a single response.
+        Only one request executes on the GPU at a time. A paused session keeps
+        its model-owned canvas/cache and yields the worker to another request.
         """
         uid_counter = 0
+        active = {}
         cancelled: set = set()
-        while not self._stop:
+        self._wire_context = wired_limit(self.model, [generation_stream])
+        self._wire_context.__enter__()
+
+        def release(uid, error=None):
+            output, iterator = active.pop(uid)
             try:
-                new_items, should_stop = self._collect_pending_requests(active=False)
+                with mx.stream(generation_stream):
+                    iterator.close()
+            except Exception as close_error:
+                logger.exception("Error closing diffusion iterator")
+                error = error or close_error
+            if error is not None:
+                if isinstance(output, InferenceSession):
+                    output.dispose(str(error))
+                else:
+                    output.put(error)
+            output.put(None)
+
+        try:
+            while not self._stop:
+                cancelled.update(self._drain_cancellations())
+                for uid, (output, _) in list(active.items()):
+                    try:
+                        if isinstance(output, InferenceSession):
+                            output.check()
+                        if uid in cancelled:
+                            release(uid)
+                    except Exception as error:
+                        release(uid, error)
+                cancelled.clear()
+
+                runnable = [
+                    uid
+                    for uid, (output, _) in active.items()
+                    if not isinstance(output, InferenceSession) or not output.paused
+                ]
+                limit = get_max_num_seqs()
+                new_items, should_stop = self._collect_pending_requests(
+                    active=bool(runnable),
+                    capacity=None if limit is None else max(0, limit - len(runnable)),
+                )
                 if should_stop:
                     break
-                cancelled |= self._drain_cancellations()
                 for request in new_items:
-                    rqueue = request.rqueue
-                    raw_inputs = request.raw_inputs
-                    prompt_tokens = request.prompt_tokens
-                    args = request.args
-                    log_state = self._log_prefill_started(request, backend="diffusion")
                     uid_counter += 1
                     uid = uid_counter
-                    rqueue.put(GenerationContext(uid=uid, prompt_tokens=prompt_tokens))
-                    try:
+                    output = request.session or request.rqueue
+                    context = GenerationContext(
+                        uid=uid, prompt_tokens=request.prompt_tokens
+                    )
+                    if request.session is not None:
+                        request.session.owner = self
+                        request.session.context = context
+                    active[uid] = (
+                        output,
                         self._generate_diffusion(
                             uid,
-                            rqueue,
-                            raw_inputs,
-                            args,
+                            output,
+                            request.raw_inputs,
+                            request.args,
                             cancelled,
-                            log_state,
+                            self._log_prefill_started(request, backend="diffusion"),
                             apc_semantic_hash=request.apc_semantic_hash,
+                        ),
+                    )
+                    request.rqueue.put(context)
+
+                # Preserve serial scheduling for ordinary requests; paused ones
+                # no longer block the queue. Re-check pause after admission.
+                for uid, (output, iterator) in list(active.items()):
+                    if isinstance(output, InferenceSession) and output.paused:
+                        continue
+                    try:
+                        timing = (
+                            output.generating()
+                            if isinstance(output, InferenceSession)
+                            else nullcontext()
                         )
-                        rqueue.put(None)
-                    except Exception as e:
+                        with timing, mx.stream(generation_stream):
+                            next(iterator)
+                    except StopIteration:
+                        release(uid)
+                        mx.clear_cache()
+                    except Exception as error:
                         logger.exception("Error in diffusion generation")
-                        try:
-                            rqueue.put(e)
-                            rqueue.put(None)
-                        except Exception:
-                            pass
-                    mx.clear_cache()
-            except Exception:
-                logger.exception("Error in diffusion generation thread")
-                mx.clear_cache()
-                gc.collect()
+                        release(uid, error)
+                        mx.clear_cache()
+                    break
+        finally:
+            for uid in list(active):
+                release(
+                    uid, ValueError("The model was unloaded. Regenerate the response.")
+                )
 
     def _generate_diffusion(
         self,
@@ -2176,8 +2517,11 @@ class ResponseGenerator:
         prefill_step_size = self._effective_prefill_step_size()
         if prefill_step_size > 0:
             stream_kwargs["prefill_step_size"] = prefill_step_size
-        if args.seed is not None:
+        if isinstance(rqueue, InferenceSession):
+            stream_kwargs["_rng"] = DiffusionRNG(args.seed)
+        elif args.seed is not None:
             stream_kwargs["seed"] = args.seed
+        stream_kwargs["manage_wired_limit"] = False
         if args.logits_processors is not None:
             stream_kwargs["logits_processors"] = args.logits_processors
         stream_kwargs.update(args.diffusion_kwargs())
@@ -2221,6 +2565,9 @@ class ResponseGenerator:
                 return False
             return True
 
+        incremental = callable(
+            getattr(self.model.language_model, "generate_blocks", None)
+        )
         results = stream_diffusion_generate_from_kwargs(
             self.model,
             self.processor,
@@ -2231,24 +2578,27 @@ class ResponseGenerator:
             skip_special_token_ids,
             stream_kwargs,
             skip_special_tokens=args.skip_special_tokens,
-            on_result=on_result,
+            on_result=None if incremental else on_result,
         )
         try:
-            for _ in results:
-                pass
+            for result in results:
+                if not on_result(result):
+                    return
+                if result.diffusion_block_complete:
+                    yield
         finally:
             results.close()
 
     def _step(self, batch_gen, active, gen_kwargs=None):
-        """One batch generation step: prefill + decode."""
-        kwargs = gen_kwargs or {}
+        """Publish ready decode tokens before advancing bounded prompt work."""
         try:
-            prompt_responses, responses = batch_gen.next(**kwargs)
+            self._emit_responses(batch_gen.decode_step(), active)
+            prompt_responses = batch_gen.prefill_step()
         except _apc.APCAdmissionError as error:
             if error.uid not in active:
                 raise
-            info = active.pop(error.uid)
             batch_gen.remove(error.uid)
+            info = active.pop(error.uid)
             _notify_queues([info["rqueue"]], error, None)
             return
         self._log_prefill_progress(batch_gen, active)
@@ -2261,9 +2611,11 @@ class ResponseGenerator:
                 # Decode caches now own the context. Do not retain the full
                 # prompt embedding tensor in every paused continuation.
                 info["gen_kwargs"] = None
-        if not responses:
-            return
 
+    def _emit_responses(self, responses, active):
+        scheduler = getattr(self, "distributed_schedule", None)
+        if scheduler is not None:
+            scheduler.verify_step(responses)
         for r in responses:
             if r.uid not in active:
                 continue

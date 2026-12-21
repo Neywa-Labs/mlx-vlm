@@ -227,6 +227,16 @@ def model_key_dependencies(model: Any = None, processor: Any = None) -> Tuple[in
     return tuple(deps)
 
 
+def video_timing_key(inputs: dict) -> tuple[float, ...]:
+    """Snapshot per-video RoPE timing for prefix reuse across requests."""
+    seconds = inputs.get("second_per_grid_ts")
+    if seconds is None:
+        return ()
+    if isinstance(seconds, (mx.array, np.ndarray)):
+        seconds = seconds.tolist()
+    return tuple(map(float, seconds))
+
+
 def semantic_extra_hash(
     *,
     tenant: Optional[str] = None,
@@ -445,17 +455,21 @@ def _sequence_hash(token_ids: Sequence[int], extra_hash: int, block_size: int) -
 
 
 def hash_image_payload(
-    pixel_values: Optional[mx.array] = None,
+    pixel_values: mx.array | np.ndarray | list | tuple | None = None,
     image_ref: Any = None,
 ) -> int:
     """Stable content hash of an image payload.
 
-    Prefers hashing the actual ``pixel_values`` tensor (so resize/transform
-    differences invalidate the cache). Falls back to hashing the source
-    identifier (path / URL / repr).
+    Hashes the processed ``pixel_values`` tensor or folds nested slices
+    element-wise so resize and transform differences invalidate the cache.
+    Falls back to hashing the source identifier (path / URL / repr).
     """
     if pixel_values is not None:
         try:
+            if isinstance(pixel_values, (list, tuple)):
+                folded = _hash_payload(pixel_values)
+                if folded is not None:
+                    return folded
             return _tensor_content_hash(pixel_values)
         except Exception:
             pass
@@ -1714,9 +1728,12 @@ class DiskBlockStore:
             eval_targets.extend([c.keys, c.values])
             return c
 
-        if kind == "kv":
+        if kind in ("kv", "ragged_kv"):
+            cache_type = (
+                lm_cache.RaggedKVCache if kind == "ragged_kv" else lm_cache.KVCache
+            )
             if metadata.get(f"{prefix}_empty", "0") == "1":
-                c = lm_cache.KVCache()
+                c = cache_type()
                 try:
                     c.offset = int(metadata.get(f"{prefix}_offset", "0"))
                 except (TypeError, ValueError):
@@ -1747,7 +1764,7 @@ class DiskBlockStore:
                 min_capacity_tokens=min_capacity_tokens,
                 step=step,
             )
-            c = lm_cache.KVCache()
+            c = cache_type()
             c.keys = k
             c.values = v
             c.offset = off
@@ -2730,9 +2747,11 @@ class DiskBlockStore:
             arrays[f"{prefix}_v"] = c.values
             return True
 
-        if type(c) is lm_cache.KVCache:
+        if type(c) in (lm_cache.KVCache, lm_cache.RaggedKVCache):
             off = int(getattr(c, "offset", 0) or 0)
-            metadata[f"{prefix}_kind"] = "kv"
+            metadata[f"{prefix}_kind"] = (
+                "ragged_kv" if type(c) is lm_cache.RaggedKVCache else "kv"
+            )
             metadata[f"{prefix}_offset"] = str(off)
             metadata[f"{prefix}_step"] = str(
                 int(getattr(c, "step", getattr(type(c), "step", 256)) or 0)

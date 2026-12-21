@@ -13,7 +13,11 @@ import numpy as np
 from PIL import Image
 from transformers.feature_extraction_utils import BatchFeature
 from transformers.image_processing_utils import ImageProcessingMixin
-from transformers.image_utils import ImageInput
+from transformers.image_utils import (
+    ChannelDimension,
+    ImageInput,
+    infer_channel_dimension_format,
+)
 from transformers.processing_utils import ImagesKwargs, ProcessorMixin
 from transformers.tokenization_utils_base import PreTokenizedInput, TextInput
 from transformers.video_processing_utils import BaseVideoProcessor
@@ -173,6 +177,11 @@ def _image_counts_per_text(text, images, num_images, image_token):
     )
 
 
+# Defaults of HF Qwen2-VL/Qwen2.5-VL video processors for the per-frame budget.
+_QWEN_VL_VIDEO_MIN_PIXELS = 100352
+_QWEN_VL_VIDEO_MAX_PIXELS = 602112
+
+
 def _smart_resize_video(
     num_frames: int,
     height: int,
@@ -211,20 +220,26 @@ def _smart_resize_video(
 
 
 def _resize_video_frames(video: np.ndarray, target_h: int, target_w: int) -> np.ndarray:
-    """Bicubic resize each frame of a ``(T, C, H, W)`` video."""
+    """Bicubic resize each frame of a ``(T, C, H, W)`` video.
+
+    The value domain of the input is preserved: uint8 stays in [0, 255] and
+    float stays in [0, 1], so callers can keep gating rescale on the input dtype.
+    """
     from PIL import Image
 
     T, C, H, W = video.shape
+    is_float = video.dtype in (np.float32, np.float64)
     if target_h == H and target_w == W:
         return video
     out = np.empty((T, C, target_h, target_w), dtype=video.dtype)
     for i, frame in enumerate(video):
         arr = np.transpose(frame, (1, 2, 0))
-        if arr.dtype in (np.float32, np.float64):
+        if is_float:
             arr = (arr * 255).clip(0, 255).astype(np.uint8)
         pil = Image.fromarray(arr)
         pil = pil.resize((target_w, target_h), resample=Image.BICUBIC)
-        out[i] = np.transpose(np.array(pil), (2, 0, 1))
+        out_i = np.transpose(np.array(pil), (2, 0, 1))
+        out[i] = out_i.astype(video.dtype) / 255.0 if is_float else out_i
     return out
 
 
@@ -308,21 +323,29 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         patch_size: int = 16,
         temporal_patch_size: int = 2,
         merge_size: int = 2,
-        min_pixels: int = 56 * 56,
-        max_pixels: int = 14 * 14 * 4 * 1280,
+        min_pixels: Optional[int] = None,
+        max_pixels: Optional[int] = None,
         do_rescale: bool = True,
         rescale_factor: float = 1 / 255.0,
         do_normalize: bool = True,
         image_mean: Optional[List[float]] = None,
         image_std: Optional[List[float]] = None,
         do_convert_rgb: bool = True,
+        size: Optional[dict] = None,
         **kwargs,
     ):
         self.patch_size = patch_size
         self.temporal_patch_size = temporal_patch_size
         self.merge_size = merge_size
-        self.min_pixels = min_pixels
-        self.max_pixels = max_pixels
+        size = size or {}
+        self.min_pixels = (
+            min_pixels if min_pixels is not None else size.get("shortest_edge", 56 * 56)
+        )
+        self.max_pixels = (
+            max_pixels
+            if max_pixels is not None
+            else size.get("longest_edge", 14 * 14 * 4 * 1280)
+        )
         self.do_rescale = do_rescale
         self.rescale_factor = rescale_factor
         self.do_normalize = do_normalize
@@ -334,10 +357,20 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         images = _flatten_images(images)
         return [_to_numpy_image(img) for img in images]
 
+    @staticmethod
+    def _resize_kwargs(options):
+        overrides = {k: options[k] for k in _IMAGE_PROCESSOR_KWARGS if k in options}
+        size = options.get("size")
+        if isinstance(size, dict):
+            overrides.setdefault("min_pixels", size.get("shortest_edge"))
+            overrides.setdefault("max_pixels", size.get("longest_edge"))
+        return overrides
+
     def _resolved_size(
         self,
         height: int,
         width: int,
+        factor: int,
         min_pixels: Optional[int] = None,
         max_pixels: Optional[int] = None,
         resized_height: Optional[int] = None,
@@ -348,7 +381,6 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         Shared by ``_process_one`` and ``num_image_tokens`` so a token
         estimate cannot drift from the size preprocessing actually uses.
         """
-        factor = self.patch_size * self.merge_size
         if (resized_height is None) != (resized_width is None):
             raise ValueError(
                 "resized_height and resized_width must be provided together."
@@ -375,6 +407,7 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         resized_h, resized_w = self._resolved_size(
             H,
             W,
+            factor=self.patch_size * self.merge_size,
             min_pixels=min_pixels,
             max_pixels=max_pixels,
             resized_height=resized_height,
@@ -419,19 +452,19 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
 
     def __call__(self, images, **kwargs):
         images = _flatten_images(images)
-        imgs = [
-            (
-                img
-                if (isinstance(img, np.ndarray) and img.ndim == 3)
-                else _to_numpy_image(img)
-            )
-            for img in images
-        ]
+        imgs = []
+        for img in images:
+            if isinstance(img, np.ndarray) and img.ndim == 3:
+                # numpy images may arrive channels-last (HF convention); only treat
+                # them as CHW when the layout inference says so.
+                if infer_channel_dimension_format(img) == ChannelDimension.LAST:
+                    img = np.transpose(img, (2, 0, 1))
+            else:
+                img = _to_numpy_image(img)
+            imgs.append(img)
         all_patches = []
         all_thw = []
-        image_kwargs = {
-            name: kwargs[name] for name in _IMAGE_PROCESSOR_KWARGS if name in kwargs
-        }
+        image_kwargs = self._resize_kwargs(kwargs)
         for v in imgs:
             patches, thw = self._process_one(v, **image_kwargs)
             all_patches.append(patches)
@@ -443,6 +476,21 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
 
     def preprocess(self, images, **kwargs):
         return self(images, **kwargs)
+
+    def get_number_of_image_patches(
+        self, height: int, width: int, images_kwargs=None
+    ) -> int:
+        """Return the patch count before spatial merging for Transformers processors."""
+        options = images_kwargs or {}
+        patch_size = options.get("patch_size", self.patch_size)
+        merge_size = options.get("merge_size", self.merge_size)
+        resized_h, resized_w = self._resolved_size(
+            height,
+            width,
+            factor=patch_size * merge_size,
+            **self._resize_kwargs(options),
+        )
+        return (resized_h // patch_size) * (resized_w // patch_size)
 
     def num_image_tokens(
         self,
@@ -461,19 +509,17 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         ``image_grid_thw.prod() // merge_size**2`` of an actual ``preprocess``
         call for the same image and overrides.
         """
-        resized_h, resized_w = self._resolved_size(
+        patches = self.get_number_of_image_patches(
             height,
             width,
-            min_pixels=min_pixels,
-            max_pixels=max_pixels,
-            resized_height=resized_height,
-            resized_width=resized_width,
+            {
+                "min_pixels": min_pixels,
+                "max_pixels": max_pixels,
+                "resized_height": resized_height,
+                "resized_width": resized_width,
+            },
         )
-        grid_h = resized_h // self.patch_size
-        grid_w = resized_w // self.patch_size
-        # grid_t is always 1 for still images (frames are duplicated along T
-        # to fill temporal_patch_size, not counted as extra tokens).
-        return (grid_h * grid_w) // self.merge_size**2
+        return patches // self.merge_size**2
 
 
 class Qwen3VLVideoProcessor(BaseVideoProcessor):
@@ -507,8 +553,13 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
         fps: float = 2.0,
         min_frames: int = 4,
         max_frames: int = 768,
+        budget_scope: str = "video",
         **kwargs,
     ):
+        if budget_scope not in ("video", "frame"):
+            raise ValueError(
+                f"budget_scope must be 'video' or 'frame', got {budget_scope!r}"
+            )
         self.patch_size = patch_size
         self.temporal_patch_size = temporal_patch_size
         self.merge_size = merge_size
@@ -523,6 +574,7 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
         self.fps = fps
         self.min_frames = min_frames
         self.max_frames = max_frames
+        self.budget_scope = budget_scope
 
     def _process_one(self, video: np.ndarray) -> Tuple[np.ndarray, List[int]]:
         if video.ndim != 4:
@@ -534,15 +586,27 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
             video = np.repeat(video, 3, axis=1)
             C = 3
 
-        resized_h, resized_w = _smart_resize_video(
-            num_frames=T,
-            height=H,
-            width=W,
-            temporal_factor=self.temporal_patch_size,
-            factor=self.patch_size * self.merge_size,
-            min_pixels=self.min_pixels,
-            max_pixels=self.max_pixels,
-        )
+        factor = self.patch_size * self.merge_size
+        if self.budget_scope == "frame":
+            # Qwen2-VL/Qwen2.5-VL size every frame with the image smart_resize,
+            # so the pixel budget must not shrink as the clip gets longer.
+            resized_h, resized_w = _smart_resize_image(
+                height=H,
+                width=W,
+                factor=factor,
+                min_pixels=self.min_pixels,
+                max_pixels=self.max_pixels,
+            )
+        else:
+            resized_h, resized_w = _smart_resize_video(
+                num_frames=T,
+                height=H,
+                width=W,
+                temporal_factor=self.temporal_patch_size,
+                factor=factor,
+                min_pixels=self.min_pixels,
+                max_pixels=self.max_pixels,
+            )
         video = _resize_video_frames(video, resized_h, resized_w)
 
         video_f = video.astype(np.float32)
@@ -704,14 +768,21 @@ def _qwen_vl_image_kwargs(pretrained_model_name_or_path, default_patch_size: int
     return out
 
 
-def _qwen_vl_video_kwargs(pretrained_model_name_or_path, default_patch_size: int = 16):
+def _qwen_vl_video_kwargs(
+    pretrained_model_name_or_path,
+    default_patch_size: int = 16,
+    per_frame_budget: bool = False,
+):
     """Read Qwen-VL video processor kwargs out of a checkpoint."""
     raw = _load_qwen_vl_json(
         pretrained_model_name_or_path, "video_preprocessor_config.json"
     )
+    video_cfg_present = raw is not None
     if raw is None:
         # Older checkpoints (e.g. qwen2_vl) keep video settings inside
-        # preprocessor_config.json alongside the image settings.
+        # preprocessor_config.json alongside the image settings. Their size
+        # entry describes single images, not clips, so it is only reused when
+        # the clip-wide budget is requested.
         raw = (
             _load_qwen_vl_json(
                 pretrained_model_name_or_path, "preprocessor_config.json"
@@ -735,15 +806,22 @@ def _qwen_vl_video_kwargs(pretrained_model_name_or_path, default_patch_size: int
     ):
         if k in raw:
             out[k] = raw[k]
-    size = raw.get("size") or {}
-    if size.get("shortest_edge") is not None:
-        out["min_pixels"] = size["shortest_edge"]
-    if size.get("longest_edge") is not None:
-        out["max_pixels"] = size["longest_edge"]
-    if raw.get("min_pixels") is not None:
-        out["min_pixels"] = raw["min_pixels"]
-    if raw.get("max_pixels") is not None:
-        out["max_pixels"] = raw["max_pixels"]
+    if video_cfg_present or not per_frame_budget:
+        size = raw.get("size") or {}
+        if size.get("shortest_edge") is not None:
+            out["min_pixels"] = size["shortest_edge"]
+        if size.get("longest_edge") is not None:
+            out["max_pixels"] = size["longest_edge"]
+        if raw.get("min_pixels") is not None:
+            out["min_pixels"] = raw["min_pixels"]
+        if raw.get("max_pixels") is not None:
+            out["max_pixels"] = raw["max_pixels"]
+    if per_frame_budget:
+        # HF Qwen2-VL/Qwen2.5-VL video processors apply smart_resize per frame
+        # and cap each frame with the video defaults below, not the whole clip.
+        out["budget_scope"] = "frame"
+        out.setdefault("min_pixels", _QWEN_VL_VIDEO_MIN_PIXELS)
+        out.setdefault("max_pixels", _QWEN_VL_VIDEO_MAX_PIXELS)
     return out
 
 

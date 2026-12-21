@@ -14,9 +14,14 @@ KNOWN_DRAFTER_KINDS = {"dflash", "mtp", "eagle3"}
 # Drafter HF ``model_type`` → required round-loop kind. Anything not listed
 # here falls back to ``DEFAULT_DRAFTER_KIND`` when the caller didn't pass one.
 DRAFTER_KIND_BY_MODEL_TYPE = {
+    "bailing_hybrid_mtp": "mtp",
+    "mellum_mtp": "mtp",
+    "mistral5_mtp": "mtp",
     "nemotron_h_mtp": "mtp",
     "deepseek_v4_mtp": "mtp",
+    "ernie5_5_mtp": "mtp",
     "deepseek_v4_dspark": "dflash",
+    "deepseek_v41_dspark": "dflash",
     "mistral_large4_dspark": "dflash",
     "dspark": "dflash",
     "gemma4_dspark": "dflash",
@@ -26,8 +31,10 @@ DRAFTER_KIND_BY_MODEL_TYPE = {
     "glm4_moe_lite_mtp": "mtp",
     "glm5_next_mtp": "mtp",
     "glm_moe_dsa_mtp": "mtp",
+    "granite_docling_mtp": "mtp",
     "hy_v4_mtp": "mtp",
     "inkling_mtp": "mtp",
+    "inkling2_dspark": "dflash",
     "qwen3_5_mtp": "mtp",
     "qwen4_exp_mtp": "mtp",
     "laguna": "dflash",
@@ -112,11 +119,11 @@ def validate_drafter_compatibility(
 
 
 def _read_drafter_config(model_path) -> dict:
-    """Read the drafter's HF ``config.json`` without loading weights. Returns an
-    empty dict when the config can't be read."""
+    """Read the drafter config without loading its weights."""
+    from ...utils import load_config
+
     try:
-        with open(model_path / "config.json") as f:
-            return json.load(f)
+        return load_config(model_path)
     except (FileNotFoundError, json.JSONDecodeError, OSError):
         return {}
 

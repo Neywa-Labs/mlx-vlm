@@ -362,10 +362,10 @@ class LanguageModel(nn.Module):
         else:
             if attention_mask is not None:
                 position_ids = mx.cumsum(attention_mask.astype(mx.int64), axis=-1) - 1
+                max_position_ids = position_ids.max(axis=-1, keepdims=True)
                 position_ids = mx.where(
                     attention_mask == 0, mx.ones_like(position_ids), position_ids
                 )
-                max_position_ids = position_ids.max(axis=-1, keepdims=True)
                 position_ids = mx.broadcast_to(
                     position_ids[None, :, :], (3, *position_ids.shape)
                 )
@@ -408,21 +408,23 @@ class LanguageModel(nn.Module):
         if cache and cache[0] is not None:
             c0 = cache[0]
             cache_offset = cache_position_offset(c0)
-            if (
-                isinstance(c0.offset, mx.array)
-                and c0.offset.ndim > 0
-                and c0.offset.size > 1
-            ):
-                cache_offsets = mx.maximum(c0.offset, 0)
+            if isinstance(c0.offset, mx.array):
+                if c0.offset.ndim > 0 and c0.offset.size > 1:
+                    cache_offsets = mx.maximum(c0.offset, 0)
+            # A single-request cache may resume after another prompt has
+            # changed the model's delta. BatchGenerator manages its own rows.
+            elif rope_deltas_kw is not None:
+                c0._paddleocr_rope_deltas = rope_deltas_kw
+            elif cache_offset:
+                self._rope_deltas = getattr(
+                    c0, "_paddleocr_rope_deltas", self._rope_deltas
+                )
 
-        # Single-request generation carries full-prompt positions across chunks;
-        # the batch generator already slices them for each prefill step.
-        if position_ids is not None and cache_offsets is None:
-            seq_length = inputs.shape[-1]
-            if position_ids.shape[-1] > seq_length:
-                position_ids = position_ids[
-                    ..., cache_offset : cache_offset + seq_length
-                ]
+        # Single-request generation passes full prompt positions on every
+        # prefill chunk. BatchGenerator already slices them per step.
+        seq_length = inputs.shape[-1]
+        if position_ids is not None and position_ids.shape[-1] > seq_length:
+            position_ids = position_ids[..., cache_offset : cache_offset + seq_length]
 
         # Check if mask shape matches input shape
         rope_mask = mask

@@ -51,22 +51,26 @@ def make_prompt_cache(
     """
     Construct the model's cache for use in generation.
 
-    This function will defer the cache construction to the model if it has a
-    ``make_cache`` method, otherwise it will make a default KV cache.
+    Models with a custom ``make_cache`` own their cache layout unless they
+    explicitly support the standard rotating cache and a limit was requested.
 
     Args:
         model (nn.Module): The language model.
-        max_kv_size (Optional[int]): If provided and the model does not have a
-            ``make_cache`` method, a ``RotatingKVCache`` is used with a maximum
-            size of ``max_kv_size``
+        max_kv_size (Optional[int]): Maximum size for rotating caches.
     """
-    if hasattr(model, "make_cache"):
+    if hasattr(model, "make_cache") and not (
+        max_kv_size is not None
+        and getattr(model, "supports_rotating_kv_cache", False) is True
+    ):
         return model.make_cache()
 
     num_layers = len(model.layers)
     if max_kv_size is not None:
+        if max_kv_size < 1:
+            raise ValueError("max_kv_size must be positive")
+        keep = min(4, max_kv_size - 1)
         return [
-            RotatingKVCache(max_size=max_kv_size, keep=4) for _ in range(num_layers)
+            RotatingKVCache(max_size=max_kv_size, keep=keep) for _ in range(num_layers)
         ]
     else:
         return [KVCache() for _ in range(num_layers)]
@@ -134,7 +138,7 @@ def cache_nbytes(value: Any, seen: Optional[set[int]] = None) -> int:
 def _kv_memory_profile(c, token_count):
     if c.keys is None:
         return CacheMemory()
-    keys = c.keys[0] if isinstance(c.keys, tuple) else c.keys
+    keys = c.keys[0] if isinstance(c.keys, (list, tuple)) else c.keys
     capacity = keys.shape[2]
     size = cache_nbytes(c.keys) + cache_nbytes(c.values)
     return CacheMemory(
@@ -324,6 +328,15 @@ def _dequantize_uniform(keys_tuple, values_tuple, length, group_size, bits):
     return keys, values
 
 
+def _is_empty_dense_kv_cache(row):
+    """Fresh, unquantized rows that can join a packed prefix without conversion."""
+    return (
+        type(row) in (KVCache, RaggedKVCache)
+        and row.keys is None
+        and row.values is None
+    )
+
+
 class QuantizedKVCache(_BaseCache):
     step = 256
 
@@ -451,14 +464,11 @@ class QuantizedKVCache(_BaseCache):
         if not rows or len(rows) != len(prefix_lens):
             return None
 
-        def is_cold_empty(row):
-            return type(row) is KVCache and row.keys is None and row.values is None
-
         for row in rows:
             if isinstance(row, QuantizedKVCache):
                 if row.group_size != self.group_size or row.bits != self.bits:
                     return None
-            elif not is_cold_empty(row):
+            elif not _is_empty_dense_kv_cache(row):
                 return None
 
         prefix_lens = [int(length) for length in prefix_lens]
@@ -637,6 +647,149 @@ class KVCache(_BaseCache):
         if self.keys is None:
             return 0
         return self.keys.nbytes + self.values.nbytes
+
+
+class AttentionSinkKVCache(KVCache):
+    """Chronological K/V with a zero sink row immediately after the newest key.
+
+    A bounded cache compacts only when the next append exhausts the allocation.
+    Keep the entire previous window when compacting so even aborting a verify
+    that crosses this boundary can restore the original prefix.
+    """
+
+    def __init__(self, max_size=None):
+        super().__init__()
+        self.max_size = max_size
+        self._end = 0  # physical write position; offset counts all tokens seen
+        self._written = 0  # rows below here can contain a rejected draft
+
+    def update_and_fetch(self, keys, values):
+        length = keys.shape[2]
+        end = self._end
+        if self.keys is None or end + length >= self.keys.shape[2]:
+            keep = self.size()
+            pad = self.step - (keep + length) % self.step
+
+            def grow(old, new):
+                tail = mx.zeros((*new.shape[:2], pad, new.shape[-1]), new.dtype)
+                parts = [old[..., end - keep : end, :]] if keep else []
+                return mx.concatenate([*parts, new, tail], axis=2)
+
+            self.keys = grow(self.keys, keys)
+            self.values = grow(self.values, values)
+            end = keep
+            self._written = end + length
+        else:
+            stop = end + length
+            self.keys[..., end:stop, :] = keys
+            self.values[..., end:stop, :] = values
+            if stop < self._written:
+                self.keys[..., stop : stop + 1, :] = 0
+                self.values[..., stop : stop + 1, :] = 0
+            self._written = max(self._written, stop)
+        self._end = end + length
+        self.offset += length
+        # The first query in a block needs the preceding window minus one.
+        start = 0 if self.max_size is None else max(0, end - self.max_size + 1)
+        return (
+            self.keys[..., start : self._end, :],
+            self.values[..., start : self._end, :],
+        )
+
+    def with_sink(self, length):
+        rows = slice(self._end - length, self._end + 1)
+        return self.keys[..., rows, :], self.values[..., rows, :]
+
+    def size(self):
+        return self.offset if self.max_size is None else min(self.offset, self.max_size)
+
+    def make_mask(self, N, window_size=None, return_array=False):
+        offset = self.offset
+        if self.max_size is not None:
+            offset = min(offset, self.max_size - 1)
+            window_size = window_size or self.max_size
+        return create_attention_mask(N, offset, return_array, window_size)
+
+    def trim(self, n):
+        # After compaction an earlier prefix is valid only if its full window
+        # is still present. A speculative block always satisfies this condition.
+        limit = self._end if self.offset == self._end else self._end - self.max_size
+        n = max(0, min(n, limit))
+        self.offset -= n
+        self._end -= n
+        return n
+
+    def is_trimmable(self):
+        return self.offset == self._end
+
+    @property
+    def state(self):
+        if self.keys is None:
+            return None, None
+        rows = slice(self._end - self.size(), self._end)
+        return self.keys[..., rows, :], self.values[..., rows, :]
+
+    @state.setter
+    def state(self, state):
+        self.keys, self.values = state
+        self._end = self._written = 0 if self.keys is None else self.keys.shape[2]
+        self.offset = self._end
+
+    @property
+    def meta_state(self):
+        return str(self.max_size), str(self.offset)
+
+    @meta_state.setter
+    def meta_state(self, metadata):
+        max_size, offset = metadata
+        self.max_size = None if max_size in (None, "None") else int(max_size)
+        self.offset = int(offset)
+
+    def prefix_cache_reserve(self, min_capacity_tokens):
+        if self.max_size is not None:
+            return ()
+        return super().prefix_cache_reserve(min_capacity_tokens + 1)
+
+    def _temporal_order(self, value):
+        # BatchRotatingKVCache.merge takes the last size() chronological rows.
+        return value[..., : self._end, :]
+
+    @classmethod
+    def merge(cls, caches):
+        if getattr(caches[0], "max_size", None) is not None:
+            return BatchRotatingKVCache.merge(caches)
+        return BatchKVCache.merge(caches)
+
+    def prefix_cache_merge(self, rows, prefix_lens):
+        # A disk hit or a row extracted from a padded batch can use the legacy
+        # cache layout. Both batch mergers also accept its chronological peers.
+        legacy = KVCache if self.max_size is None else RotatingKVCache
+        if all(
+            type(c) in (AttentionSinkKVCache, legacy)
+            and getattr(c, "max_size", None) == self.max_size
+            for c in rows
+        ):
+            return self.merge(rows)
+        return None
+
+    @property
+    def preserve_auxiliary_kv_state(self):
+        return self.max_size is not None
+
+    def to_quantized(self, group_size=64, bits=4):
+        if self.max_size is not None:
+            raise NotImplementedError("Sliding-window KV quantization is not supported")
+        return super().to_quantized(group_size, bits)
+
+    def memory_profile(self, token_count):
+        profile = _kv_memory_profile(self, token_count)
+        # The buffer can hold a full committed window, the incoming chunk and
+        # its sink. Allow a step of headroom when admission rounds the capacity.
+        return replace(
+            profile,
+            window_size=self.max_size,
+            fixed_bytes=int(self.step * profile.bytes_per_token),
+        )
 
 
 class RotatingKVCache(_BaseCache):
@@ -1074,6 +1227,12 @@ class ArraysCache(_BaseCache):
             if keep == total:
                 return final
             return intermediate[:, keep - 1]
+
+        from ..speculative.cache_kernels import select_temporal_states
+
+        selected = select_temporal_states(intermediate, final, initial, lengths, total)
+        if selected is not None:
+            return selected
 
         keep = mx.array(lengths, dtype=mx.int32)
         batch = len(lengths)
@@ -1729,6 +1888,13 @@ class BatchKVCache(_BaseCache):
 
     def extract(self, idx):
         cache = KVCache()
+        batch_size = self.offset.size
+        if idx < 0:
+            idx += batch_size
+        if idx < 0 or idx >= batch_size:
+            raise IndexError("BatchKVCache row index out of range")
+        if self.keys is None:
+            return cache
         padding = self.left_padding[idx].item()
         cache.keys = mx.contiguous(self.keys[idx : idx + 1, :, padding : self._idx])
         cache.values = mx.contiguous(self.values[idx : idx + 1, :, padding : self._idx])
@@ -1742,7 +1908,7 @@ class BatchKVCache(_BaseCache):
 
         # No cache has content so make an empty one
         if max_length == 0:
-            return BatchKVCache([0] * len(caches))
+            return cls([0] * len(caches))
 
         padding = [max_length - length for length in lengths]
         B = len(caches)
@@ -1787,6 +1953,87 @@ class BatchKVCache(_BaseCache):
         if self.keys is None:
             return 0
         return self.keys.nbytes + self.values.nbytes
+
+
+class RaggedKVCache(KVCache):
+    """Use per-row write positions for batched speculative decoding."""
+
+    @classmethod
+    def merge(cls, caches):
+        return RaggedBatchKVCache.merge(caches)
+
+    def prefix_cache_merge(self, rows, prefix_lens):
+        # Leave packed prefixes to their own adapter, even when a cold row comes first.
+        if not all(type(row) in (KVCache, RaggedKVCache) for row in rows):
+            return None
+        return self.merge(rows)
+
+
+class RaggedBatchKVCache(BatchKVCache):
+    """Roll back a row's cursor without relocating its accepted keys."""
+
+    single_type = RaggedKVCache
+
+    def __init__(self, left_padding):
+        super().__init__(left_padding)
+        self._ragged = False
+
+    def update_and_fetch(self, keys, values):
+        if not self._ragged:
+            return super().update_and_fetch(keys, values)
+        length = keys.shape[2]
+        end = self._idx + length
+        if end > self.keys.shape[2]:
+            capacity = ((end + self.step - 1) // self.step) * self.step
+            pad = [(0, 0), (0, 0), (0, capacity - self.keys.shape[2]), (0, 0)]
+            self.keys, self.values = mx.pad(self.keys, pad), mx.pad(self.values, pad)
+        positions = (self.offset + self.left_padding)[:, None] + mx.arange(length)
+        positions = positions[:, None, :, None]
+        self.keys = mx.put_along_axis(self.keys, positions, keys, axis=2)
+        self.values = mx.put_along_axis(self.values, positions, values, axis=2)
+        self.offset += length
+        self._idx = end
+        return self.keys[..., :end, :], self.values[..., :end, :]
+
+    def make_mask(self, N, **kwargs):
+        if not self._ragged:
+            return super().make_mask(N, **kwargs)
+        rows = (self.offset + self.left_padding)[:, None] + mx.arange(N)
+        columns = mx.arange(self._idx + N)
+        return (
+            (columns <= rows[..., None]) & (columns >= self.left_padding[:, None, None])
+        )[:, None]
+
+    def trim_right(self, padding):
+        self.offset -= mx.array(padding, mx.int32)
+        self._ragged = True
+
+    def extend(self, other):
+        super().extend(other)
+        self._ragged = self._ragged or getattr(other, "_ragged", False)
+
+    def extract(self, idx):
+        result = self.single_type()
+        if idx < 0:
+            idx += self.batch_size
+        if not 0 <= idx < self.batch_size:
+            raise IndexError("BatchKVCache row index out of range")
+        if self.keys is not None:
+            start, length = self.left_padding[idx].item(), self.offset[idx].item()
+            result.keys = mx.contiguous(
+                self.keys[idx : idx + 1, :, start : start + length]
+            )
+            result.values = mx.contiguous(
+                self.values[idx : idx + 1, :, start : start + length]
+            )
+            result.offset = length
+        return result
+
+    @BatchKVCache.state.setter
+    def state(self, value):
+        BatchKVCache.state.fset(self, value)
+        self._ragged = self.keys is not None
+        self._right_padding = None
 
 
 class BatchRotatingKVCache(_BaseCache):
@@ -2004,7 +2251,10 @@ class BatchRotatingKVCache(_BaseCache):
         mask = linds >= rinds
         mask &= linds < rinds + window_size
         in_place = N == 1 and self._lengths is None
-        if (trim_size := self._idx - self.max_size + int(not in_place)) > 0:
+        # A block append first restores chronological order. In a wrapped
+        # ring the write cursor can be near zero even though the ring is full.
+        end = self.keys.shape[2] if self.rotated and not in_place else self._idx
+        if (trim_size := end - self.max_size + int(not in_place)) > 0:
             left_padding = left_padding - trim_size
 
         rotated = in_place and (self.rotated or self._idx >= self.max_size)
