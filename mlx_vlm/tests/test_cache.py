@@ -3686,8 +3686,8 @@ def test_warm_cache_quantization_policy(scheme, merge, managers):
 @parametrize("source", ["matched_blocks", "warm_cache"])
 @parametrize(
     "prefixes",
-    [(6, 4), (6, 0), (0, 4, 6)],
-    ids=["mixed-lengths", "warm-cold", "cold-first"],
+    [(6, 4), (6, 0), (0, 4, 6), (24, 16, 0)],
+    ids=["mixed-lengths", "warm-cold", "cold-first", "unequal-warm-then-cold"],
 )
 def test_warm_blocks_pad_each_tensor_with_its_own_shape(source, prefixes, managers):
     # (heads, width, dtype) of K and of V per layer. MLA caches a wide latent
@@ -3695,12 +3695,15 @@ def test_warm_blocks_pad_each_tensor_with_its_own_shape(source, prefixes, manage
     layers = [
         ((1, 12, mx.float32), (1, 4, mx.float32)),
         ((2, 6, mx.float16), (2, 10, mx.float32)),
+        ((1, 512, mx.float32), (1, 64, mx.float32)),
+        ((4, 128, mx.float32), (4, 96, mx.float32)),
     ]
 
     def tensor(length, heads, width, dtype, batch=1):
         return mx.random.normal((batch, heads, length, width)).astype(dtype)
 
-    manager = managers(block=2)
+    block_size = 2
+    manager = managers(block=block_size, blocks=sum(prefixes) // block_size)
     picks, expected, blocks = [], [], []
     for row, length in enumerate(prefixes):  # 0 is a cold row
         if not length:
@@ -3713,7 +3716,7 @@ def test_warm_blocks_pad_each_tensor_with_its_own_shape(source, prefixes, manage
         if source == "matched_blocks":
             tokens = [100 * row + i for i in range(length)]
             warm = manager.store_kv_blocks(tokens, keys, values)
-            assert len(warm) == length // 2
+            assert len(warm) == length // block_size
             blocks += warm
         else:
             warm = [NS(keys=k, values=v) for k, v in zip(keys, values)]
