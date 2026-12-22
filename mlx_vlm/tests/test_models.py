@@ -6935,9 +6935,9 @@ def test_patch_embed_is_transposed_from_ncdhw_to_ndhwc():
     assert sanitized[QWEN_SANITIZED_KEY].shape == expected
 
 
-def test_glm_quantized_head_sanitization_loads_strictly():
+def tiny_glm5_next_model():
     module = importlib.import_module("mlx_vlm.models.glm5_next")
-    model = module.Model(
+    return module.Model(
         module.ModelConfig(
             text_config=tiny_config("glm", hidden_size=32),
             vision_config=module.VisionConfig(
@@ -6952,6 +6952,10 @@ def test_glm_quantized_head_sanitization_loads_strictly():
             ),
         )
     )
+
+
+def test_glm_quantized_head_sanitization_loads_strictly():
+    model = tiny_glm5_next_model()
     nn.quantize(
         model,
         group_size=32,
@@ -6972,6 +6976,65 @@ def test_glm_quantized_head_sanitization_loads_strictly():
     for key, value in sanitized.items():
         assert mx.array_equal(again[key], value).item()
     model.load_weights(list(model.sanitize(checkpoint | head).items()), strict=True)
+
+
+def test_glm_fused_shared_expert_loads_with_checkpoint_quantization(tmp_path):
+    from mlx_vlm.utils import load_model_weights
+
+    fused = "language_model.model.layers.1.mlp.shared_experts.gate_up_proj"
+    six_bit = {"group_size": 32, "bits": 6}
+    source = tiny_glm5_next_model()
+    nn.quantize(
+        source,
+        group_size=32,
+        bits=4,
+        class_predicate=lambda path, _: (
+            six_bit if path == fused else path == "language_model.lm_head"
+        ),
+    )
+    # A checkpoint stores the two halves separately, and lists their
+    # quantization under the unfused names.
+    checkpoint = dict(tree_flatten(source.parameters()))
+    shared = "layers.1.mlp.shared_experts"
+    for suffix in ("weight", "scales", "biases"):
+        gate, up = mx.split(checkpoint.pop(f"{fused}.{suffix}"), 2, axis=0)
+        checkpoint[f"model.language_model.{shared}.gate_proj.{suffix}"] = gate
+        checkpoint[f"model.language_model.{shared}.up_proj.{suffix}"] = up
+    quantization = {
+        "group_size": 32,
+        "bits": 4,
+        f"model.{shared}.gate_proj": six_bit,
+        f"model.{shared}.up_proj": six_bit,
+    }
+
+    model = tiny_glm5_next_model()
+    load_model_weights(
+        model, {"quantization": quantization}, model.sanitize(checkpoint), tmp_path
+    )
+    experts = model.language_model.model.layers[1].mlp.shared_experts
+    assert experts.gate_up_proj.bits == 6
+
+
+@pytest.mark.parametrize(
+    "fused, source",
+    [
+        ("layers.0.mlp.gate_up_proj", "layers.0.mlp.gate_proj"),
+        ("layers.0.self_attn.qkv_proj", "layers.0.self_attn.q_proj"),
+        ("layers.0.self_attn.fbg_a_proj", "layers.0.self_attn.f_a_proj"),
+        ("layers.1.self_attn.qkv_a_proj", "layers.1.self_attn.q_a_proj"),
+    ],
+)
+@pytest.mark.parametrize("prefix", ["model.", "language_model.model."])
+def test_glm_fused_projection_uses_first_source_quantization(fused, source, prefix):
+    from mlx_vlm.utils import _quantization_for_module_path
+
+    override = {"group_size": 32, "bits": 6}
+    quantization = {"group_size": 32, "bits": 4, prefix + source: override}
+    model = tiny_glm5_next_model()
+
+    path = "language_model.model." + fused
+    assert _quantization_for_module_path(quantization, path, model) == override
+    assert _quantization_for_module_path(quantization, path + "x", model) is None
 
 
 def test_moondream2_sanitize_remaps_checkpoint_layout():

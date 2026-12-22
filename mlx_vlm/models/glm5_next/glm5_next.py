@@ -36,6 +36,17 @@ def _replace_features(inputs_embeds, positions, features, label):
     return mx.stack(outputs)
 
 
+# LanguageModel.sanitize fuses these projections. A checkpoint lists per-layer
+# quantization under the separate names, so each fused module is looked up
+# under the first projection it was built from.
+FUSED_PROJECTION_SOURCES = {
+    "gate_up_proj": "gate_proj",
+    "qkv_proj": "q_proj",
+    "fbg_a_proj": "f_a_proj",
+    "qkv_a_proj": "q_a_proj",
+}
+
+
 class Model(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
@@ -139,6 +150,15 @@ class Model(nn.Module):
 
         remapped = self.language_model.sanitize(remapped)
         return self.vision_tower.sanitize(remapped)
+
+    def quantization_path_aliases(self, path: str) -> tuple[str, ...]:
+        """Return the checkpoint name that holds a fused projection's quantization."""
+        parent, _, name = path.rpartition(".")
+        source = FUSED_PROJECTION_SOURCES.get(name)
+        if source is None:
+            return ()
+        alias = f"{parent}.{source}"
+        return (alias, alias.removeprefix("language_model."))
 
     @property
     def layers(self):
