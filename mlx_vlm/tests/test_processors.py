@@ -2085,6 +2085,23 @@ class TestGlmOcrProcessor:
             assert actual["pixel_values"].shape == (8, 1176)
 
 
+@pytest.mark.parametrize("size", [(200, 300), (700, 1000)])
+def test_hunyuan_vl_matches_transformers_pil(size):
+    from transformers.models.hunyuan_vl.image_processing_pil_hunyuan_vl import (
+        HunYuanVLImageProcessorPil,
+    )
+
+    from mlx_vlm.models.hunyuan_vl.processing_hunyuan_vl import HunYuanVLImageProcessor
+
+    image = _make_image(*size)
+    actual = HunYuanVLImageProcessor()(image)
+    expected = HunYuanVLImageProcessorPil()(image, return_tensors="np")
+    equal(actual["image_grid_thw"], expected["image_grid_thw"])
+    np.testing.assert_allclose(
+        actual["pixel_values"], expected["pixel_values"], atol=1e-5
+    )
+
+
 @pytest.mark.parametrize(
     "module,rows,cols,length", [(m.smolvlm, 3, 4, 81), (m.idefics3, 2, 2, 4)]
 )

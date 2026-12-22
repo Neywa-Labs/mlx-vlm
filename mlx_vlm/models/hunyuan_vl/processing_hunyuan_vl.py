@@ -145,7 +145,7 @@ class HunYuanVLImageProcessor(ImageProcessingMixin):
                 min_pixels=self.min_pixels,
                 max_pixels=self.max_pixels,
             )
-            image = image.resize((resized_width, resized_height), Image.BILINEAR)
+            image = image.resize((resized_width, resized_height), Image.BICUBIC)
 
         # Convert to numpy array and normalize
         img_array = np.array(image).astype(np.float32) / 255.0
