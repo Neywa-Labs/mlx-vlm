@@ -2563,6 +2563,40 @@ def test_float_extraction_and_harvesting(managers):
     assert harvest(target, [batch_cache("uniform")], list(range(16)), batch_idx=0) == []
 
 
+def test_warm_blocks_pads_each_tensor_with_its_own_shape():
+    # MLA-style caches (K and V widths differ) and per-layer head/width changes.
+    dims = [((1, 12), (1, 4)), ((3, 8), (3, 6))]
+
+    def warm(length, seed):
+        return [
+            NS(
+                keys=mx.random.normal((1, kh, length, kd), key=mx.random.key(seed)),
+                values=mx.random.normal((1, vh, length, vd), key=mx.random.key(seed)),
+            )
+            for (kh, kd), (vh, vd) in dims
+        ]
+
+    long, short = warm(6, 1), warm(4, 2)
+    picks = [
+        {"prefix_len": 6, "warm_cache": long},
+        {"prefix_len": 4, "warm_cache": short},
+        None,
+    ]
+    caches, count = warm_blocks(picks, num_layers=len(dims))
+    assert count == 6
+    for cache, ((kh, kd), (vh, vd)), lc, sc in zip(caches, dims, long, short):
+        keys, values, offset, left_padding = cache.state
+        assert keys.shape == (3, kh, 6, kd) and values.shape == (3, vh, 6, vd)
+        assert offset.tolist() == [6, 4, 0] and left_padding.tolist() == [0, 2, 6]
+        for got, row0, row1 in (
+            (keys, lc.keys, sc.keys),
+            (values, lc.values, sc.values),
+        ):
+            same_arrays(got[0:1], row0)
+            same_arrays(got[1:2, :, 2:], row1)
+            assert not mx.any(got[1:2, :, :2]).item() and not mx.any(got[2:3]).item()
+
+
 def test_pooling_merge():
     rows = []
     for length in (6, 0):
