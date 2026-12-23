@@ -2,6 +2,31 @@
   "version": 2,
   "cases": [
     {
+      "id": "nanbeige",
+      "module": "nanbeige",
+      "config": {
+        "model_type": "nanbeige",
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 2,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "rms_norm_eps": 1e-5,
+        "rope_theta": 120000000,
+        "num_loops": 2
+      },
+      "checks": ["language", "input_embeddings", "forward_cache"],
+      "language": {"num_layers": 4},
+      "regression": {"checks": ["padded_batch"]},
+      "invalid_configs": [
+        {"id": "zero-loops", "config": {"num_loops": 0}},
+        {"id": "fractional-loops", "config": {"num_loops": 1.5}},
+        {"id": "activation", "config": {"hidden_act": "relu"}}
+      ]
+    },
+    {
       "id": "ergo",
       "module": "ergo",
       "config": {
@@ -415,6 +440,44 @@
           6
         ]
       }
+    },
+    {
+      "id": "mistral5",
+      "module": "mistral5",
+      "config": {
+        "text_config": {
+          "hidden_size": 64,
+          "intermediate_size": 128,
+          "vocab_size": 96,
+          "num_attention_heads": 2,
+          "head_dim": 32,
+          "hybrid_layer_pattern": "M-M*",
+          "num_residuals": 3,
+          "max_forget": 0.1,
+          "gdp": {
+            "n_qk_heads": 2,
+            "n_v_heads": 2,
+            "qk_head_dim": 32,
+            "v_head_dim": 16,
+            "conv_kernel_size": 4,
+            "num_householder": 3,
+            "decay": {"lower_bound": null}
+          },
+          "dsa": {"topk": 3, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
+          "moe": {"router_bias_space": "logit"}
+        },
+        "vision_config": {
+          "hidden_size": 32,
+          "intermediate_size": 64,
+          "num_attention_heads": 2,
+          "head_dim": 16,
+          "num_hidden_layers": 1,
+          "patch_size": 4,
+          "image_size": 32
+        }
+      },
+      "checks": ["language", "vision", "input_embeddings", "forward_cache"],
+      "language": {"logits_dtype": "float32"}
     },
     {
       "id": "mistral_large4",
@@ -5022,6 +5085,23 @@
         },
         "is_causal": false
       },
+      "glimmer-dflash2": {
+        "architectures": ["DFlash2DraftModel"],
+        "num_hidden_layers": 2,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "sliding_window": 8,
+        "vocab_size": 64,
+        "dflash_config": {
+          "block_size": 4,
+          "conv_group_size": 4,
+          "conv_kernel_size": 2,
+          "mask_token_id": 63,
+          "selector_rank": 4,
+          "selector_top_k": 4,
+          "target_layer_ids": [0, 1]
+        },
+        "is_causal": false
+      },
       "glimmer": {
         "num_hidden_layers": 2,
         "num_attention_heads": 4,
@@ -5316,7 +5396,7 @@
           "mrope_section": [1, 1, 2]
         }
       },
-      "checks": ["chunk_parity"]
+      "checks": ["chunk_parity", "prompt_metadata"]
     },
     {
       "module": "falcon_ocr",

@@ -182,7 +182,7 @@ def test_dflash_batch_filters_initial_eos_rows_before_verify():
     class Cache:
         def __init__(self):
             self.filtered = []
-            self.offset = mx.array([3, 1])
+            self.offset = mx.array([1, 7])
 
         def filter(self, keep):
             self.filtered.append(keep.tolist())
@@ -212,6 +212,7 @@ def test_dflash_batch_filters_initial_eos_rows_before_verify():
 
     class Drafter:
         config = SimpleNamespace(target_layer_ids=[0], block_size=4)
+        prefill_context_limit = 3
         accept_lens = []
         draft_lens = []
 
@@ -219,11 +220,12 @@ def test_dflash_batch_filters_initial_eos_rows_before_verify():
             del model
 
         def make_cache(self):
-            return []
+            return [SimpleNamespace(offset=0)]
 
-        def draft_batch(self, tokens, hidden, *args):
+        def draft_batch(self, tokens, hidden, caches, *args):
             assert tokens == [10]
-            assert hidden[0].shape == (1, 1, 1)
+            assert hidden[0].shape == (1, 3, 1)
+            assert caches[0][0].offset == 4
             return mx.array([[1, 2, 3]])
 
     cache = Cache()

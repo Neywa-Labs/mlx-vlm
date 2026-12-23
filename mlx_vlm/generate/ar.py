@@ -451,9 +451,13 @@ def generate_step(
             for key in ("position_ids", "rope_deltas")
             if kwargs.get(key) is not None
         }
-        # Get input embeddings (handles both multimodal and text-only)
+        # Some embedding helpers need to distinguish a fresh prompt from
+        # the uncached suffix of a prompt supplied with a raw KV cache.
+        cache_kwargs = {}
+        if getattr(model, "uses_prompt_cache_for_embeddings", False):
+            cache_kwargs["prompt_cache"] = prompt_cache
         embedding_output = model.get_input_embeddings(
-            input_ids, pixel_values, mask=mask, **kwargs
+            input_ids, pixel_values, mask=mask, **cache_kwargs, **kwargs
         )
 
         inputs_embeds = embedding_output.inputs_embeds
@@ -462,6 +466,9 @@ def generate_step(
             model.language_model, "uses_token_padding_mask", False
         ):
             padding_mask = mask[:, -inputs_embeds.shape[1] :]
+            # Check once per prompt so unpadded chunks can use causal SDPA.
+            if mx.all(padding_mask).item():
+                padding_mask = None
 
         kwargs.update(
             {
@@ -1004,6 +1011,8 @@ def _make_cache(
         if isinstance(c, cache.KVCache):
             if kv_bits is not None and quantize:
                 return _make_quant_cache(left_padding)
+            if isinstance(c, cache.RaggedKVCache):
+                return cache.RaggedBatchKVCache(left_padding)
             return cache.BatchKVCache(left_padding)
         elif isinstance(c, cache.ChunkedKVCache):
             if kv_bits is not None and quantize:
