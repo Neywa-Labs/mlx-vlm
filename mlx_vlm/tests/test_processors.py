@@ -35,6 +35,7 @@ from transformers import AutoProcessor, PreTrainedTokenizerBase, PreTrainedToken
 
 from mlx_vlm.generate import GenerationResult, generate
 from mlx_vlm.generate.video import processor_handles_video
+from mlx_vlm.models import llava_next
 from mlx_vlm.models.base import BaseImageProcessor
 from mlx_vlm.prompt_utils import (
     apply_chat_template,
@@ -2005,6 +2006,70 @@ class TestLlavaOnevisionProcessor:
             assert np.allclose(pixels[:, :, 1], -1.0, atol=1e-5)
         else:
             assert np.allclose(pixels, 1.0, atol=1e-5)
+
+
+def test_llava_next_packs_tiles_into_image_placeholders():
+    pinpoints = [[42, 84], [84, 42], [84, 84]]
+    model = llava_next.Model(
+        llava_next.ModelConfig(
+            text_config=llava_next.TextConfig(
+                "llama", 6, 1, 6, 1, vocab_size=101, num_key_value_heads=1
+            ),
+            vision_config=llava_next.VisionConfig(
+                "clip_vision_model", 1, 4, 4, 1, image_size=42
+            ),
+            model_type="llava_next",
+            image_token_index=100,
+            image_grid_pinpoints=pinpoints,
+        )
+    )
+    # Stub the encoder so each feature is the value of its 14x14 patch.
+    model.vision_tower = lambda x, output_hidden_states: (
+        [mx.pad(x[:, ::14, ::14].reshape(-1, 9, 3), [(0, 0), (1, 0), (0, 0)])] * 2,
+    )
+    model.multi_modal_projector = lambda x: mx.repeat(x, 2, axis=-1)
+
+    patches = np.random.rand(2, 5, 3, 3, 3).astype(np.float32)
+    processor = _make_processor("llava_next")
+    processor.tokenizer.special_tokens = {"<image>": 100}
+    processor.image_processor = _ImageStub(
+        {
+            "pixel_values": patches.transpose(0, 1, 4, 2, 3)
+            .repeat(14, 3)
+            .repeat(14, 4),
+            "image_sizes": [[49, 147], [84, 50]],
+        },
+        image_grid_pinpoints=pinpoints,
+    )
+    inputs = processor(text="a<image>b<image>c", images=[_make_image()] * 2)
+    ids = inputs["input_ids"]
+
+    # A 1x2 grid whose unpadded height only reaches 2 after rounding, then a 2x2
+    # grid with one column of padding on each side.
+    features = patches.repeat(2, -1)
+    first, second = features
+    canvases = [
+        np.concatenate([first[1], first[2]], axis=1),
+        np.concatenate(
+            [np.concatenate(second[1:3], 1), np.concatenate(second[3:5], 1)]
+        )[:, 1:5],
+    ]
+    newline = np.array(model.image_newline)
+    packed = []
+    for tiles, canvas in zip(features, canvases):
+        packed.extend(tiles[0].reshape(9, 6))
+        for row in canvas:
+            packed.extend([*row, newline])
+    expected = np.array(model.language_model.model.embed_tokens(ids))
+    expected[np.array(ids) == 100] = packed
+
+    media = {k: inputs[k] for k in ("pixel_values", "image_sizes")}
+    embeds = model.get_input_embeddings(ids, **media).inputs_embeds
+    np.testing.assert_allclose(embeds, expected, rtol=1e-6)
+    equal(
+        model(ids, mask=None, **media).logits,
+        model.language_model(ids, inputs_embeds=embeds).logits,
+    )
 
 
 def test_pali_gemma_tokenizer_kwargs_do_not_leak_into_image_processor():
