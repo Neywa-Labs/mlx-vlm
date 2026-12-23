@@ -55,6 +55,7 @@ from .responses_state import (
     _normalize_response_input,
     _parse_response_template,
     _response_chain_items,
+    _response_function_call_name,
     _response_items_to_chat,
     _response_output_items_from_text,
     _response_tool_registry,
@@ -1455,7 +1456,9 @@ async def responses_endpoint(request: Request):
                                     "id": item_id,
                                     "type": "function_call",
                                     "call_id": call["id"],
-                                    "name": function["name"],
+                                    **_response_function_call_name(
+                                        function["name"], tool_registry
+                                    ),
                                     "arguments": "",
                                 }
                             )
@@ -1683,7 +1686,10 @@ async def responses_endpoint(request: Request):
                                 "type": "function_call",
                                 "call_id": pending["id"],
                                 "status": "incomplete",
-                                **pending["function"],
+                                **_response_function_call_name(
+                                    pending["function"]["name"], tool_registry
+                                ),
+                                "arguments": pending["function"]["arguments"],
                             }
                         )
                     for item in output_items:
@@ -2782,7 +2788,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             "error": (
                                 _tool_call_error(e)
                                 if isinstance(e, ToolCallParseError)
-                                else str(e)
+                                else {"message": str(e), "type": "server_error"}
                             )
                         }
                     )

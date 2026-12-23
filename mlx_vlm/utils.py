@@ -617,6 +617,8 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
                 from .fp8 import transform_fp8_weights
 
                 weights, quantization = transform_fp8_weights(weights, config)
+                # fetch_from_hub re-reads config.json, which still describes the source format.
+                model_config.quantization = quantization
                 # TODO: Refactor DeepSeek-V4 to use the shared FP8 transform.
                 if quantization is None and config.get("model_type") == "deepseek_v4":
                     from .models.deepseek_v4.language import make_quantization_config
@@ -680,6 +682,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
                 weights, config["quantization"], transformed_quantization
             )
         )
+        model_config.quantization = config["quantization"]
 
     return load_model_weights(
         model,
@@ -1079,6 +1082,16 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
         with open(model_path / config_file, encoding="utf-8") as f:
             config = json.load(f)
 
+        if (
+            config_file == "params.json"
+            and config.get("gdp")
+            and config.get("hybrid_layer_pattern")
+            and config.get("vision_encoder")
+        ):
+            from .models.mistral5.config import from_consolidated
+
+            config = from_consolidated(config)
+
         generation_config_file = model_path / "generation_config.json"
         if generation_config_file.exists():
             try:
@@ -1139,20 +1152,31 @@ def load_image_processor(model_path: Union[str, Path], **kwargs) -> BaseImagePro
 def load_processor(
     model_path, add_detokenizer=True, eos_token_ids=None, **kwargs
 ) -> ProcessorMixin:
-    # Resolving the processor from a snapshot must also work before its model
-    # module has been imported (and without invoking the checkpoint's auto_map).
-    processor_cls = AutoProcessor
     model_dir = Path(model_path) / (kwargs.get("subfolder") or "")
-    try:
-        config, _ = PreTrainedConfig.get_config_dict(model_path, **kwargs)
-    except OSError:
-        # Processor-only checkpoints can omit the model's config.json.
-        config = {}
-    if config.get("model_type") in ("qwen4", "qwen4_moe"):
-        from .models.qwen4.processing_qwen4 import Qwen4Processor
+    if (
+        (model_dir / "tekken.json").is_file()
+        and (model_dir / "params.json").is_file()
+        and (config := load_config(model_dir)).get("model_type") == "mistral5"
+    ):
+        from .models.mistral5.processing_mistral5 import (
+            load_processor as load_mistral5_processor,
+        )
 
-        processor_cls = Qwen4Processor
-    processor = processor_cls.from_pretrained(model_path, **kwargs)
+        processor = load_mistral5_processor(model_dir, config)
+    else:
+        # Resolving the processor from a snapshot must also work before its model
+        # module has been imported (and without invoking the checkpoint's auto_map).
+        processor_cls = AutoProcessor
+        try:
+            config, _ = PreTrainedConfig.get_config_dict(model_path, **kwargs)
+        except OSError:
+            # Processor-only checkpoints can omit the model's config.json.
+            config = {}
+        if config.get("model_type") in ("qwen4", "qwen4_moe"):
+            from .models.qwen4.processing_qwen4 import Qwen4Processor
+
+            processor_cls = Qwen4Processor
+        processor = processor_cls.from_pretrained(model_path, **kwargs)
     if add_detokenizer:
         tokenizer_dir = (
             Path(processor.tokenizer.vocab_file).parent
@@ -1187,16 +1211,30 @@ def load_processor(
 
 
 def fetch_from_hub(
-    model_path: Path, lazy: bool = False, **kwargs
+    model_path: Path, lazy: bool = False, export_quantization: bool = True, **kwargs
 ) -> Tuple[nn.Module, dict, ProcessorMixin]:
     model = load_model(model_path, lazy, **kwargs)
     config = load_config(model_path, **kwargs)
+    # Native metadata survives --dequantize as on main, unless it came from an FP8 source.
+    declared = config.get("quantization_config")
+    if declared is None:
+        declared = config.get("text_config", {}).get("quantization_config")
+    native = hasattr(model, "quantization_from_metadata")
+    native_export = native and (declared or {}).get("quant_method") != "fp8"
+    # Keep DeepSeek-V4 out to leave its converted output unchanged.
     if (
-        "quantization" not in config
-        and hasattr(model, "quantization_from_metadata")
-        and (native_quantization := getattr(model.config, "quantization", None))
+        (export_quantization or native_export)
+        and "quantization" not in config
+        and config.get("model_type") != "deepseek_v4"
+        and (quantization := getattr(model.config, "quantization", None))
     ):
-        config["quantization"] = config["quantization_config"] = native_quantization
+        config["quantization"] = quantization
+        # Keep source keys the loader reads; quant_method would re-convert on reload.
+        source = {} if native else (declared or {})
+        config["quantization_config"] = {
+            **{k: v for k, v in source.items() if k != "quant_method"},
+            **quantization,
+        }
     processor = load_processor(
         model_path,
         add_detokenizer=False,
@@ -1475,10 +1513,14 @@ def resize_image(img, max_size):
 
 
 def process_image(img, resize_shape, image_processor):
-    if isinstance(img, str):
+    # Composite before resizing or padding can discard the alpha channel.
+    composite_alpha = getattr(type(image_processor), "composite_alpha", None)
+    if composite_alpha and isinstance(img, (str, Path, BytesIO)):
+        img = load_image(img, mode="RGBA")
+    elif isinstance(img, str):
         img = load_image(img)
     if hasattr(img, "mode") and img.mode != "RGB":
-        img = img.convert("RGB")
+        img = composite_alpha(img) if composite_alpha else img.convert("RGB")
     if resize_shape is not None:
         if isinstance(image_processor, BaseImageProcessor):
             # warnings (not logging) so repeated calls in a batch dedupe.
@@ -2258,15 +2300,19 @@ def prepare_inputs(
             for prompt in prompts
         ]
 
-        # Find the maximum length for padding
+        # Find the maximum length for padding. Every split adds one image
+        # placeholder token, so keep all text chunks and count them all.
         max_length = max(
-            sum(len(chunk) for chunk in chunks) + 1 for chunks in text_chunks
+            sum(len(chunk) for chunk in chunks) + len(chunks) - 1
+            for chunks in text_chunks
         )
 
         # Pad and create input_ids
         input_ids = []
         for chunks in text_chunks:
-            ids = chunks[0] + [image_token_index] + chunks[1]
+            ids = list(chunks[0])
+            for chunk in chunks[1:]:
+                ids += [image_token_index] + list(chunk)
             padding = [processor.pad_token_id] * (max_length - len(ids))
             input_ids.append(mx.array(ids + padding))
 
@@ -2583,6 +2629,8 @@ def should_add_special_tokens(model_type: str, processor) -> bool:
         "gemma4",
         "gemma4_unified",
         "laguna",
+        "muse_glimmer",
+        "nanbeige",
     }
     if model_type not in template_owns_markers:
         return True
