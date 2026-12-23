@@ -282,7 +282,16 @@ def get_model_and_args(
     mechanism mlx_lm supports) instead of the built-in registry. Importing it
     runs code from the checkpoint, so it requires ``trust_remote_code=True``.
     """
-    if model_path is not None and (model_file := config.get("model_file")):
+    model_file = config.get("model_file")
+    # Early Dory 2.0 conversions include a standalone copy of the native model.
+    # Use the registry unless the caller explicitly opts into that copy.
+    if (
+        not trust_remote_code
+        and config.get("model_type") == "dory2"
+        and model_file == "dory2.py"
+    ):
+        model_file = None
+    if model_path is not None and model_file:
         model_file_path = Path(model_path) / model_file
         if not model_file_path.is_file():
             raise FileNotFoundError(

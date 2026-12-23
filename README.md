@@ -114,6 +114,7 @@ Some models have detailed documentation with prompt formats, examples, and best 
 | Ternary Bonsai 2 | [Docs](mlx_vlm/models/prism_hadamard_qwen35/README.md) |
 | Flint | [Docs](mlx_vlm/models/flint/README.md) |
 | Ripple | [Docs](mlx_vlm/models/ricursive/README.md) |
+| NVIDIA Nemotron Labs Dory 2.0 4B (text) | [Docs](mlx_vlm/models/dory2/README.md) |
 | Nemotron 3.5 Super VL / Bolt / Nano Omni | [Docs](mlx_vlm/models/nemotron_h_nano_omni/README.md) |
 | Idol (image to 3D Gaussian splats) | [Docs](mlx_vlm/models/idol/README.md) |
 | Depth Pro 2 (image and video depth) | [Docs](mlx_vlm/models/depth_pro_2/README.md) · [S](https://huggingface.co/nativ-community/DepthPro2-S) · [B](https://huggingface.co/nativ-community/DepthPro2-B) · [L](https://huggingface.co/nativ-community/DepthPro2-L) · [H+](https://huggingface.co/nativ-community/DepthPro2-H) |

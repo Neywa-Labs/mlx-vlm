@@ -1041,6 +1041,29 @@ def test_mistral_large4_processor_without_torch(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+def test_dory2_loads_text_tokenizer_with_standalone_mlp_layers(tmp_path):
+    importlib.import_module("mlx_vlm.models.dory2")
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(
+            WordLevel({"[UNK]": 0, "hello": 1}, unk_token="[UNK]")
+        ),
+        unk_token="[UNK]",
+    )
+    tokenizer.chat_template = (
+        "{{ messages[0].content }}{% if enable_thinking %}<think>{% endif %}"
+    )
+    tokenizer.save_pretrained(tmp_path)
+    config = {"model_type": "dory2", "layer_types": ["linear_attention", "mlp"]}
+    _write_configs(tmp_path, config=config)
+    processor = load_processor(tmp_path, trust_remote_code=False)
+    assert processor.encode("hello", add_special_tokens=False) == [1]
+    for thinking, expected in ((True, "hello<think>"), (False, "hello")):
+        prompt = apply_chat_template(
+            processor, config, "hello", enable_thinking=thinking
+        )
+        assert prompt == expected
+
+
 def test_flint_tokenizer_prompt_and_stop_tokens(tmp_path):
     importlib.import_module("mlx_vlm.models.flint")
     raw = Tokenizer(
