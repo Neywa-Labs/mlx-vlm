@@ -6935,6 +6935,127 @@ def test_patch_embed_is_transposed_from_ncdhw_to_ndhwc():
     assert sanitized[QWEN_SANITIZED_KEY].shape == expected
 
 
+def _glm_loop_model():
+    module = importlib.import_module("mlx_vlm.models.glm_loop")
+    return module.Model(build_config(module, model_case("glm_loop")["config"]))
+
+
+def test_glm_loop_cache_visits_positions_and_rollback():
+    mx.random.seed(34)
+    model = _glm_loop_model()
+    model.eval()
+    ids = mx.array([[1, 124, 124, 124, 124, 2, 3, 4]])
+    grid = mx.array([[1, 4, 4]])
+    media = {"pixel_values": mx.random.normal((16, 24)), "image_grid_thw": grid}
+    positions, deltas = model.get_rope_index(ids, grid)
+    assert positions[:, 0].tolist() == [
+        [0, 1, 1, 1, 1, 3, 4, 5],
+        [0, 1, 1, 2, 2, 3, 4, 5],
+        [0, 1, 2, 1, 2, 3, 4, 5],
+    ]
+    assert deltas.item() == -2
+    checks = ModelChecks()
+    checks.prefill_parity(model, ids, media, [1, 3, 5])
+    cache = model.make_cache()
+    assert len(model.layers) == 4
+    assert len(cache) == 6
+    assert len({id(c[0]) for c in cache}) == 6
+    full = model(ids, cache=cache, **media).logits
+    mx.eval(full)
+    for entry in cache:
+        assert all(part.offset == 8 for part in entry.caches)
+        assert entry.trim(2) == 2
+    replay = model(ids[:, -2:], cache=cache).logits
+    checks.assert_close(replay, full[:, -2:], logits=True)
+
+
+def test_glm_loop_padded_batch_and_video_positions():
+    mx.random.seed(34)
+    model = _glm_loop_model()
+    model.eval()
+    ids = mx.array([[0, 0, 5, 6, 9, 3], [1, 4, 7, 8, 2, 3]])
+    batch = model(ids, mask=ids != 0).logits
+    checks = ModelChecks()
+    for i, start in enumerate([2, 0]):
+        solo = model(ids[i : i + 1, start:]).logits
+        checks.assert_close(batch[i : i + 1, start:], solo, logits=True)
+
+    # The processor expands each video frame into its own image span.
+    ids = mx.array([[126, 124, 5, 124, 127, 124, 124, 9]])
+    pos, deltas = model.get_rope_index(
+        ids, image_grid_thw=mx.array([[1, 2, 4]]), video_grid_thw=mx.array([[2, 2, 2]])
+    )
+    assert pos[:, 0, 6].tolist() == [5, 5, 6]
+    assert pos[:, 0, 7].tolist() == [7, 7, 7]
+    assert deltas.item() == 0
+    with pytest.raises(ValueError, match="Missing visual grid"):
+        model.get_rope_index(ids)
+
+
+def test_glm_loop_batched_decode_after_merge_extract_and_filter():
+    from mlx_vlm.models.cache import CacheList
+
+    mx.random.seed(34)
+    model = _glm_loop_model()
+    model.eval()
+    prompts = (mx.array([[5, 6, 9, 3]]), mx.array([[1, 4, 7, 8, 2, 3]]))
+    rows = []
+    for ids in prompts:
+        cache = model.make_cache()
+        mx.eval(model(ids, cache=cache).logits)
+        rows.append(cache)
+
+    batch = [CacheList.merge(pair) for pair in zip(*rows)]
+    next_ids = mx.array([[10], [11]])
+    actual = model(next_ids, cache=batch).logits
+    checks = ModelChecks()
+    for i, ids in enumerate(prompts):
+        full = mx.concatenate([ids, next_ids[i : i + 1]], axis=1)
+        checks.assert_close(actual[i : i + 1], model(full).logits[:, -1:], logits=True)
+    solo = [entry.extract(0) for entry in batch]
+    for entry in batch:
+        entry.filter(mx.array([0]))
+    token = mx.array([[8]])
+    expected = model(mx.array([[5, 6, 9, 3, 10, 8]])).logits[:, -1:]
+    for cache in (solo, batch):
+        checks.assert_close(model(token, cache=cache).logits, expected, logits=True)
+
+
+def test_glm_loop_mxfp8_mla_experts_and_gate_mapping():
+    model = _glm_loop_model()
+    raw = "model.language_model.layers.1."
+    converted = "language_model.model.layers.1."
+    packed, scales = mx.quantize(
+        mx.random.normal((96, 32)), group_size=32, bits=8, mode="mxfp8"
+    )
+    weights = {
+        raw + "self_attn.kv_b_proj.weight": packed.view(mx.uint8),
+        raw + "self_attn.kv_b_proj.weight_scale_inv": scales,
+        raw + "mlp.gate.e_score_correction_bias": mx.arange(4, dtype=mx.float32),
+        "loop_region_gate_1_0.weight": mx.ones((1, 64)),
+        "model.language_model.layers.4.embed_tokens.weight": mx.ones((2, 2)),
+    }
+    for i in range(4):
+        weights[raw + f"mlp.experts.{i}.up_proj.weight"] = mx.full((64, 64), i)
+    result = model.sanitize(weights)
+    assert "language_model.model.loop_damp_gates.0.weight" in result
+    assert not any("layers.4." in key for key in result)
+    assert result[converted + "mlp.gate.e_score_correction_bias"].dtype == mx.float32
+    assert result[converted + "mlp.switch_mlp.up_proj.weight"][
+        :, 0, 0
+    ].tolist() == list(range(4))
+    for suffix, source in [("weight", packed), ("scales", scales)]:
+        k, v = [result[converted + f"self_attn.{name}_proj.{suffix}"] for name in "kv"]
+        assert k.shape[:2] == (2, 16) and v.shape[:2] == (2, 32)
+        assert mx.array_equal(
+            mx.concatenate([k, v], axis=1).reshape(source.shape), source
+        ).item()
+    again = model.sanitize(result)
+    assert again.keys() == result.keys()
+    for key, value in result.items():
+        assert mx.array_equal(again[key], value).item()
+
+
 def test_glm_quantized_head_sanitization_loads_strictly():
     module = importlib.import_module("mlx_vlm.models.glm5_next")
     model = module.Model(
