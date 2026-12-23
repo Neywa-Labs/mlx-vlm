@@ -210,7 +210,7 @@ Extract structured information from documents. Prompts must follow a strict JSON
 | Parameter | Description | Default |
 |-----------|-------------|---------|
 | `max_tokens` | Maximum number of tokens to generate | 256 |
-| `temperature` | Sampling temperature (0 = deterministic) | 0.0 |
+| `temperature` | Sampling temperature (0 = greedy decoding) | 0.0 |
 | `top_p` | Nucleus sampling parameter | 1.0 |
 
 ## Example: Complete OCR Pipeline

@@ -342,7 +342,7 @@ mlx_vlm.generate \
 
 1. **For best OCR results**, use `<|grounding|>` prefix to enable structured output mode
 2. **For tables**, the model outputs HTML table format automatically
-3. **Temperature 0.0** is recommended for OCR tasks to get deterministic results
+3. **Temperature 0.0** is recommended for greedy OCR decoding. For repeatability across runs, keep inference settings and batch size fixed.
 4. **Increase max_tokens** for documents with lots of text (2000+ for full pages)
 5. **Localization coordinates** are normalized to 0-1000 range; scale to your image dimensions
 

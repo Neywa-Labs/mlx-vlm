@@ -761,6 +761,7 @@ for worker setup, automatic checkpoint transfer, and current limitations.
 - `--kv-key-scheme` / `--kv-value-scheme`: Override the quantization backend for keys or values individually
 - `--kv-group-size`: Group size for uniform KV cache quantization (default: `64`)
 - `--max-kv-size`: Maximum KV cache size in tokens
+- `--max-num-seqs`: Maximum number of sequences decoded concurrently; excess requests wait in the queue
 - `--vision-cache-size`: Max number of cached vision features (default: `20`)
 - `--min-pixels` / `--max-pixels`: Default minimum/maximum input image pixel area for processors that support these options (also `MLX_VLM_MIN_PIXELS` / `MLX_VLM_MAX_PIXELS`). Unset values use the model's preprocessing defaults.
 - `--log-progress-interval`: Decoded tokens between progress log messages; `0` disables periodic decode progress (default: `10`)
@@ -771,6 +772,12 @@ Streaming `/v1/chat/completions` and `/v1/responses` send invisible SSE comments
 every 15 seconds while idle, keeping connections alive during queueing and long
 prefills. Set `MLX_VLM_STREAM_KEEPALIVE_INTERVAL` to a different interval in seconds
 or `0` to disable it. This does not change model output or generation timeouts.
+
+Set `temperature=0` for greedy token selection. Greedy decoding is not a
+guarantee of token-for-token equality across batch sizes or inference
+configurations. For reproducibility comparisons (for example, OCR evaluation),
+keep the model and generation settings fixed. Use `--max-num-seqs 1` to remove
+changes in concurrent decode batch size, and compare the generated outputs.
 
 For higher-resolution image input, including OCR with Bonsai 2, set pixel-area
 defaults at startup:
