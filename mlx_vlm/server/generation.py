@@ -54,6 +54,7 @@ from ..structured import ThinkingAwareLogitsProcessor
 from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
 from ..utils import (
     ThinkingBudgetCriteria,
+    check_vision_enabled,
     load,
     prepare_inputs,
     resolve_eos_token_ids,
@@ -95,6 +96,10 @@ def _get_draft_block_size_from_env():
 
 def get_trust_remote_code():
     return os.environ.get("MLX_TRUST_REMOTE_CODE", "false").lower() == "true"
+
+
+def get_no_vision() -> bool:
+    return bool(runtime.config.no_vision)
 
 
 def load_local_drafter(target, path, kind, block_size):
@@ -652,7 +657,11 @@ def _build_metrics_envelope(
 
 
 def load_model_resources(
-    model_path: str, adapter_path: Optional[str], *, progress_callback=None
+    model_path: str,
+    adapter_path: Optional[str],
+    *,
+    progress_callback=None,
+    no_vision: Optional[bool] = None,
 ):
     """
     Loads model, processor, and config based on paths.
@@ -664,17 +673,20 @@ def load_model_resources(
             logger.info("Loading adapter: %s", adapter_path)
         # Use the load function from utils.py which handles path resolution and loading
         trust_remote_code = get_trust_remote_code()
+        no_vision = get_no_vision() if no_vision is None else bool(no_vision)
         progress_kwargs = (
             {"progress_callback": progress_callback}
             if progress_callback is not None
             else {}
         )
+        no_vision_kwargs = {"no_vision": True} if no_vision else {}
         if runtime.distributed_worker is not None:
             model, processor = runtime.distributed_worker.load(
                 model_path,
                 adapter_path,
                 trust_remote_code=trust_remote_code,
                 **progress_kwargs,
+                **no_vision_kwargs,
             )
         else:
             model, processor = load(
@@ -684,6 +696,7 @@ def load_model_resources(
                 expert_cache_gb=get_expert_cache_gb(),
                 max_kv_size=get_configured_context_limit(),
                 **progress_kwargs,
+                **no_vision_kwargs,
             )
         if hasattr(model, "system_one"):
             from ..models.d1_lfm3_vl.d1 import REFUSAL
@@ -1149,6 +1162,7 @@ class ResponseGenerator:
         load_progress_callback=None,
         draft_block_size=_DRAFT_BLOCK_SIZE_FROM_ENV,
         draft_loader=load_local_drafter,
+        no_vision: Optional[bool] = None,
     ):
         self.model_path = model_path
         self.load_progress_callback = load_progress_callback
@@ -1158,6 +1172,7 @@ class ResponseGenerator:
         self.config = None
         self.stop_tokens = set()
         self.vision_cache = vision_cache
+        self.no_vision = get_no_vision() if no_vision is None else bool(no_vision)
         self.draft_model_path = draft_model_path
         self.draft_kind_override = draft_kind
         self.draft_block_size = draft_block_size
@@ -1266,10 +1281,15 @@ class ResponseGenerator:
 
     def _initialize_model(self):
         callback = getattr(self, "load_progress_callback", None)
+        load_kwargs = {}
+        if callback is not None:
+            load_kwargs["progress_callback"] = callback
+        if getattr(self, "no_vision", False):
+            load_kwargs["no_vision"] = True
         model, processor, config = load_model_resources(
             self.model_path,
             self.adapter_path,
-            **({"progress_callback": callback} if callback is not None else {}),
+            **load_kwargs,
         )
         if callback is not None:
             callback({"stage": "initializing_generator"})
@@ -1466,6 +1486,7 @@ class ResponseGenerator:
         self, prompt, images=None, audio=None, videos=None, **preprocessing_kwargs
     ) -> dict:
         """CPU-only: tokenize text, load/resize images. Thread-safe."""
+        check_vision_enabled(self.model, images=images, videos=videos)
         add_special_tokens = should_add_special_tokens(
             self.model.config.model_type, self.processor
         )

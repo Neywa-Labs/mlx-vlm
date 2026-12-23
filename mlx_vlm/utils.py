@@ -321,6 +321,130 @@ def get_model_and_args(
     raise ValueError(msg)
 
 
+# Top-level VLM module/parameter names belonging strictly to vision encoding
+# or vision-to-language projection (never language backbones or audio encoders).
+VISION_MODULE_NAMES: Tuple[str, ...] = (
+    "vision_tower",
+    "vision_model",
+    "vision_adapter",
+    "vision_projection",
+    "vision_embedder",
+    "vision",
+    "visual",
+    "embed_vision",
+    "multi_modal_projector",
+    "mm_projector",
+    "img_projector",
+    "vl_connector",
+    "aligner",
+    "patch_merge_mlp",
+    "perception_emb_norm",
+    "vit_merger",
+    "merger",
+    "spatial_projectors",
+    "sam_model",
+    "connector",
+    "projector",
+    "mlp1",
+    "image_newline",
+    "tile_tag",
+    "global_view_pos",
+    "view_separator",
+    "image_start",
+    "image_end",
+    "tile_indicators",
+    "image_pad",
+)
+
+
+def _is_vision_weight_key(
+    key: str, extra_modules: Tuple[str, ...] = ()
+) -> bool:
+    """Return True if a checkpoint weight key belongs to a vision module."""
+    stripped = key[len("model.") :] if key.startswith("model.") else key
+    head = stripped.partition(".")[0]
+    if head in VISION_MODULE_NAMES:
+        return True
+    return bool(extra_modules) and head in extra_modules
+
+
+def is_vision_disabled(model: Any) -> bool:
+    """Return True if a model was loaded with vision disabled (``no_vision=True``)."""
+    return bool(
+        getattr(model, "_no_vision", False)
+        or getattr(getattr(model, "config", None), "skip_vision", False)
+    )
+
+
+class VisionDisabledError(ValueError):
+    """Raised when image or video inputs are sent to a ``--no-vision`` model."""
+
+
+def check_vision_enabled(
+    model: Any,
+    *,
+    images=None,
+    videos=None,
+    pixel_values=None,
+    pixel_values_videos=None,
+    cached_image_features=None,
+) -> None:
+    """Raise VisionDisabledError (a ValueError) for image/video on a ``--no-vision`` model."""
+    if not is_vision_disabled(model):
+        return
+    has_images = (
+        bool(images) or pixel_values is not None or cached_image_features is not None
+    )
+    has_videos = bool(videos) or pixel_values_videos is not None
+    if has_images or has_videos:
+        modality = (
+            "image/video"
+            if (has_images and has_videos)
+            else ("video" if has_videos else "image")
+        )
+        raise VisionDisabledError(
+            f"Cannot process {modality} input: model was loaded with "
+            "--no-vision (text-only mode)."
+        )
+
+
+def _drop_vision_modules(model: nn.Module) -> Tuple[str, ...]:
+    """Drop top-level vision submodules/parameters from a VLM before materialization."""
+    custom = tuple(getattr(model, "vision_module_names", ()))
+    candidates = set(VISION_MODULE_NAMES) | set(custom)
+    dropped = []
+    for name in list(model.keys()):
+        if name == "language_model" or name not in candidates:
+            continue
+        setattr(model, name, None)
+        dropped.append(name)
+    return tuple(dropped)
+
+
+def _guard_vision_disabled_embeddings(model: nn.Module) -> None:
+    """Guard ``get_input_embeddings`` so direct pixel calls fail with ValueError."""
+    orig = getattr(model, "get_input_embeddings", None)
+    if not callable(orig) or getattr(orig, "_no_vision_guarded", False):
+        return
+
+    def _guarded_get_input_embeddings(
+        input_ids=None, pixel_values=None, *args, **kwargs
+    ):
+        video_pixels = kwargs.get("pixel_values_videos")
+        if video_pixels is None:
+            video_pixels = kwargs.get("video_pixel_values")
+        check_vision_enabled(
+            model,
+            pixel_values=pixel_values,
+            pixel_values_videos=video_pixels,
+            cached_image_features=kwargs.get("cached_image_features"),
+        )
+        return orig(input_ids, pixel_values, *args, **kwargs)
+
+    _guarded_get_input_embeddings._no_vision_guarded = True
+    model.get_input_embeddings = _guarded_get_input_embeddings
+
+
 def _drop_modules_without_weights(
     model: nn.Module, weights: dict, declared_keys: Optional[set] = None
 ) -> None:
@@ -393,6 +517,7 @@ def load_model(
     sharding_group: Optional[mx.distributed.Group] = None,
     progress_callback: Optional[ProgressCallback] = None,
     trust_remote_code: bool = False,
+    no_vision: bool = False,
     **kwargs,
 ) -> nn.Module:
     """
@@ -415,6 +540,8 @@ def load_model(
         quantize_activations (bool, optional): If True, convert QuantizedLinear layers
             to QQLinear layers for activation quantization. Only supported for models
             quantized with 'nvfp4' or 'mxfp8' modes. Default: ``False``.
+        no_vision (bool, optional): If True, skip instantiating and loading vision
+            encoder/projector weights (text-only mode). Default: ``False``.
 
     Returns:
         nn.Module: The loaded and initialized model.
@@ -434,10 +561,28 @@ def load_model(
         try:
             with open(index_file) as f:
                 weight_map = json.load(f).get("weight_map", {})
-            declared_keys = set(weight_map)
+            if no_vision:
+                non_vision_shards = sorted(
+                    {
+                        shard
+                        for key, shard in weight_map.items()
+                        if not _is_vision_weight_key(key)
+                    }
+                )
+                if non_vision_shards:
+                    shards = non_vision_shards
+                    declared_keys = {
+                        key for key in weight_map if not _is_vision_weight_key(key)
+                    }
+                else:
+                    shards = sorted(set(weight_map.values()))
+                    declared_keys = set(weight_map)
+            else:
+                shards = sorted(set(weight_map.values()))
+                declared_keys = set(weight_map)
             weight_files = [
                 str(model_path / shard)
-                for shard in sorted(set(weight_map.values()))
+                for shard in shards
                 if (model_path / shard).exists()
             ]
         except (ValueError, OSError):
@@ -478,6 +623,12 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
     report("loading_checkpoint", completed_files=0, total_files=len(weight_files))
     for index, wf in enumerate(weight_files):
         shard_weights = _load_safetensors(wf)
+        if no_vision:
+            shard_weights = {
+                key: value
+                for key, value in shard_weights.items()
+                if not _is_vision_weight_key(key)
+            }
         if unindexed:
             for key in shard_weights:
                 if key in weight_sources:
@@ -518,7 +669,19 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
     if hasattr(model_config, "model_path"):
         model_config.model_path = str(model_path)
 
+    if no_vision and hasattr(model_config, "skip_vision"):
+        model_config.skip_vision = True
+
     model = model_class.Model(model_config)
+
+    dropped_vision_modules: Tuple[str, ...] = ()
+    if no_vision:
+        if not hasattr(model, "language_model"):
+            raise ValueError(
+                f"Cannot load {model_config.model_type!r} with no_vision=True: "
+                "model does not define a language_model."
+            )
+        dropped_vision_modules = _drop_vision_modules(model)
 
     # Architectures accepting checkpoint weights can shard before conversion
     # and stacking. Others retain the usual post-load model.shard(group) path.
@@ -656,7 +819,7 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
     report("sanitizing_weights")
     weights = sanitize_weights(model, weights)
 
-    if hasattr(model_class, "VisionModel"):
+    if not no_vision and hasattr(model_class, "VisionModel"):
         if hasattr(model_config, "vision_config"):
             weights = sanitize_weights(
                 model_class.VisionModel, weights, model_config.vision_config
@@ -671,6 +834,25 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
             weights = sanitize_weights(
                 model_class.AudioModel, weights, model_config.audio_config
             )
+
+    if no_vision:
+        extra_vision = tuple(
+            set(dropped_vision_modules)
+            | set(getattr(model, "vision_module_names", ()))
+        )
+        weights = {
+            key: value
+            for key, value in weights.items()
+            if not _is_vision_weight_key(key, extra_vision)
+        }
+        if declared_keys:
+            declared_keys = {
+                key
+                for key in declared_keys
+                if not _is_vision_weight_key(key, extra_vision)
+            }
+        model._no_vision = True
+        _guard_vision_disabled_embeddings(model)
 
     if (
         transformed_quantization is not None
@@ -904,6 +1086,7 @@ def load(
     strict: bool = True,
     sharding_group: Optional[mx.distributed.Group] = None,
     progress_callback: Optional[ProgressCallback] = None,
+    no_vision: bool = False,
     **kwargs,
 ) -> Tuple[nn.Module, ProcessorMixin]:
     """
@@ -933,6 +1116,8 @@ def load(
         quantize_activations (bool, optional): If True, convert QuantizedLinear layers
             to QQLinear layers for activation quantization. Only supported for models
             quantized with 'nvfp4' or 'mxfp8' modes. Default: ``False``.
+        no_vision (bool, optional): If True, skip instantiating and loading vision
+            encoder/projector weights (text-only mode). Default: ``False``.
 
     Returns:
         Tuple[nn.Module, TokenizerWrapper]: A tuple containing the loaded model and tokenizer.
@@ -954,6 +1139,7 @@ def load(
             strict=strict,
             sharding_group=sharding_group,
             progress_callback=report.update if progress_callback is not None else None,
+            no_vision=no_vision,
             **kwargs,
         )
         if adapter_path is not None:
@@ -989,6 +1175,7 @@ def sharded_load(
     pipeline_group: Optional[mx.distributed.Group] = None,
     *,
     trust_remote_code: bool = False,
+    no_vision: bool = False,
 ):
     # Get model path with everything but weight safetensors
     model_path = get_model_path(repo)
@@ -1017,6 +1204,7 @@ def sharded_load(
         strict=False,
         sharding_group=tensor_group,
         trust_remote_code=trust_remote_code,
+        no_vision=no_vision,
     )
     config = model.config.to_dict()
 

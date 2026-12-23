@@ -1303,7 +1303,12 @@ class DistributedWorker:
         }
 
     def load(
-        self, model_path, adapter_path, trust_remote_code=False, progress_callback=None
+        self,
+        model_path,
+        adapter_path,
+        trust_remote_code=False,
+        progress_callback=None,
+        no_vision=False,
     ):
         from ..load_progress import LoadingProgress
 
@@ -1315,7 +1320,13 @@ class DistributedWorker:
         report = LoadingProgress(Path(model_path).resolve(), publish)
         report("loading_checkpoint")
         try:
-            result = self._load(model_path, adapter_path, trust_remote_code, report)
+            result = self._load(
+                model_path,
+                adapter_path,
+                trust_remote_code,
+                report,
+                no_vision=no_vision,
+            )
         except BaseException:
             report("failed")
             raise
@@ -1343,7 +1354,9 @@ class DistributedWorker:
         # ResponseGenerator; a target-load failure cannot strand draft ranks.
         return draft, kind
 
-    def _load(self, model_path, adapter_path, trust_remote_code, report):
+    def _load(
+        self, model_path, adapter_path, trust_remote_code, report, *, no_vision=False
+    ):
         import mlx.core as mx
 
         from ..generate.diffusion import is_diffusion_model
@@ -1373,6 +1386,7 @@ class DistributedWorker:
             trust_remote_code=trust_remote_code,
             local_files_only=True,
             progress_callback=report.update,
+            **({"no_vision": True} if no_vision else {}),
         )
         if not callable(getattr(model, "shard", None)):
             raise ValueError("This model does not support distributed sharding")

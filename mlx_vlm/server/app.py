@@ -38,6 +38,7 @@ from .continuation import ACTIVE as ACTIVE_CONTINUATION
 from .continuation import ContinuationMiddleware, checkpoint_cleanup
 from .decisions import register_routes as register_decision_routes
 from .embeddings import register_routes as register_embeddings_routes
+from ..utils import VisionDisabledError
 from .generation import (
     GenerationArguments,
     PromptTooLongError,
@@ -282,7 +283,7 @@ async def _preflight_stream_context_budget(
             prompt,
             **validate_kwargs,
         )
-    except PromptTooLongError as e:
+    except (PromptTooLongError, VisionDisabledError) as e:
         runtime.metrics.record_failure(
             endpoint=endpoint,
             model=model,
@@ -1133,7 +1134,7 @@ def _get_cached_model(
         return model, processor, config
 
     cfg = runtime.config
-    vision_cache_size = cfg.vision_cache_size
+    vision_cache_size = 0 if cfg.no_vision else cfg.vision_cache_size
     vision_cache = VisionFeatureCache(max_size=vision_cache_size)
 
     kv_bits = cfg.kv_bits if cfg.kv_bits is not None else get_quantized_kv_bits()
@@ -1203,6 +1204,7 @@ def _get_cached_model(
             apc_manager=runtime.apc_manager,
             **draft_options,
             load_progress_callback=progress.update,
+            no_vision=cfg.no_vision,
         )
         model, processor, config = response_generator.wait_until_ready()
         check_cancelled()
