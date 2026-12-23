@@ -6590,24 +6590,6 @@ class TestModelFileTrustGate:
 
         assert not sentinel.exists()
 
-    def test_dory2_uses_native_model_for_legacy_exports(self, tmp_path):
-        config = {"model_type": "dory2", "model_file": "dory2.py"}
-        (tmp_path / "dory2.py").write_text(SENTINEL_MODEL_PY)
-        module, kind = get_model_and_args(config, model_path=tmp_path)
-        assert kind == "dory2" and module.__name__ == "mlx_vlm.models.dory2"
-        assert not (tmp_path / "imported.sentinel").exists()
-        module, kind = get_model_and_args(
-            config, model_path=tmp_path, trust_remote_code=True
-        )
-        assert kind == "custom" and module.Model.source == "checkpoint"
-
-    def test_dory2_other_checkpoint_code_still_requires_trust(self, tmp_path):
-        sentinel = self._checkpoint(tmp_path)
-        config = {**load_config(tmp_path), "model_type": "dory2"}
-        with pytest.raises(ValueError, match="trust_remote_code=True"):
-            get_model_and_args(config, model_path=tmp_path)
-        assert not sentinel.exists()
-
     def test_imports_checkpoint_module_when_trusted(self, tmp_path):
         # Catches: the check refusing even when trust_remote_code=True.
         sentinel = self._checkpoint(tmp_path)
