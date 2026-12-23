@@ -45,7 +45,7 @@ class VisionFeatureCache:
     - **Process exit**: in-memory cache is freed automatically.
 
     Args:
-        max_size: Maximum number of cached image features. Default 20.
+        max_size: Maximum number of cached image features. Zero disables caching. Default 20.
     """
 
     def __init__(self, max_size: int = 20):
@@ -79,6 +79,8 @@ class VisionFeatureCache:
 
     def put(self, image_source: Any, features: VisionFeatures) -> None:
         """Store features in the cache, evicting LRU if full."""
+        if self.max_size <= 0:
+            return
         key = self._make_key(image_source)
         if key in self._cache:
             self._cache.move_to_end(key)
