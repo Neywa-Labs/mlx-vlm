@@ -30,6 +30,13 @@ def prepare_weights(weights, config):
             )
         output[name] = value
 
+    pack_mxfp8(output)
+    for i in range(config.num_hidden_layers):
+        prepare_layer(output, config, f"language_model.model.layers.{i}")
+    return output
+
+
+def pack_mxfp8(output):
     for key in list(output):
         if key.endswith(".weight_scale_inv"):
             prefix = key.removesuffix("weight_scale_inv")
@@ -43,29 +50,29 @@ def prepare_weights(weights, config):
             output[prefix + "weight"] = w.view(mx.uint32)
             output[prefix + "scales"] = scales
 
-    for i in range(config.num_hidden_layers):
-        base = f"language_model.model.layers.{i}"
-        for suffix in EXPERT_WEIGHT_SUFFIXES:
-            for projection in ("gate_proj", "up_proj", "down_proj"):
-                ending = f"{projection}.{suffix}"
-                if f"{base}.mlp.experts.0.{ending}" in output:
-                    output[f"{base}.mlp.switch_mlp.{ending}"] = mx.stack(
-                        [
-                            output.pop(f"{base}.mlp.experts.{expert}.{ending}")
-                            for expert in range(config.n_routed_experts)
-                        ]
-                    )
-            key = f"{base}.self_attn.kv_b_proj.{suffix}"
-            if key in output:
-                kv = output.pop(key).reshape(
-                    config.num_attention_heads,
-                    config.qk_nope_head_dim + config.v_head_dim,
-                    -1,
+
+def prepare_layer(output, config, base):
+    """Split MLA and stack the experts for a target or prediction layer."""
+    for suffix in EXPERT_WEIGHT_SUFFIXES:
+        for projection in ("gate_proj", "up_proj", "down_proj"):
+            ending = f"{projection}.{suffix}"
+            if f"{base}.mlp.experts.0.{ending}" in output:
+                output[f"{base}.mlp.switch_mlp.{ending}"] = mx.stack(
+                    [
+                        output.pop(f"{base}.mlp.experts.{expert}.{ending}")
+                        for expert in range(config.n_routed_experts)
+                    ]
                 )
-                k, v = mx.split(kv, [config.qk_nope_head_dim], axis=1)
-                output[f"{base}.self_attn.k_proj.{suffix}"] = mx.contiguous(k)
-                output[f"{base}.self_attn.v_proj.{suffix}"] = mx.contiguous(v)
-    return output
+        key = f"{base}.self_attn.kv_b_proj.{suffix}"
+        if key in output:
+            kv = output.pop(key).reshape(
+                config.num_attention_heads,
+                config.qk_nope_head_dim + config.v_head_dim,
+                -1,
+            )
+            k, v = mx.split(kv, [config.qk_nope_head_dim], axis=1)
+            output[f"{base}.self_attn.k_proj.{suffix}"] = mx.contiguous(k)
+            output[f"{base}.self_attn.v_proj.{suffix}"] = mx.contiguous(v)
 
 
 class VisionModel(Glm5NextVisionModel):
@@ -162,6 +169,9 @@ class Model(Glm5NextModel):
             position_ids=kwargs.get("position_ids", features.position_ids),
             attention_mask=kwargs.get("attention_mask", features.attention_mask),
             logits_to_keep=kwargs.get("logits_to_keep", 0),
+            return_hidden=kwargs.get("return_hidden", False),
+            return_shared_kv=kwargs.get("return_shared_kv", False),
+            skip_logits=kwargs.get("skip_logits", False),
         )
 
     def sanitize(self, weights):

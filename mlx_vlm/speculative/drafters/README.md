@@ -14,6 +14,24 @@ The draft kind is inferred from the loaded drafter config, including native
 DSpark heads. No separate checkpoint is written. See the
 [Qwen MTP examples](qwen3_5_mtp/README.md).
 
+## GLM-5.4
+
+Use the original GLM-5.4 checkpoint as the drafter source. The loader reads
+the prediction layer after the 78 target layers and reuses the target's
+embeddings and output head. A target-only conversion has no prediction layer.
+
+```bash
+python -m mlx_vlm.generate --model ./glm-5.4-native \
+  --draft-model ./GLM-5.4 --draft-kind mtp --draft-block-size 2 \
+  --temperature 0 --prompt "Explain how a heat pump works."
+```
+
+This example uses a local target with the built-in `glm_loop` architecture.
+For a conversion that sets `model_file`, remove that field from a local
+copy of its config to use the built-in implementation. The drafter supports
+single-request generation. Each verification block contains the current
+token and one proposal.
+
 ## Batch lifecycle contract
 
 External serving integrations may inspect two literal Boolean capabilities:
@@ -64,6 +82,7 @@ source (which still carries `mtp.*`).
 | `deepseek_v4` | `deepseek_v4_mtp` or `deepseek_v4_dspark` | Yes |
 | `hy_v4` | `hy_v4_mtp` | Yes |
 | `glm5_next`, `glm5_next_text` | `glm5_next_mtp` | Yes |
+| `glm_loop`, `glm_loop_text` | `glm_loop_mtp` | Yes |
 | `glm_moe_dsa` | `glm_moe_dsa_mtp` | Yes |
 | `inkling`, `inkling_mm_model` | `inkling_mtp` | Yes |
 | `granite_docling` | `granite_docling_mtp` | Yes; see [Granite for Docling](../../models/granite_docling/README.md#speculative-decoding) |
