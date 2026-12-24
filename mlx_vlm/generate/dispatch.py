@@ -696,7 +696,8 @@ def _prepare_generation_inputs(model, processor, prompt, image, audio, video, kw
     if kwargs.get("input_ids") is not None:
         input_ids = kwargs.pop("input_ids")
         pixel_values = kwargs.pop("pixel_values", None)
-        mask = kwargs.pop("mask", None)
+        attention_mask = kwargs.pop("attention_mask", None)
+        mask = kwargs.pop("mask", attention_mask)
         return input_ids, pixel_values, mask, dict(kwargs)
 
     inputs = prepare_inputs(
@@ -1576,6 +1577,7 @@ def main():
             config,
             prompt,
             num_images=num_images,
+            prepare_for_generation=True,
             num_audios=num_audios,
             **chat_template_kwargs,
         )
@@ -1629,6 +1631,7 @@ def main():
                 config,
                 chat,
                 num_images=num_images,
+                prepare_for_generation=True,
                 num_audios=num_audios,
                 **chat_template_kwargs,
             )

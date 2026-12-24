@@ -312,6 +312,7 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
     """
 
     model_input_names = ["pixel_values", "image_grid_thw"]
+    do_resize = True
     valid_kwargs = Qwen3VLImageProcessorKwargs
 
     @property
@@ -381,6 +382,8 @@ class Qwen3VLImageProcessor(ImageProcessingMixin):
         Shared by ``_process_one`` and ``num_image_tokens`` so a token
         estimate cannot drift from the size preprocessing actually uses.
         """
+        if not self.do_resize:
+            return height, width
         if (resized_height is None) != (resized_width is None):
             raise ValueError(
                 "resized_height and resized_width must be provided together."
@@ -536,6 +539,7 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
     """
 
     model_input_names = ["pixel_values_videos", "video_grid_thw"]
+    do_resize = True
 
     def __init__(
         self,
@@ -586,28 +590,30 @@ class Qwen3VLVideoProcessor(BaseVideoProcessor):
             video = np.repeat(video, 3, axis=1)
             C = 3
 
-        factor = self.patch_size * self.merge_size
-        if self.budget_scope == "frame":
-            # Qwen2-VL/Qwen2.5-VL size every frame with the image smart_resize,
-            # so the pixel budget must not shrink as the clip gets longer.
-            resized_h, resized_w = _smart_resize_image(
-                height=H,
-                width=W,
-                factor=factor,
-                min_pixels=self.min_pixels,
-                max_pixels=self.max_pixels,
-            )
-        else:
-            resized_h, resized_w = _smart_resize_video(
-                num_frames=T,
-                height=H,
-                width=W,
-                temporal_factor=self.temporal_patch_size,
-                factor=factor,
-                min_pixels=self.min_pixels,
-                max_pixels=self.max_pixels,
-            )
-        video = _resize_video_frames(video, resized_h, resized_w)
+        resized_h, resized_w = H, W
+        if self.do_resize:
+            factor = self.patch_size * self.merge_size
+            if self.budget_scope == "frame":
+                # Qwen2-VL/Qwen2.5-VL size every frame with the image smart_resize,
+                # so the pixel budget must not shrink as the clip gets longer.
+                resized_h, resized_w = _smart_resize_image(
+                    height=H,
+                    width=W,
+                    factor=factor,
+                    min_pixels=self.min_pixels,
+                    max_pixels=self.max_pixels,
+                )
+            else:
+                resized_h, resized_w = _smart_resize_video(
+                    num_frames=T,
+                    height=H,
+                    width=W,
+                    temporal_factor=self.temporal_patch_size,
+                    factor=factor,
+                    min_pixels=self.min_pixels,
+                    max_pixels=self.max_pixels,
+                )
+            video = _resize_video_frames(video, resized_h, resized_w)
 
         video_f = video.astype(np.float32)
         if self.do_rescale and video.dtype == np.uint8:
@@ -1051,13 +1057,15 @@ class Qwen3VLProcessor(ProcessorMixin):
         )
 
     @classmethod
-    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+    def _load_tokenizer(cls, pretrained_model_name_or_path, **kwargs):
         from transformers import AutoTokenizer
 
         kwargs.pop("use_fast", None)
-        tokenizer = AutoTokenizer.from_pretrained(
-            pretrained_model_name_or_path, **kwargs
-        )
+        return AutoTokenizer.from_pretrained(pretrained_model_name_or_path, **kwargs)
+
+    @classmethod
+    def from_pretrained(cls, pretrained_model_name_or_path, **kwargs):
+        tokenizer = cls._load_tokenizer(pretrained_model_name_or_path, **kwargs)
         load_chat_template(tokenizer, pretrained_model_name_or_path)
 
         image_processor = Qwen3VLImageProcessor(
