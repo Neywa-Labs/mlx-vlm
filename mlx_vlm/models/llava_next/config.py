@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Dict, List, Optional, Union
 
 from ..base import BaseModelConfig
@@ -58,3 +58,12 @@ class ModelConfig(BaseModelConfig):
     vision_feature_layer: int = -2
     vocab_size: int = 32000
     eos_token_id: Optional[List[int]] = None
+    image_grid_pinpoints: List[List[int]] = field(
+        default_factory=lambda: [
+            [336, 672],
+            [672, 336],
+            [672, 672],
+            [1008, 336],
+            [336, 1008],
+        ]
+    )
