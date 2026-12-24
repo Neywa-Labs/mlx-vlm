@@ -751,12 +751,49 @@ def _as_list(value) -> list:
     return list(value) if isinstance(value, (list, tuple)) else [value]
 
 
+def _frames_to_temporary_file(frames: np.ndarray) -> Path:
+    """Write decoded frames to a lossless AVI for the ffmpeg path decoder."""
+    import tempfile
+
+    if frames.ndim == 4 and frames.shape[1] == 3:
+        # (T, 3, H, W) from the loader -> (T, H, W, 3)
+        frames = np.ascontiguousarray(frames.transpose(0, 2, 3, 1))
+    if not (frames.ndim == 4 and frames.shape[-1] == 3 and frames.dtype == np.uint8):
+        raise ValueError(f"unexpected frame tensor {frames.shape} {frames.dtype}")
+    count, height, width, _ = frames.shape
+    handle = tempfile.NamedTemporaryFile(suffix=".avi", delete=False)
+    handle.close()
+    command = [
+        "ffmpeg",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "rgb24",
+        "-s",
+        f"{width}x{height}",
+        "-r",
+        "1",
+        "-i",
+        "-",
+        "-c:v",
+        "ffv1",
+        handle.name,
+    ]
+    subprocess.run(command, input=frames.tobytes(), check=True)
+    return Path(handle.name)
+
+
 def _sample_to_path(sample) -> Path:
     """Persist a loaded media sample so ``__call__`` can decode it by path.
 
     ``mlx_vlm.utils.prepare_inputs`` hands over already-decoded media: PIL
     images, mono float32 waveforms (16 kHz, resampled by ``load_audio``),
-    or ``{"array", "sampling_rate"}`` dicts from audio-embedded videos.
+    or ``{"array", "sampling_rate"}`` dicts from audio-embedded videos,
+    or ``(T, H, W, 3)`` uint8 frames (re-encoded to a lossless FFV1 AVI
+    so the path decoder reproduces them bit-exactly).
     The per-sample helpers re-decode from disk, so every non-path input is
     written to a temporary file first.
     """
@@ -771,7 +808,9 @@ def _sample_to_path(sample) -> Path:
     array = np.asarray(sample)
     if array.ndim == 1 and array.dtype.kind == "f":
         return _waveform_to_temporary_file(array)
-    raise ValueError(f"unsupported video frame container {array.shape} {array.dtype}")
+    if array.ndim == 4 and array.dtype == np.uint8:
+        return _frames_to_temporary_file(array)
+    raise ValueError(f"unsupported media sample {array.shape} {array.dtype}")
 
 
 class _Encoding:
@@ -811,6 +850,10 @@ class _TokenizerSurface:
     def __getattr__(self, name):
         return getattr(self._inner, name)
 
+    @property
+    def pad_token_id(self):
+        return self._inner.token_to_id(self.pad_token)
+
     def __call__(
         self,
         text,
@@ -828,7 +871,11 @@ class _TokenizerSurface:
         # receive the template as a literal string from ``_encode_text`` and
         # must get plain encoding back; server-side callers that pass raw
         # text still need the template applied here.
-        template = add_special_tokens is not False
+        # The exported model only ever sees the embedding template, so raw
+        # prompts always get it applied.  Callers that want plain encoding
+        # (placeholder splitting inside ``prepare_inputs``) go through
+        # ``encode`` on the wrapped tokenizer, not this method.
+        template = True
         add_special_tokens = False
         texts = [text] if isinstance(text, str) else list(text)
         if template:
@@ -842,7 +889,7 @@ class _TokenizerSurface:
                 # The template tokens stay; truncate the body before them.
                 ids = enc.ids
                 if truncation and max_length and len(ids) > max_length:
-                    ids = ids[: max_length - 5] + ids[-5:]
+                    ids = ids[-max_length:] if max_length <= 5 else ids[: max_length - 5] + ids[-5:]
                 encodings.append(ids)
             else:
                 encodings.append(
@@ -862,9 +909,11 @@ class _TokenizerSurface:
             input_ids.append(ids + [pad_id] * deficit if deficit else ids)
             attention.append([1] * length + [0] * deficit)
         data = {"input_ids": input_ids, "attention_mask": attention}
-        if return_tensors in ("np", "numpy"):
+        if return_tensors in ("np", "numpy") and padding:
             data = {key: np.asarray(value) for key, value in data.items()}
         elif return_tensors == "mlx":
+            if not padding:
+                raise ValueError("return_tensors='mlx' requires padding=True")
             import mlx.core as mx
 
             data = {key: mx.array(value) for key, value in data.items()}
@@ -1116,6 +1165,26 @@ class WeMMOmniProcessor:
         video: str | Path | None = None,
         use_audio_in_video: bool = False,
     ) -> dict[str, np.ndarray]:
+        return self._process_one(text, image, audio, video, use_audio_in_video)
+
+    def _call_and_cleanup(self, prompt, image, audio, video, temp_paths):
+        try:
+            return self._process_one(prompt, image, audio, video)
+        finally:
+            for path in temp_paths:
+                try:
+                    Path(path).unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _process_one(
+        self,
+        text: str,
+        image: str | Path | None,
+        audio: str | Path | None,
+        video: str | Path | None,
+        use_audio_in_video: bool = False,
+    ) -> dict[str, np.ndarray]:
         if use_audio_in_video and (video is None or audio is not None):
             raise ValueError("use_audio_in_video requires video and no separate audio")
         if video is not None and audio is not None:
@@ -1207,38 +1276,38 @@ class WeMMOmniProcessor:
 
         rows: list[dict] = []
         for index in range(width):
+            row_images = image_batches[index] if index < len(image_batches) else []
+            row_audios = audio_batches[index] if index < len(audio_batches) else []
+            row_videos = video_batches[index] if index < len(video_batches) else []
+            for group in (row_images, row_audios, row_videos):
+                if len(group) > 1:
+                    raise NotImplementedError(
+                        "multiple media items in one prompt are not supported yet"
+                    )
             prompt = prompts[index] if index < len(prompts) else ""
             for token in ("<image>", "<Image>", "<video>", "<audio>"):
                 prompt = prompt.replace(token, "")
             prompt = prompt.strip()
-            image = (
-                image_batches[index][0]
-                if index < len(image_batches) and image_batches[index]
-                else None
-            )
-            source = (
-                audio_batches[index][0]
-                if index < len(audio_batches) and audio_batches[index]
-                else None
-            )
-            video = (
-                video_batches[index][0]
-                if index < len(video_batches) and video_batches[index]
-                else None
-            )
+            image = row_images[0] if row_images else None
+            source = row_audios[0] if row_audios else None
+            video = row_videos[0] if row_videos else None
             if image is not None and not isinstance(image, (str, Path)):
                 image = _sample_to_path(image)
             if source is not None and not isinstance(source, (str, Path)):
                 source = _sample_to_path(source)
             if video is not None and not isinstance(video, (str, Path)):
                 video = _sample_to_path(video)
-            rows.append(
-                self(
-                    prompt,
-                    image=image,
-                    audio=source,
-                    video=video,
+            temp_paths = [
+                item
+                for original, item in (
+                    (image_batches[index][0] if row_images else None, image),
+                    (audio_batches[index][0] if row_audios else None, source),
+                    (video_batches[index][0] if row_videos else None, video),
                 )
+                if item is not None and original is not None and item is not original
+            ]
+            rows.append(
+                self._call_and_cleanup(prompt, image, source, video, temp_paths)
             )
 
         keys = set()

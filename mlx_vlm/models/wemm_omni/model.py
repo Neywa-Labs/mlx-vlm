@@ -482,6 +482,8 @@ class Model(nn.Module):
         pooled = hidden[rows, last]
 
         width = self.config.embedding_dimension
+        if dimension is not None and dimension not in self.config.mrl_dimensions:
+            raise ValueError(f"Supported MRL dimensions: {self.config.mrl_dimensions}")
         last_hidden_state = hidden[..., :width].astype(mx.float32)
         value = pooled[..., :width].astype(mx.float32)
         if dimension is not None and 1 <= dimension <= width:

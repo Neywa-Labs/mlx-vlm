@@ -43,8 +43,9 @@ to per-patch placeholder tokens, matching the upstream processor.
 
 - Weight keys carry an upstream `model.language_model.` prefix from the
   export; `Model.sanitize()` remaps them at load time.
-- The text tower reuses `mlx_vlm.models.qwen3_5` and the vision tower
-  `mlx_vlm.models.qwen3_vl`; the audio tower and Q-Former live in `audio.py`.
+- The text and vision towers reuse `mlx_vlm.models.qwen3_5` (the vision
+  tower is the Qwen3-VL-style ViT re-exported by that package); the audio
+  tower and Q-Former live in `audio.py`.
 - Video with an audio track is processed jointly (`use_audio_in_video`);
   silent video is not supported yet.
 - Quantized variants: `-8bit` and `-6bit` repos carry the same architecture
