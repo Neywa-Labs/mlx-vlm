@@ -911,7 +911,7 @@ def exact_affine_switch_gate_up(switch, x: mx.array, indices: mx.array):
         or mx.default_device() != mx.gpu
         or x.ndim != 3
         or x.shape[0] < 1
-        or x.shape[1] <= 1
+        or x.shape[1] < 1
         or indices.ndim != 3
         or indices.shape[:2] != x.shape[:2]
         or x.dtype not in (mx.bfloat16, mx.float16)

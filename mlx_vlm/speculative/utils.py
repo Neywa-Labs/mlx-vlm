@@ -166,7 +166,14 @@ class SpeculativePrefill:
     def __init__(self, draft_kind, drafter):
         self.kwargs = (
             speculative_prefill_kwargs(draft_kind, drafter)
-            if drafter is not None and draft_kind in ("dflash", "eagle3")
+            if drafter is not None
+            and (
+                draft_kind in ("dflash", "eagle3")
+                or (
+                    draft_kind == "mtp"
+                    and getattr(drafter, "requires_full_prompt_hidden", False)
+                )
+            )
             else {}
         )
         self.chunks = []

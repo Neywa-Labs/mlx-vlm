@@ -1645,7 +1645,11 @@ def check_arguments(kind, case, model, config):
 
 @pytest.mark.parametrize("case", DATA["cases"], ids=lambda case: case["id"])
 def test_model_contract(case):
-    if {"multimodal", "causal_visual_prefix"}.intersection(case["checks"]):
+    # Sparse routing can change discontinuously for near-tied random weights.
+    # Keep the fixture independent of test order and the worker's RNG state.
+    if "seed" in case:
+        mx.random.seed(case["seed"])
+    elif {"multimodal", "causal_visual_prefix"}.intersection(case["checks"]):
         mx.random.seed(17)
     module = importlib.import_module("mlx_vlm.models." + case["module"])
     config = build_config(module, case["config"])
@@ -7054,6 +7058,376 @@ def test_patch_embed_is_transposed_from_ncdhw_to_ndhwc():
     sanitized = model.sanitize({QWEN_PATCH_EMBED_KEY: ncdhw})
 
     assert sanitized[QWEN_SANITIZED_KEY].shape == expected
+
+
+def _glm_loop_model():
+    module = importlib.import_module("mlx_vlm.models.glm_loop")
+    return module.Model(build_config(module, model_case("glm_loop")["config"]))
+
+
+def test_glm_loop_cache_visits_positions_and_rollback():
+    mx.random.seed(34)
+    model = _glm_loop_model()
+    model.eval()
+    ids = mx.array([[1, 124, 124, 124, 124, 2, 3, 4]])
+    grid = mx.array([[1, 4, 4]])
+    media = {"pixel_values": mx.random.normal((16, 24)), "image_grid_thw": grid}
+    positions, deltas = model.get_rope_index(ids, grid)
+    assert positions[:, 0].tolist() == [
+        [0, 1, 1, 1, 1, 3, 4, 5],
+        [0, 1, 1, 2, 2, 3, 4, 5],
+        [0, 1, 2, 1, 2, 3, 4, 5],
+    ]
+    assert deltas.item() == -2
+    checks = ModelChecks()
+    checks.prefill_parity(model, ids, media, [1, 3, 5])
+    cache = model.make_cache()
+    assert len(model.layers) == 4
+    assert len(cache) == 6
+    assert len({id(c[0]) for c in cache}) == 6
+    full = model(ids, cache=cache, **media).logits
+    mx.eval(full)
+    for entry in cache:
+        assert all(part.offset == 8 for part in entry.caches)
+        assert entry.trim(2) == 2
+    replay = model(ids[:, -2:], cache=cache).logits
+    checks.assert_close(replay, full[:, -2:], logits=True)
+
+
+def test_glm_loop_padded_batch_and_video_positions():
+    mx.random.seed(34)
+    model = _glm_loop_model()
+    model.eval()
+    ids = mx.array([[0, 0, 5, 6, 9, 3], [1, 4, 7, 8, 2, 3]])
+    batch = model(ids, mask=ids != 0).logits
+    checks = ModelChecks()
+    for i, start in enumerate([2, 0]):
+        solo = model(ids[i : i + 1, start:]).logits
+        checks.assert_close(batch[i : i + 1, start:], solo, logits=True)
+
+    # The processor expands each video frame into its own image span.
+    ids = mx.array([[126, 124, 5, 124, 127, 124, 124, 9]])
+    pos, deltas = model.get_rope_index(
+        ids, image_grid_thw=mx.array([[1, 2, 4]]), video_grid_thw=mx.array([[2, 2, 2]])
+    )
+    assert pos[:, 0, 6].tolist() == [5, 5, 6]
+    assert pos[:, 0, 7].tolist() == [7, 7, 7]
+    assert deltas.item() == 0
+    with pytest.raises(ValueError, match="Missing visual grid"):
+        model.get_rope_index(ids)
+
+
+def test_glm_loop_batched_decode_after_merge_extract_and_filter():
+    from mlx_vlm.models.cache import CacheList
+
+    mx.random.seed(34)
+    model = _glm_loop_model()
+    model.eval()
+    prompts = (mx.array([[5, 6, 9, 3]]), mx.array([[1, 4, 7, 8, 2, 3]]))
+    rows = []
+    for ids in prompts:
+        cache = model.make_cache()
+        mx.eval(model(ids, cache=cache).logits)
+        rows.append(cache)
+
+    batch = [CacheList.merge(pair) for pair in zip(*rows)]
+    next_ids = mx.array([[10], [11]])
+    actual = model(next_ids, cache=batch).logits
+    checks = ModelChecks()
+    for i, ids in enumerate(prompts):
+        full = mx.concatenate([ids, next_ids[i : i + 1]], axis=1)
+        checks.assert_close(actual[i : i + 1], model(full).logits[:, -1:], logits=True)
+    solo = [entry.extract(0) for entry in batch]
+    for entry in batch:
+        entry.filter(mx.array([0]))
+    token = mx.array([[8]])
+    expected = model(mx.array([[5, 6, 9, 3, 10, 8]])).logits[:, -1:]
+    for cache in (solo, batch):
+        checks.assert_close(model(token, cache=cache).logits, expected, logits=True)
+
+
+def test_glm_loop_mxfp8_mla_experts_and_gate_mapping():
+    model = _glm_loop_model()
+    raw = "model.language_model.layers.1."
+    converted = "language_model.model.layers.1."
+    packed, scales = mx.quantize(
+        mx.random.normal((96, 32)), group_size=32, bits=8, mode="mxfp8"
+    )
+    weights = {
+        raw + "self_attn.kv_b_proj.weight": packed.view(mx.uint8),
+        raw + "self_attn.kv_b_proj.weight_scale_inv": scales,
+        raw + "mlp.gate.e_score_correction_bias": mx.arange(4, dtype=mx.float32),
+        "loop_region_gate_1_0.weight": mx.ones((1, 64)),
+        "model.language_model.layers.4.embed_tokens.weight": mx.ones((2, 2)),
+    }
+    for i in range(4):
+        weights[raw + f"mlp.experts.{i}.up_proj.weight"] = mx.full((64, 64), i)
+    result = model.sanitize(weights)
+    assert "language_model.model.loop_damp_gates.0.weight" in result
+    assert not any("layers.4." in key for key in result)
+    assert result[converted + "mlp.gate.e_score_correction_bias"].dtype == mx.float32
+    assert result[converted + "mlp.switch_mlp.up_proj.weight"][
+        :, 0, 0
+    ].tolist() == list(range(4))
+    for suffix, source in [("weight", packed), ("scales", scales)]:
+        k, v = [result[converted + f"self_attn.{name}_proj.{suffix}"] for name in "kv"]
+        assert k.shape[:2] == (2, 16) and v.shape[:2] == (2, 32)
+        assert mx.array_equal(
+            mx.concatenate([k, v], axis=1).reshape(source.shape), source
+        ).item()
+    again = model.sanitize(result)
+    assert again.keys() == result.keys()
+    for key, value in result.items():
+        assert mx.array_equal(again[key], value).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal decode kernels")
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_glm_loop_fused_rotary_and_router(dtype):
+    from mlx_vlm.models.deepseek_v32.language import group_expert_select
+    from mlx_vlm.models.glm_loop.decode import rotate_decode, route_decode
+    from mlx_vlm.models.glm_loop.language import _rotate
+
+    mx.random.seed(398)
+    for length in (1, 2, 8):
+        q = mx.random.normal((1, length, 64 * 256)).astype(dtype)
+        kv = mx.random.normal((1, length, 576)).astype(dtype)
+        angle = mx.random.normal((1, 1, length, 32))
+        emb = mx.cos(angle).astype(dtype), mx.sin(angle).astype(dtype)
+        qr, kr = rotate_decode(q, kv, emb)
+        query = q.reshape(1, length, 64, 256).swapaxes(1, 2)
+        assert mx.array_equal(qr, _rotate(query[..., 192:], emb) / 16).item()
+        assert mx.array_equal(kr, _rotate(kv[:, None, :, 512:], emb)).item()
+
+    gates = mx.random.normal((3, 8, 256))
+    bias = mx.random.normal((256,)) * 0.05
+    ref = group_expert_select(gates, bias, 8, 1, 1, 2.5, True)
+    got = route_decode(gates, bias)
+    assert mx.array_equal(got[0], ref[0]).item()
+    assert mx.allclose(got[1], ref[1], atol=1e-7).item()
+    tied, _ = route_decode(mx.zeros((1, 1, 256)), mx.zeros((256,)))
+    assert tied.tolist() == [[list(range(8))]]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal decode kernels")
+def test_glm_loop_fused_cache_preserves_sparse_and_loop_order():
+    from mlx_vlm.models.glm_loop.decode import read_cache
+
+    mx.random.seed(398)
+    latent, keys = [
+        mx.random.normal((1, 1, 259, dim)).astype(mx.bfloat16) for dim in (512, 64)
+    ]
+    window = latent[:, :, -128:], keys[:, :, -128:]
+    rows = mx.array([258, 3, 5, 147], dtype=mx.uint32)
+    for indices in (None, rows[None, None, None]):
+        actual = read_cache(latent, keys, indices, window)
+        for original, suffix, result in zip((latent, keys), window, actual):
+            prefix = original if indices is None else mx.take(original, rows, axis=2)
+            expected = mx.concatenate([prefix, suffix], axis=2)
+            assert mx.array_equal(result, expected).item()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal decode kernels")
+def test_glm_loop_router_projection():
+    from mlx_vlm.models.glm_loop.decode import gate_dot
+
+    mx.random.seed(726)
+    x = mx.random.normal((1, 1, 6144)).astype(mx.bfloat16)
+    weights = mx.random.normal((256, 6144)).astype(mx.bfloat16)
+    assert mx.array_equal(gate_dot(x, weights), x.astype(mx.float32) @ weights.T).item()
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available()
+    or mx.device_info().get("architecture") != "applegpu_g15d",
+    reason="M3 Ultra BF16 score reduction",
+)
+def test_glm_loop_mla_scores_and_values():
+    from mlx_vlm.models.glm_loop.decode import latent_attention, mla_scores
+
+    mx.random.seed(430)
+
+    def rand(*shape):
+        return mx.random.normal(shape).astype(mx.bfloat16)
+
+    # A verifier row can have a non-contiguous head stride.
+    q = rand(1, 64, 1, 512)
+    r = rand(1, 64, 2, 64)[:, :, 1:]
+    for n in (160, 161, 319, 511, 512, 513, 641, 2048, 2176):
+        k, rope = rand(1, 1, n, 512), rand(1, 1, n, 64)
+        # Compare verifier slices against the contiguous, single-token GEMM.
+        # A strided reference can dispatch a different reduction for the bias.
+        bias = mx.contiguous(r) @ rope.swapaxes(2, 3)
+        if n > 160:
+            scores = (q * 0.0625) @ k.swapaxes(2, 3) + bias
+            assert mx.array_equal(mla_scores(q, r, k, rope), scores).item(), n
+        expected = mx.fast.scaled_dot_product_attention(
+            q, k, k, scale=0.0625, mask=bias
+        )
+        assert mx.array_equal(
+            latent_attention(q, r, k, rope, 0.0625), expected
+        ).item(), n
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal decode kernels")
+def test_glm_loop_shared_and_routed_projections():
+    from mlx_vlm.models.glm_loop.decode import _experts_kernel
+
+    mx.random.seed(684)
+
+    def rand(*shape):
+        return mx.random.normal(shape).astype(mx.bfloat16)
+
+    idx = mx.array([7, 3, 6, 2, 4, 0, 1, 5], dtype=mx.uint32)
+    for up in (True, False):
+        # Use the same 512-value reduction blocks on small matrices.
+        k, n = (1024, 512) if up else (512, 1024)
+        x = rand(1 if up else 9, 1, k)
+        params, expected = [], []
+        for _ in range(2 if up else 1):
+            routed = mx.quantize(rand(8, n, k), group_size=64, bits=4)
+            shared = mx.quantize(rand(n, k), group_size=64, bits=4)
+            params.extend((*routed, *shared))
+            y = mx.gather_qmm(x[:8], *routed, rhs_indices=idx, group_size=64, bits=4)
+            z = mx.quantized_matmul(x[-1], *shared, group_size=64, bits=4)
+            expected.append(mx.concatenate([y[:, 0], z], axis=0))
+        got = _experts_kernel(up)(
+            inputs=[x, idx, *params],
+            template=[("T", x.dtype), ("K", k), ("N", n), ("UP", up)],
+            grid=(32, n // 2, 9),
+            threadgroup=(32, 2, 1),
+            output_shapes=[(9, n)] * len(expected),
+            output_dtypes=[x.dtype] * len(expected),
+        )
+        for actual, ref in zip(got, expected):
+            assert mx.array_equal(actual, ref).item()
+
+
+def test_glm_loop_mtp_split_and_prompt_positions():
+    from mlx_vlm.speculative.drafters import validate_drafter_compatibility
+    from mlx_vlm.speculative.drafters.glm_loop_mtp import Model, ModelConfig
+    from mlx_vlm.speculative.drafters.mtp_split import get_mtp_splitter
+    from mlx_vlm.speculative.utils import SpeculativePrefill
+
+    mx.random.seed(12)
+    model = _glm_loop_model()
+    model.eval()
+    c = model.config.text_config
+    splitter = get_mtp_splitter("glm_loop")
+    raw = f"model.language_model.layers.{c.num_hidden_layers}."
+    assert splitter.select_keys(raw + "hnorm.weight", asdict(c))
+    assert not splitter.select_keys(
+        "model.language_model.layers.3.hnorm.weight", asdict(c)
+    )
+    packed, scales = mx.quantize(
+        mx.random.normal((96, 32)), group_size=32, bits=8, mode="mxfp8"
+    )
+    weights = splitter.transform(
+        {
+            raw + "shared_head.norm.weight": mx.ones(c.hidden_size),
+            raw + "self_attn.kv_b_proj.weight": packed.view(mx.uint8),
+            raw + "self_attn.kv_b_proj.weight_scale_inv": scales,
+        },
+        asdict(c),
+        False,
+    )
+    assert "shared_head_norm.weight" in weights
+    assert weights["mtp_block.self_attn.k_proj.scales"].shape == (2, 16, 1)
+    assert splitter.quantization_from_source(weights, {})["mode"] == "mxfp8"
+    draft = Model(ModelConfig(c))
+    draft.eval()
+    validate_drafter_compatibility(model, draft, "mtp")
+    draft.reset(model)
+    ids = mx.array([[1, 124, 124, 124, 124, 2, 3, 4]])
+    position_ids, _ = model.get_rope_index(ids, mx.array([[1, 4, 4]]))
+    lm = model.language_model
+    cache = lm.make_cache()
+    prefill = SpeculativePrefill("mtp", draft)
+    prefill.append(
+        lm(
+            ids[:, :5],
+            cache=cache,
+            position_ids=position_ids,
+            skip_logits=True,
+            **prefill.kwargs,
+        )
+    )
+    out = prefill.finish(
+        lm(
+            ids[:, 5:],
+            cache=cache,
+            position_ids=position_ids,
+            logits_to_keep=1,
+            **prefill.kwargs,
+        )
+    )
+    assert out.logits.shape[1] == 1
+    hidden = out.hidden_states[-1]
+    assert hidden.shape == (1, 8, c.hidden_size)
+    draft.set_shared_kv(lm.shared_kv_from_cache(cache), 8)
+    draft.prefill_from_target_hidden(ids, hidden, 7, None, greedy=True)
+    assert draft._position_ids().item() == 6
+    tokens = draft.draft_block(7, hidden[:, -1:], None, 3, None, greedy=True)
+    assert tokens.shape == (1, 2)
+    assert all(entry.offset == 9 for entry in draft._cache)
+    draft.accept_verified_tokens(hidden[:, :3], tokens, 0, [8], None, greedy=True)
+    assert all(entry.offset == 9 for entry in draft._cache)
+    assert draft._position_ids().item() == 7
+    mx.eval(draft.draft_eval_state())
+
+
+def test_glm_loop_mtp_verification_rejects_and_replays():
+    from mlx_vlm.speculative.drafters.glm_loop_mtp import Model, ModelConfig
+    from mlx_vlm.speculative.mtp import _mtp_rounds
+
+    mx.random.seed(123)
+    target = _glm_loop_model()
+    target.eval()
+    draft = Model(ModelConfig(target.config.text_config))
+    draft.eval()
+    lm = target.language_model
+    prompt = mx.array([[1, 2, 4, 6, 8]])
+
+    def greedy(logits):
+        return mx.argmax(logits, axis=-1)
+
+    cache = lm.make_cache()
+    logits = lm(prompt, cache=cache).logits
+    expected = []
+    for _ in range(6):
+        token = greedy(logits[:, -1:])
+        expected.append(token.item())
+        logits = lm(token, cache=cache).logits
+
+    cache = lm.make_cache()
+    out = lm(prompt, cache=cache, return_hidden=True)
+    actual = [expected[0]]
+
+    def propose(*args, **kwargs):
+        idx = len(actual)
+        proposal = expected[idx]
+        if idx == 1:
+            proposal = (proposal + 1) % lm.config.vocab_size
+        return mx.array([[proposal]])
+
+    with patch.object(type(draft), "draft_block", propose):
+        for token, _ in _mtp_rounds(
+            target,
+            draft,
+            cache,
+            out.hidden_states[-1],
+            {},
+            prompt_tokens=prompt,
+            first_bonus=expected[0],
+            max_tokens=6,
+            sampler=greedy,
+            draft_block_size=2,
+            greedy_sampling=True,
+        ):
+            actual.append(token)
+    assert actual == expected
+    assert draft.accept_lens[:2] == [0, 1]
+    assert all(c.offset == prompt.size + 5 for entry in cache for c in entry.caches)
 
 
 def test_glm_quantized_head_sanitization_loads_strictly():
