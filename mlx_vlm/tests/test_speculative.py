@@ -6402,7 +6402,8 @@ def test_mistral5_ragged_rollback(mistral5_params):
 
 
 @pytest.mark.parametrize("shortcut", [True, False])
-def test_mistral5_native_drafter(tmp_path, mistral5_params, shortcut):
+def test_mistral5_native_drafter(tmp_path, mistral5_params, shortcut, monkeypatch):
+    from mlx_vlm.generate import ar
     from mlx_vlm.models.mistral5 import Model, ModelConfig
     from mlx_vlm.models.mistral5.config import from_consolidated
     from mlx_vlm.speculative.drafters.mistral5_mtp import Model as Mistral5MTPDraftModel
@@ -6476,4 +6477,53 @@ def test_mistral5_native_drafter(tmp_path, mistral5_params, shortcut):
         ]
 
     target.eval()
-    assert decode(draft_model=draft, draft_kind=kind) == decode()
+    baseline = decode(draft_model=None)
+    assert decode(draft_model=draft, draft_kind=kind) == baseline
+
+    # Converted targets keep the native head outside the MLX target index.
+    if not shortcut:
+        (tmp_path / "consolidated-00001-of-00001.safetensors").unlink()
+        (tmp_path / "config.json").write_text(
+            json.dumps(from_consolidated(mistral5_params))
+        )
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), {"dummy": mx.zeros(1)})
+        (tmp_path / "model.safetensors.index.json").write_text(
+            json.dumps({"weight_map": {"dummy": "model.safetensors"}})
+        )
+        mx.save_safetensors(
+            str(tmp_path / "mtp-native.safetensors"),
+            {k: v for k, v in source.items() if k.startswith("mtp_")},
+        )
+
+    target.model_path = tmp_path
+    assert decode(draft_model=None) == baseline
+    assert "bundled_mtp" not in vars(target)
+    rounds = Mock(wraps=speculative.run_speculative_rounds)
+    monkeypatch.setattr(ar, "run_speculative_rounds", rounds)
+    assert decode() == baseline
+    first = rounds.call_args.args[1]
+    assert rounds.call_args.kwargs["draft_kind"] == "mtp"
+    assert decode() == baseline
+    second = rounds.call_args.args[1]
+    assert first.fc is second.fc
+    assert first is not second and first._cache is not second._cache
+    assert not target.bundled_mtp._cache
+    assert "bundled_mtp" not in target
+    decode(draft_model=draft, draft_kind=kind)
+    assert rounds.call_args.args[1] is draft
+    rounds.reset_mock()
+    decode(draft_model=None)
+    decode(logit_bias={1: 0.1})
+    rounds.assert_not_called()
+
+
+def test_mistral5_config_without_draft_weights(tmp_path, mistral5_params):
+    from mlx_vlm.models.mistral5 import Model, ModelConfig
+    from mlx_vlm.models.mistral5.config import from_consolidated
+
+    config = from_consolidated(mistral5_params)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), {"dummy": mx.zeros(1)})
+    model = Model(ModelConfig.from_dict(config))
+    model.model_path = tmp_path
+    assert speculative.default_mtp(model) is None

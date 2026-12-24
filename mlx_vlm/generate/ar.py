@@ -32,6 +32,7 @@ from ..sample_utils import (
 )
 from ..speculative.utils import (
     SpeculativePrefill,
+    default_mtp,
     make_speculative_batch,
     make_speculative_prompt_cache,
     run_speculative_rounds,
@@ -189,6 +190,28 @@ def normalize_resize_shape(values):
     return (values[0], values[0]) if len(values) == 1 else tuple(values)
 
 
+# Omission selects the model default. Explicit None requests ordinary decoding.
+_AUTO_DRAFT: Any = object()
+
+
+def _apply_default_drafter(model, options):
+    """Resolve the default before configuring speculative prefill and budgets."""
+    if "draft_model" in options:
+        return
+    # Speculative verification does not apply arbitrary logits processors.
+    if (
+        options.get("logits_processors")
+        or options.get("logit_bias")
+        or options.get("repetition_penalty") not in (None, 0, 1)
+        or options.get("presence_penalty")
+        or options.get("frequency_penalty")
+    ):
+        return
+    draft = default_mtp(model, options.get("draft_kind"))
+    if draft is not None:
+        options.update(draft_model=draft, draft_kind="mtp")
+
+
 @on_generation_stream
 def generate_step(
     input_ids: mx.array,
@@ -224,8 +247,8 @@ def generate_step(
     sampler: Optional[Callable[[mx.array], mx.array]] = None,
     logits_processors: Optional[List[Callable[[mx.array, mx.array], mx.array]]] = None,
     prefill_step_size: Optional[int] = DEFAULT_PREFILL_STEP_SIZE,
-    draft_model: Optional[nn.Module] = None,
-    draft_kind: str = "dflash",
+    draft_model: Optional[nn.Module] = _AUTO_DRAFT,
+    draft_kind: Optional[str] = None,
     draft_block_size: Optional[int] = None,
     prompt_cache_checkpoint: Optional[Callable[[int, List[Any]], None]] = None,
     prompt_cache_checkpoint_len: Optional[int] = None,
@@ -280,6 +303,7 @@ def generate_step(
           Chunked prefill processes prompts in smaller chunks to reduce peak
           memory usage.
         draft_model (nn.Module, optional): A drafter for speculative decoding.
+          Omit to use a model's default head, or pass None to disable drafting.
           When set, the decode loop is replaced by the drafter's speculative
           loop (e.g. DFlash block-diffusion). VLM prefill with image/audio
           is supported via the same ``get_input_embeddings`` path the normal
@@ -370,6 +394,11 @@ def generate_step(
         )
 
     # Speculative decoding setup
+    if draft_model is _AUTO_DRAFT:
+        draft_model = None if processors else default_mtp(model, draft_kind)
+        if draft_model is not None:
+            draft_kind = "mtp"
+    draft_kind = draft_kind or "dflash"
     last_outputs = None
     speculative_prefill = SpeculativePrefill(draft_kind, draft_model)
     speculative_prefill_capture_kwargs = {}
@@ -3800,6 +3829,7 @@ def batch_generate(
 
     from ..utils import process_image
 
+    _apply_default_drafter(model, kwargs)
     processor.detokenizer.reset()
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
 

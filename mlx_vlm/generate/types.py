@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any, Callable, Protocol, TypedDict
 
 import mlx.core as mx
+import mlx.nn as nn
 
 try:
     from typing import Unpack as Unpack
@@ -43,6 +44,9 @@ class GenerateKwargs(TypedDict, total=False):
     sampler: Callable[[mx.array], mx.array] | None
     logits_processors: list[Callable[[mx.array, mx.array], mx.array]] | None
     prefill_step_size: int | None
+    draft_model: nn.Module | None
+    draft_kind: str | None
+    draft_block_size: int | None
     input_ids: mx.array
     pixel_values: Any
     mask: Any

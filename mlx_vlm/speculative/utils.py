@@ -62,6 +62,7 @@ __all__ = [
     "_speculative_walk_deferred_greedy",
     "format_speculative_stats",
     "get_speculative_rounds_batch",
+    "default_mtp",
     "make_speculative_batch",
     "make_speculative_prompt_cache",
     "run_speculative_rounds",
@@ -71,6 +72,14 @@ __all__ = [
     "speculative_stats_since",
     "speculative_stats_snapshot",
 ]
+
+
+def default_mtp(model: nn.Module, kind: Optional[str] = None) -> Optional[nn.Module]:
+    """Share the bundled weights, but give each generation its own draft state."""
+    if kind not in (None, "mtp"):
+        return None
+    head = getattr(model, "bundled_mtp", None)
+    return copy(head) if isinstance(head, nn.Module) else None
 
 
 def format_speculative_stats(draft_model: nn.Module) -> Optional[str]:

@@ -49,7 +49,11 @@ from ..sample_utils import (
     make_sampler,
     top_p_sampling,
 )
-from ..speculative.utils import speculative_stats_since, speculative_stats_snapshot
+from ..speculative.utils import (
+    default_mtp,
+    speculative_stats_since,
+    speculative_stats_snapshot,
+)
 from ..structured import ThinkingAwareLogitsProcessor
 from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
 from ..utils import (
@@ -102,7 +106,11 @@ def load_local_drafter(target, path, kind, block_size):
     path = path or os.environ.get("MLX_VLM_DRAFT_MODEL")
     kind = kind or os.environ.get("MLX_VLM_DRAFT_KIND")
     if not path:
-        return None, None
+        disabled = os.environ.get("MLX_VLM_DISABLE_AUTO_MTP", "").lower()
+        if disabled in ("1", "true", "yes", "on"):
+            return None, None
+        draft = default_mtp(target, kind)
+        return draft, "mtp" if draft is not None else None
     from ..speculative.drafters import load_drafter, validate_drafter_compatibility
 
     draft, resolved_kind = load_drafter(

@@ -425,15 +425,17 @@ This also applies to DeepSeek V4.1's bundled DSpark stages. Use
 
 MLX-VLM loads both native [Mistral 5](https://huggingface.co/collections/mistralai/mistral-5) checkpoints directly, including their packed MXFP4 experts and Pixtral vision encoder. Nano and Flash use BF16 projection activations by default in both the target and the bundled prediction head. Checkpoint weight scales and the separate FP8 settings for the indexer and KV cache are preserved.
 
-Use the same repository or local directory for both arguments to enable the bundled prediction head. Omit `--draft-model` for standard decoding.
+Mistral 5 uses its bundled MTP head by default for generation and local serving. The loader checks for actual drafter weights in the target snapshot. This also works with the [Nativ Community quantized checkpoints](https://huggingface.co/collections/nativ-community/mistral-5-6b299961ca8bd1ae2182cdea), which store the head in `mtp-native.safetensors`.
 
 ```sh
 MODEL=mistralai/NemoChonk-Nano-95B-A7B-Preview
-mlx_vlm.generate --model "$MODEL" --draft-model "$MODEL" \
+mlx_vlm.generate --model "$MODEL" \
   --prompt "What is 2 + 2?" --max-tokens 256 --temperature 0
 ```
 
 For Flash, set `MODEL=mistralai/NemoChonk-Flash-422B-A24B-Preview`. Add `--image photo.jpg` and a matching prompt for vision input.
+
+To disable automatic drafting, pass `--no-mtp` to generation or the local server, or use `draft_model=None` in Python. An explicit `--draft-model` takes precedence. Checkpoints without a prediction head use autoregressive decoding.
 
 #### Gemma 4 MTP
 

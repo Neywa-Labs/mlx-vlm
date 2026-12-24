@@ -590,12 +590,18 @@ def parse_arguments():
         "Lower values reduce peak memory usage but may be slower. "
         "Try 512 or 256 if you hit GPU memory errors during prefill.",
     )
-    parser.add_argument(
+    drafting = parser.add_mutually_exclusive_group()
+    drafting.add_argument(
         "--draft-model",
         type=str,
         default=None,
         help="Speculative drafter path or HF id. Qwen3.5/3.6/3.8 and Nemotron checkpoints "
         "with bundled MTP weights can use the same path as --model.",
+    )
+    drafting.add_argument(
+        "--no-mtp",
+        action="store_true",
+        help="Disable automatic use of the bundled MTP head on Mistral 5.",
     )
     parser.add_argument(
         "--draft-kind",
@@ -826,7 +832,7 @@ def _prefix_cache_trim_amount(kv_cache: List[Any], prefix_len: int) -> Optional[
     return n_drop
 
 
-from .ar import generate_step
+from .ar import _apply_default_drafter, generate_step
 
 
 @on_generation_stream
@@ -1132,6 +1138,7 @@ def stream_generate(
                     extra_hash=apc_extra_hash,
                 )
 
+        _apply_default_drafter(model, kwargs)
         gen = generate_step(
             input_ids,
             model,
@@ -1612,6 +1619,14 @@ def main():
         if args.thinking_start_token is not None:
             kwargs["thinking_start_token"] = args.thinking_start_token
 
+    if args.draft_model is not None or getattr(args, "no_mtp", False):
+        # An explicit None also preserves AR fallback after a drafter mismatch.
+        kwargs["draft_model"] = draft_model
+    if args.draft_kind is not None:
+        kwargs["draft_kind"] = args.draft_kind
+    if args.draft_block_size is not None:
+        kwargs["draft_block_size"] = args.draft_block_size
+
     if args.chat:
         if args.verbose:
             _enable_verbose_logging()
@@ -1714,11 +1729,8 @@ def main():
         if args.prefill_step_size is not None:
             gen_kwargs["prefill_step_size"] = args.prefill_step_size
         gen_kwargs.update(diffusion_kwargs_from_args(args, config))
-        if draft_model is not None:
-            gen_kwargs["draft_model"] = draft_model
-            gen_kwargs["draft_kind"] = args.draft_kind
-            if args.draft_block_size is not None:
-                gen_kwargs["draft_block_size"] = args.draft_block_size
+        _apply_default_drafter(model, gen_kwargs)
+        draft_model = gen_kwargs.get("draft_model")
 
         if args.verbose:
             _enable_verbose_logging()

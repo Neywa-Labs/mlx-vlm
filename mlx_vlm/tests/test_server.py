@@ -2316,6 +2316,20 @@ def test_server_caches_apc_mode_when_model_initializes(monkeypatch):
     assert events == [{"stage": "initializing_generator"}]
 
 
+def test_server_defaults_to_bundled_mtp(monkeypatch):
+    from mlx.nn import Module
+
+    monkeypatch.delenv("MLX_VLM_DRAFT_MODEL", raising=False)
+    monkeypatch.delenv("MLX_VLM_DRAFT_KIND", raising=False)
+    monkeypatch.delenv("MLX_VLM_DISABLE_AUTO_MTP", raising=False)
+    target = NS(bundled_mtp=Module())
+    draft, kind = generation.load_local_drafter(target, None, None, None)
+    assert kind == "mtp" and isinstance(draft, Module)
+    assert draft is not target.bundled_mtp
+    monkeypatch.setenv("MLX_VLM_DISABLE_AUTO_MTP", "1")
+    assert generation.load_local_drafter(target, None, None, None) == (None, None)
+
+
 def test_server_serves_ar_requests_after_drafter_mismatch(monkeypatch):
     config = NS(model_type="gemma4_text", hidden_size=5376, eos_token_id=[])
     model = NS(language_model=NS(config=config))

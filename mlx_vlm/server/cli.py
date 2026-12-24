@@ -287,7 +287,8 @@ def main():
         "expert set to this many GB (default: 70%% of the GPU's recommended "
         "working set). Ignored for a normal, non-offloaded checkpoint.",
     )
-    parser.add_argument(
+    drafting = parser.add_mutually_exclusive_group()
+    drafting.add_argument(
         "--draft-model",
         type=str,
         default=None,
@@ -295,6 +296,11 @@ def main():
             "Speculative drafter path or HF id. Qwen3.5/3.6/3.8 checkpoints "
             "with bundled MTP weights can use the same path as --model."
         ),
+    )
+    drafting.add_argument(
+        "--no-mtp",
+        action="store_true",
+        help="Disable automatic use of the bundled MTP head on Mistral 5.",
     )
     parser.add_argument(
         "--draft-kind",
@@ -440,6 +446,8 @@ def main():
     os.environ["MLX_VLM_VISION_CACHE_SIZE"] = str(args.vision_cache_size)
     if args.draft_model:
         os.environ["MLX_VLM_DRAFT_MODEL"] = args.draft_model
+    if args.no_mtp:
+        os.environ["MLX_VLM_DISABLE_AUTO_MTP"] = "1"
     if args.draft_kind is not None:
         os.environ["MLX_VLM_DRAFT_KIND"] = args.draft_kind
     if args.draft_block_size is not None:

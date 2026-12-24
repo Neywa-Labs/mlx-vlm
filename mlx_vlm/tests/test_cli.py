@@ -225,6 +225,24 @@ def test_server_prefill_budget_respects_worker_environment(monkeypatch):
     assert parser.parse_args(["--prefill-step-size", "256"]).prefill_step_size == 256
 
 
+@pytest.mark.parametrize("disabled", [False, True])
+def test_cli_bundled_mtp(disabled):
+    from mlx.nn import Module
+
+    flags = ["--no-mtp"] if disabled else []
+    args = _args(*flags, prompt=["Hello"])
+    with _text_cli(args, family="mistral5") as mocks:
+        model, _ = mocks.load.return_value
+        model.bundled_mtp = Module()
+        dispatch.main()
+    options = mocks.generate.call_args.kwargs
+    if disabled:
+        assert options["draft_model"] is None
+    else:
+        assert options["draft_kind"] == "mtp"
+        assert isinstance(options["draft_model"], Module)
+
+
 def test_cli_reasoning_effort_parsing():
     parser = _capture_parser(dispatch.parse_arguments)
     assert parser.parse_args([]).reasoning_effort is None

@@ -1,3 +1,6 @@
+from functools import cached_property
+from pathlib import Path
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -52,6 +55,19 @@ class Model(nn.Module):
         )
         self.patch_merger = PatchMerger(config)
         self.vision_language_adapter = Adapter(config)
+
+    @cached_property
+    def bundled_mtp(self):
+        """Load the prediction head once, outside the target's parameter tree."""
+        from ...speculative.drafters.mtp_split import detect_mtp_splitter
+
+        path = getattr(self, "model_path", None)
+        if not path or not self.config.text_config.mtp:
+            return None
+        # A converted checkpoint may retain the MTP config but omit its weights.
+        path = Path(path)
+        splitter = detect_mtp_splitter(path)
+        return splitter.load(path) if splitter is not None else None
 
     def encode_image(self, pixel_values, image_sizes=None, **kwargs):
         if pixel_values.ndim == 3:
