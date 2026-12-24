@@ -14,11 +14,7 @@ from ..switch_layers import (
     expand_expert_scales,
     stack_expert_projection,
 )
-from .cache import (
-    EngramHistoryCache,
-    HyV4FlashRotatingKVCache,
-    HyV4FlashSparseCache,
-)
+from .cache import EngramHistoryCache, HyV4FlashRotatingKVCache, HyV4FlashSparseCache
 from .config import TextConfig
 from .engram import HYV4FlashEngramLayer
 from .hyper_connection import IdentityHyperConnection, IdentityHyperHead, hc_expand
