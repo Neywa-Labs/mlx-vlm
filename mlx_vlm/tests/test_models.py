@@ -9845,6 +9845,194 @@ class TestGemma4PerLayerConfig:
         sliding = attention_cls(cfg, 0)
         assert (sliding.head_dim, sliding.n_kv_heads) == (8, 4)
 
+    @pytest.mark.parametrize("model_type", ["gemma4", "gemma4_unified"])
+    @pytest.mark.parametrize("untied_location", ["top_level", "text_config"])
+    def test_untied_lm_head_sanitize_load_and_forward(
+        self, model_type, untied_location
+    ):
+        from mlx.utils import tree_flatten
+
+        module = importlib.import_module(f"mlx_vlm.models.{model_type}")
+        fields = copy.deepcopy(model_case(model_type)["config"])
+        if untied_location == "top_level":
+            fields["tie_word_embeddings"] = False
+            fields["text_config"].pop("tie_word_embeddings", None)
+        else:
+            fields["tie_word_embeddings"] = True
+            fields["text_config"]["tie_word_embeddings"] = False
+
+        config = module.ModelConfig.from_dict(fields)
+        if isinstance(config.text_config, dict):
+            config.text_config = module.TextConfig.from_dict(config.text_config)
+        if isinstance(config.vision_config, dict):
+            config.vision_config = module.VisionConfig.from_dict(config.vision_config)
+        if isinstance(config.audio_config, dict):
+            config.audio_config = module.AudioConfig.from_dict(config.audio_config)
+
+        model = module.Model(config)
+        assert hasattr(model.language_model, "lm_head")
+        vocab_size = config.text_config.vocab_size
+        hidden_size = config.text_config.hidden_size
+        assert model.language_model.lm_head.weight.shape == (vocab_size, hidden_size)
+
+        # Conversion can sanitize a checkpoint more than once.
+        for prefix in (
+            "lm_head",
+            "model.lm_head",
+            "language_model.lm_head",
+            "model.language_model.lm_head",
+        ):
+            raw = {
+                f"{prefix}.weight": mx.ones((vocab_size, hidden_size)),
+                f"{prefix}.scales": mx.ones((vocab_size, 1)),
+                f"{prefix}.biases": mx.zeros((vocab_size, 1)),
+            }
+            sanitized = model.sanitize(raw)
+            assert set(sanitized) == {
+                f"language_model.lm_head.{name}"
+                for name in ("weight", "scales", "biases")
+            }
+            again = model.sanitize(sanitized)
+            assert set(again) == set(sanitized)
+            for key, value in sanitized.items():
+                assert mx.array_equal(again[key], value).item()
+
+        # Strict load with distinct embed_tokens and lm_head weights
+        weights = dict(tree_flatten(model.parameters()))
+        lm_head_weight = mx.zeros((vocab_size, hidden_size))
+        lm_head_weight[1] = 1.0
+        embed_weight = mx.zeros((vocab_size, hidden_size))
+        embed_weight[0] = 1.0
+        weights.pop("language_model.lm_head.weight")
+        weights["lm_head.weight"] = lm_head_weight
+        weights["language_model.model.embed_tokens.weight"] = embed_weight
+
+        sanitized_full = model.sanitize(weights)
+        model.load_weights(list(sanitized_full.items()), strict=True)
+
+        hidden = mx.ones((1, 1, hidden_size))
+        logits = model.language_model.logits_from_hidden(hidden)
+        expected = model.language_model.lm_head(hidden)
+        if model.language_model.final_logit_softcapping is not None:
+            from mlx_vlm.models.gemma4.language import logit_softcap
+
+            expected = logit_softcap(
+                model.language_model.final_logit_softcapping, expected
+            )
+        assert mx.allclose(logits, expected, atol=1e-5).item()
+        assert int(mx.argmax(logits[0, 0]).item()) == 1
+
+    @pytest.mark.parametrize("family", ["gemma4", "gemma4_unified"])
+    def test_tied_gemma4_drops_redundant_lm_head(self, family):
+        module, config = regression_config(
+            model_case(family), {"text_config": {"final_logit_softcapping": None}}
+        )
+        model = module.Model(config)
+        lm = model.language_model
+        assert not hasattr(lm, "lm_head")
+        weight = mx.ones_like(lm.model.embed_tokens.weight)
+        assert (
+            model.sanitize(
+                {
+                    "lm_head.weight": weight,
+                    "language_model.lm_head.weight": weight,
+                }
+            )
+            == {}
+        )
+        lm.model.embed_tokens.weight = weight
+        hidden = mx.ones((1, 1, config.text_config.hidden_size))
+        assert mx.array_equal(
+            lm.logits_from_hidden(hidden), lm.model.embed_tokens.as_linear(hidden)
+        ).item()
+
+
+@pytest.mark.parametrize("family", ["gemma4", "gemma4_unified"])
+@pytest.mark.parametrize(
+    "tied, bits, head_only",
+    [
+        pytest.param(True, None, False, id="tied"),
+        pytest.param(False, None, False, id="untied"),
+        pytest.param(False, 4, True, id="head-4bit"),
+        pytest.param(False, 4, False, id="convert-4bit"),
+        pytest.param(False, 8, False, id="convert-8bit"),
+    ],
+)
+def test_gemma4_output_head_checkpoint_roundtrip(
+    tmp_path, family, tied, bits, head_only
+):
+    from mlx_vlm.quant_utils import quantize_model
+    from mlx_vlm.utils import load_model, skip_multimodal_module
+
+    mx.random.seed(791)
+    overrides = {
+        "tie_word_embeddings": tied,
+        "text_config": {"tie_word_embeddings": tied, "final_logit_softcapping": None},
+        "audio_config": None,
+        "image_token_id": 60,
+    }
+    if family == "gemma4":
+        overrides["vision_config"] = dict(
+            patch_size=2, pooling_kernel_size=2, default_output_length=1
+        )
+    module, config = regression_config(model_case(family), overrides)
+    reference = module.Model(config)
+    raw_config = asdict(config)
+    head = "language_model.lm_head"
+    if head_only:
+        nn.quantize(
+            reference,
+            group_size=32,
+            bits=bits,
+            class_predicate=lambda path, _: path == head,
+        )
+        raw_config["quantization"] = {"group_size": 32, "bits": bits}
+    elif bits:
+        keep = reference.quant_predicate
+        reference, raw_config = quantize_model(
+            reference,
+            raw_config,
+            group_size=32,
+            bits=bits,
+            quant_predicate=lambda path, layer: not skip_multimodal_module(path)
+            and keep(path, layer),
+        )
+
+    weights = dict(tree_flatten(reference.parameters()))
+    if bits:
+        assert all(f"{head}.{k}" in weights for k in ("weight", "scales", "biases"))
+    if not tied and (head_only or not bits):
+        # Checkpoints can store the independent head outside language_model.
+        weights = {
+            k.removeprefix("language_model.") if k.startswith(head + ".") else k: v
+            for k, v in weights.items()
+        }
+    if family == "gemma4" and not bits:
+        weights = {
+            (
+                k
+                if k.startswith("lm_head.")
+                else "model." + k.replace("language_model.model.", "language_model.")
+            ): v
+            for k, v in weights.items()
+        }
+
+    (tmp_path / "config.json").write_text(json.dumps(raw_config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    loaded = load_model(tmp_path, strict=True)
+    tokens = mx.array([[1, 5, 9]])
+    assert mx.allclose(
+        loaded(tokens).logits, reference(tokens).logits, atol=1e-5, rtol=1e-5
+    ).item()
+    if family == "gemma4":
+        tokens = mx.array([[1, config.image_token_id, 9]])
+        pixels = mx.arange(48).reshape((1, 3, 4, 4)).astype(mx.float32) / 47
+        actual = loaded(tokens, pixel_values=pixels).logits
+        expected = reference(tokens, pixel_values=pixels).logits
+        assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+        other = loaded(tokens, pixel_values=1 - pixels).logits
+        assert not mx.allclose(actual, other, atol=1e-5, rtol=1e-5).item()
+
 
 def make_inkling2_model(family):
     from mlx_vlm.models.inkling2 import Model, ModelConfig
