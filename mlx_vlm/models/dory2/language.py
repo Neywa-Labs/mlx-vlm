@@ -13,7 +13,7 @@ from ..base import (
 )
 from ..cache import ArraysCache, KVCache
 from ..gated_delta import compute_g, gated_delta_kernel, gated_delta_ops
-from ..nanbeige.language import _attention_mask
+from ..nanbeige.language import _attention_mask, _LayerCaches
 
 
 class GatedDeltaProduct(nn.Module):
@@ -265,8 +265,9 @@ class Dory2Model(nn.Module):
             )
         masks = {}
         if "full_attention" in kinds:
-            kv = cache[kinds.index("full_attention")]
-            masks["full_attention"] = _attention_mask(x, [kv], mask)
+            masks["full_attention"] = _attention_mask(
+                x, cache, mask, cache_index=kinds.index("full_attention")
+            )
         if "linear_attention" in kinds:
             ssm = create_ssm_mask(x, cache[kinds.index("linear_attention")])
             if mask is not None:
@@ -331,11 +332,11 @@ class LanguageModel(nn.Module):
         return self.model.visits
 
     def make_cache(self):
-        return [
+        return _LayerCaches(
             ArraysCache(size=2) if layer.kind == "linear_attention" else KVCache()
             for layer in self.layers
             if layer.kind != "mlp"
-        ]
+        )
 
     @staticmethod
     def sanitize(weights):

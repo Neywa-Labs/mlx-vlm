@@ -15,10 +15,10 @@ class _LayerCaches(list):
     key_validity = None
 
 
-def _attention_mask(h, caches, padding_mask):
+def _attention_mask(h, caches, padding_mask, *, cache_index=0):
     """Combine causal attention with padded keys, including earlier chunks."""
     batch, length = h.shape[:2]
-    cache = caches[0]
+    cache = caches[cache_index]
     # Also accept ordinary lists of caller-supplied or rotating caches.
     owner = caches if isinstance(caches, _LayerCaches) else cache
     previous = getattr(owner, "key_validity", None)

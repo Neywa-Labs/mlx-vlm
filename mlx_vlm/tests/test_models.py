@@ -2037,6 +2037,26 @@ def test_looped_model_padded_generation(family, step, bits):
     assert tokens(mx.array([[0, 0, 1, 2]])) == tokens(mx.array([[1, 2]]))
 
 
+@pytest.mark.parametrize("family", ["nanbeige", "dory2"])
+def test_looped_model_quantized_cache_ignores_padding(family):
+    from mlx_vlm.generate.common import maybe_quantize_kv_cache
+    from mlx_vlm.models.cache import QuantizedKVCache
+
+    model = regression_model(model_case(family))
+
+    def decode(pad):
+        cache = model.make_cache()
+        ids = mx.array([[pad, pad, 1]])
+        model(ids, mask=mx.array([[False, False, True]]), cache=cache)
+        maybe_quantize_kv_cache(cache, 0, 32, 8, "uniform")
+        assert any(isinstance(c, QuantizedKVCache) for c in cache)
+        return model(mx.array([[2]]), cache=cache).logits
+
+    # Decode gets no prompt mask. Changing only masked IDs must leave all
+    # scores unchanged, even if the same token would win either way.
+    assert mx.allclose(decode(0), decode(3), atol=2e-5).item()
+
+
 @pytest.mark.parametrize("limit,pad", [(8, 0), (8, 2), (4, 0)])
 def test_nanbeige_bounded_prompt_cache(limit, pad):
     model = regression_model(model_case("nanbeige"))
