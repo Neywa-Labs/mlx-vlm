@@ -3684,3 +3684,96 @@ class TestApplyMinPZeroThreshold:
         filtered = sampling.apply_min_p(logprobs, 0.5)
         assert filtered[0, 0] == logprobs[0, 0]
         assert mx.isinf(filtered[0, 1:]).all().item()
+
+
+_HARMONY_PIECES = {
+    9: "<|channel|>",
+    10: "<|start|>",
+    11: "<|end|>",
+    12: "<|message|>",
+    100: "analysis",
+    101: " The",
+    102: " sky",
+    103: ".",
+    104: "assistant",
+    105: "final",
+}
+
+
+def _stream_harmony_text(token_ids, *, strip_wrapper):
+    class FakeTokenizer:
+        all_special_ids = [2, 9, 10, 11, 12]
+        ids = {"<|channel|>": 9, "<|start|>": 10, "<|end|>": 11, "<|message|>": 12}
+
+        def convert_tokens_to_ids(self, token):
+            return self.ids[token]
+
+    tokenizer = FakeTokenizer()
+    tokenizer.stopping_criteria = lambda token: token == 2
+
+    class FakeDetokenizer:
+        last_segment = ""
+
+        def reset(self):
+            pass
+
+        def add_token(self, token, skip_special_token_ids=None):
+            self.last_segment = _HARMONY_PIECES.get(token, "")
+
+        def finalize(self):
+            self.last_segment = ""
+
+    processor = SimpleNamespace(tokenizer=tokenizer, detokenizer=FakeDetokenizer())
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_type="test", eos_token_id=[]),
+        language_model=SimpleNamespace(),
+    )
+    if strip_wrapper:
+        model.strip_harmony_wrapper = True
+
+    def fake_generate_step(*args, **kwargs):
+        for token in token_ids:
+            yield token, mx.zeros((4,))
+
+    with (
+        patch.object(
+            dispatch_module, "wired_limit", return_value=contextlib.nullcontext()
+        ),
+        patch.object(dispatch_module, "generate_step", side_effect=fake_generate_step),
+    ):
+        return "".join(
+            r.text
+            for r in dispatch_module.stream_generate(
+                model=model,
+                processor=processor,
+                prompt="",
+                input_ids=mx.array([[1, 2, 3, 4]], dtype=mx.int32),
+                pixel_values=None,
+                mask=None,
+                prompt_cache=[],
+                max_tokens=len(token_ids),
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "token_ids,expected",
+    [
+        ([9, 100, 12, 101, 102, 103, 2], " The sky."),
+        # An analysis message closed by <|end|>, then a final-channel message.
+        ([9, 100, 12, 101, 11, 10, 104, 9, 105, 12, 102, 103, 2], " The sky."),
+    ],
+)
+def test_harmony_wrapper_is_stripped_when_the_model_opts_in(token_ids, expected):
+    assert _stream_harmony_text(token_ids, strip_wrapper=True) == expected
+
+
+def test_harmony_wrapper_is_kept_for_models_that_do_not_opt_in():
+    text = _stream_harmony_text([9, 100, 12, 101, 103, 2], strip_wrapper=False)
+    assert text == "<|channel|>analysis<|message|> The."
+
+
+def test_llmjpvl_opts_in_to_harmony_wrapper_stripping():
+    from mlx_vlm.models.llmjpvl import Model
+
+    assert Model.strip_harmony_wrapper is True

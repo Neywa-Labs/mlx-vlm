@@ -11,6 +11,10 @@ from .vision import VisionModel, check_array_shape
 
 
 class Model(nn.Module):
+    # The chat template wraps replies in Harmony channels; keep that framing out
+    # of the generated text.
+    strip_harmony_wrapper = True
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
