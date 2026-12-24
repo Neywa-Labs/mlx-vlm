@@ -4279,6 +4279,23 @@ def test_turboquant_mse_prefill_decode_matches_batch_quantized_state(dim):
     _assert_mse_states_equal(batch_values, split_values)
 
 
+@pytest.mark.parametrize("dim", [80, 96, 160, 320])
+def test_turboquant_fused_kv_quantize_norms_match_reference(dim):
+    # Non-power-of-two dims use the dense-rotation fused KV kernel on decode.
+    mx.random.seed(7)
+    keys = mx.random.normal((1, 4, 1, dim)).astype(mx.float16)
+    values = mx.random.normal((1, 4, 1, dim)).astype(mx.float16)
+    cache = TurboQuantKVCache(bits=3.0)
+    cache._ensure_codecs(keys, values)
+    key_state, value_state = cache._try_fused_kv_quantize(keys, values)
+    if key_state is None:
+        pytest.skip("fused KV quantize kernel unavailable")
+
+    for state, vectors in ((key_state, keys), (value_state, values)):
+        expected = mx.linalg.norm(vectors.astype(mx.float32), axis=-1)
+        assert mx.allclose(state.norms.astype(mx.float32), expected, rtol=1e-2)
+
+
 def test_turboquant_prefill_attention_matches_dequantized_attention():
     keys = mx.random.normal((1, 2, 12, 32))
     values = mx.random.normal((1, 2, 12, 32))
