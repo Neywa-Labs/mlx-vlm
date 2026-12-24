@@ -7106,6 +7106,82 @@ def test_glm_loop_fused_cache_preserves_sparse_and_loop_order():
             assert mx.array_equal(result, expected).item()
 
 
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal decode kernels")
+def test_glm_loop_router_projection():
+    from mlx_vlm.models.glm_loop.decode import gate_dot
+
+    mx.random.seed(726)
+    x = mx.random.normal((1, 1, 6144)).astype(mx.bfloat16)
+    weights = mx.random.normal((256, 6144)).astype(mx.bfloat16)
+    assert mx.array_equal(gate_dot(x, weights), x.astype(mx.float32) @ weights.T).item()
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available()
+    or mx.device_info().get("architecture") != "applegpu_g15d",
+    reason="M3 Ultra BF16 score reduction",
+)
+def test_glm_loop_mla_scores_and_values():
+    from mlx_vlm.models.glm_loop.decode import latent_attention, mla_scores
+
+    mx.random.seed(430)
+
+    def rand(*shape):
+        return mx.random.normal(shape).astype(mx.bfloat16)
+
+    # A verifier row can have a non-contiguous head stride.
+    q = rand(1, 64, 1, 512)
+    r = rand(1, 64, 2, 64)[:, :, 1:]
+    for n in (160, 161, 319, 511, 512, 513, 641, 2048, 2176):
+        k, rope = rand(1, 1, n, 512), rand(1, 1, n, 64)
+        # Compare verifier slices against the contiguous, single-token GEMM.
+        # A strided reference can dispatch a different reduction for the bias.
+        bias = mx.contiguous(r) @ rope.swapaxes(2, 3)
+        if n > 160:
+            scores = (q * 0.0625) @ k.swapaxes(2, 3) + bias
+            assert mx.array_equal(mla_scores(q, r, k, rope), scores).item(), n
+        expected = mx.fast.scaled_dot_product_attention(
+            q, k, k, scale=0.0625, mask=bias
+        )
+        assert mx.array_equal(
+            latent_attention(q, r, k, rope, 0.0625), expected
+        ).item(), n
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="Metal decode kernels")
+def test_glm_loop_shared_and_routed_projections():
+    from mlx_vlm.models.glm_loop.decode import _experts_kernel
+
+    mx.random.seed(684)
+
+    def rand(*shape):
+        return mx.random.normal(shape).astype(mx.bfloat16)
+
+    idx = mx.array([7, 3, 6, 2, 4, 0, 1, 5], dtype=mx.uint32)
+    for up in (True, False):
+        # Use the same 512-value reduction blocks on small matrices.
+        k, n = (1024, 512) if up else (512, 1024)
+        x = rand(1 if up else 9, 1, k)
+        params, expected = [], []
+        for _ in range(2 if up else 1):
+            routed = mx.quantize(rand(8, n, k), group_size=64, bits=4)
+            shared = mx.quantize(rand(n, k), group_size=64, bits=4)
+            params.extend((*routed, *shared))
+            y = mx.gather_qmm(x[:8], *routed, rhs_indices=idx, group_size=64, bits=4)
+            z = mx.quantized_matmul(x[-1], *shared, group_size=64, bits=4)
+            expected.append(mx.concatenate([y[:, 0], z], axis=0))
+        got = _experts_kernel(up)(
+            inputs=[x, idx, *params],
+            template=[("T", x.dtype), ("K", k), ("N", n), ("UP", up)],
+            grid=(32, n // 2, 9),
+            threadgroup=(32, 2, 1),
+            output_shapes=[(9, n)] * len(expected),
+            output_dtypes=[x.dtype] * len(expected),
+        )
+        for actual, ref in zip(got, expected):
+            assert mx.array_equal(actual, ref).item()
+
+
 def test_glm_loop_mtp_split_and_prompt_positions():
     from mlx_vlm.speculative.drafters import validate_drafter_compatibility
     from mlx_vlm.speculative.drafters.glm_loop_mtp import Model, ModelConfig

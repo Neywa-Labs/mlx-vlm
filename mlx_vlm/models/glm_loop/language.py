@@ -17,6 +17,8 @@ from ..mlp import DeepseekMLP
 from .config import TextConfig
 from .decode import (
     combine_experts,
+    gate_dot,
+    joint_experts,
     latent_attention,
     read_cache,
     rotate_decode,
@@ -279,7 +281,6 @@ class Attention(nn.Module):
 
 class Router(MoEGate):
     def __call__(self, x):
-        x = x.astype(mx.float32)
         if (
             not self.training
             and x.shape[1] <= DECODE_BLOCK_SIZE
@@ -292,13 +293,18 @@ class Router(MoEGate):
             and mx.metal.is_available()
             and mx.default_device() == mx.gpu
         ):
-            gates = (
-                x @ self.weight.T
-                if x.shape[1] == 1
-                else tokenwise(lambda t: t @ self.weight.T, x)
-            )
+            if (
+                x.shape == (1, 1, 6144)
+                and self.weight.shape == (256, 6144)
+                and x.dtype == self.weight.dtype == mx.bfloat16
+            ):
+                gates = gate_dot(x, self.weight)
+            elif x.shape[1] == 1:
+                gates = x.astype(mx.float32) @ self.weight.T
+            else:
+                gates = tokenwise(lambda t: t @ self.weight.T, x.astype(mx.float32))
             return route_decode(gates, self.e_score_correction_bias)
-        return super().__call__(x)
+        return super().__call__(x.astype(mx.float32))
 
 
 def _dense_mlp(mlp, x):
@@ -330,6 +336,9 @@ class MoE(DeepseekV32MoE):
 
 def _decode_moe(gate, switch, shared, x):
     indices, scores = gate(x)
+    combined = joint_experts(switch, shared, x, indices, scores)
+    if combined is not None:
+        return combined
     projections = (
         exact_affine_switch_gate_up(switch, x, indices) if x.shape[1] == 1 else None
     )
@@ -442,7 +451,26 @@ class TextModel(nn.Module):
                 cache[i + (c.loop_cycles - 1) * c.loop_layers],
                 indices,
             )
-        return self.norm(h)
+        h = self.norm(h)
+        # MLX counts complete expert banks toward the command buffer limit,
+        # even though we read only eight experts. Override only the default
+        # M3 Ultra limits, and only while submitting this token.
+        if (
+            not self.training
+            and h.shape == (1, 1, 6144)
+            and h.dtype == mx.bfloat16
+            and type(first) is KVCache
+            and mx.default_device() == mx.gpu
+            and mx.device_info().get("architecture") == "applegpu_g15d"
+            and hasattr(getattr(mx, "config", None), "scoped_update")
+            and mx.config.get("MLX_MAX_MB_PER_BUFFER", 50) == 50
+            and mx.config.get("MLX_MAX_OPS_PER_BUFFER", 50) == 50
+        ):
+            with mx.config.scoped_update(
+                MLX_MAX_MB_PER_BUFFER=32768, MLX_MAX_OPS_PER_BUFFER=192
+            ):
+                mx.async_eval(h)
+        return h
 
 
 class LanguageModel(nn.Module):
