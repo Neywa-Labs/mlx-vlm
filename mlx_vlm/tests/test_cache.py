@@ -72,6 +72,12 @@ from mlx_vlm.models.cache import (
 )
 from mlx_vlm.models.deepseek_v41.language import DeepseekV41Cache
 from mlx_vlm.models.hy_v4.cache import HyV4KVCache
+from mlx_vlm.models.hy_v4_flash.cache import (
+    CompressedIndexerCache,
+    EngramHistoryCache,
+    HyV4FlashRotatingKVCache,
+    HyV4FlashSparseCache,
+)
 from mlx_vlm.models.minimax_m3_vl.language import (
     MiniMaxM3BatchKVCache,
     MiniMaxM3KVCache,
@@ -2854,6 +2860,15 @@ def sample(name, length=0):
         ),
         "ChunkedKVCache": lambda: C.ChunkedKVCache(8),
         "DeepseekV41Cache": lambda: DeepseekV41Cache(1),
+        "EngramHistoryCache": lambda: EngramHistoryCache(3, 0),
+        "CompressedIndexerCache": lambda: CompressedIndexerCache(4),
+        "HyV4FlashRotatingKVCache": lambda: HyV4FlashRotatingKVCache(
+            max(16, length * 2)
+        ),
+        "HyV4FlashSparseCache": lambda: HyV4FlashSparseCache(
+            sample("HyV4KVCache", length),
+            sample("CompressedIndexerCache", length),
+        ),
         "LatentCache": LatentCache,
         "PoolingCache": lambda: C.PoolingCache(2),
         "RingSlidingKVCache": lambda: RingSlidingKVCache(max(16, length)),
@@ -2861,11 +2876,20 @@ def sample(name, length=0):
         "StaticPrefixKVCache": lambda: C.StaticPrefixKVCache(max(16, length)),
     }
     cache = constructors.get(name, getattr(C, name, globals().get(name)))()
-    if not length or name == "CacheList":
+    if not length or name in ("CacheList", "HyV4FlashSparseCache"):
         return cache
     keys = mx.ones((1, 1, length, 4))
     if name == "ArraysCache":
         cache.cache = [mx.ones((1, 2, 4)), mx.ones((1, 1, 4)) * 2]
+    elif name == "EngramHistoryCache":
+        cache.history = mx.zeros((1, 2), dtype=mx.int32)
+        cache.offset = length
+    elif name == "CompressedIndexerCache":
+        cache.compressed_keys = mx.ones((1, length // 4, 4))
+        cache.tail_keys = mx.ones((1, 1, 4))
+        cache.tail_cos = mx.ones((1, 1, 2))
+        cache.tail_sin = mx.ones((1, 1, 2))
+        cache.offset = length
     elif name == "PoolingCache":
         cache.pooled = mx.ones((1, length // 2, 4))
         cache.buf_kv, cache.buf_gate = mx.ones((1, 2, 4)), mx.ones((1, 2, 1))
@@ -2892,7 +2916,7 @@ def sample(name, length=0):
             cache.update_index_and_fetch(keys)
     else:
         cache.keys, cache.values, cache.offset = keys, keys * 2, length
-        if name == "RotatingKVCache":
+        if name in ("RotatingKVCache", "HyV4FlashRotatingKVCache"):
             cache._idx = length
         if name == "QSAKVCache":
             cache.index_keys = mx.ones((1, length, 4)) * 3

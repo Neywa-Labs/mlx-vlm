@@ -1,0 +1,858 @@
+from typing import Any, Dict, Optional
+
+import mlx.core as mx
+import mlx.nn as nn
+
+from ..base import LanguageModelOutput, scaled_dot_product_attention
+from ..cache import create_causal_mask
+from ..hy_v4.fused_switch_glu import FusedSwitchGLU
+from ..hy_v4.moe import weighted_expert_sum
+from ..mla import MultiLinear
+from ..switch_layers import (
+    EXPERT_WEIGHT_SUFFIXES,
+    expand_expert_scales,
+    stack_expert_projection,
+)
+from .cache import (
+    EngramHistoryCache,
+    HyV4FlashRotatingKVCache,
+    HyV4FlashSparseCache,
+)
+from .config import TextConfig
+from .engram import HYV4FlashEngramLayer
+from .hyper_connection import IdentityHyperConnection, IdentityHyperHead, hc_expand
+from .indexer import (
+    HYV4FlashCompressedIndexer,
+    apply_interleaved_mrope,
+    compute_mrope_cos_sin,
+)
+
+
+class LimitedSwiGLU(nn.Module):
+    """Asymmetric clamped SwiGLU matching HY4.1-Flash routed experts.
+
+    Note `FusedSwitchGLU` calls `self.activation(up, gate)` with `up` first and
+    `gate` second.
+    """
+
+    def __init__(self, limit: float = 10.0):
+        super().__init__()
+        self.limit = float(limit)
+
+    def __call__(self, up: mx.array, gate: mx.array) -> mx.array:
+        if self.limit > 0:
+            gate = mx.minimum(gate, self.limit)
+            up = mx.clip(up, -self.limit, self.limit)
+        return nn.silu(gate) * up
+
+
+class HyV4FlashMLP(nn.Module):
+    """Plain SwiGLU MLP used for MoE shared experts and dense layer core."""
+
+    def __init__(self, config: TextConfig, intermediate_size: Optional[int] = None):
+        super().__init__()
+        self.hidden_size = config.hidden_size
+        self.intermediate_size = (
+            config.intermediate_size if intermediate_size is None else intermediate_size
+        )
+        self.gate_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.up_proj = nn.Linear(self.hidden_size, self.intermediate_size, bias=False)
+        self.down_proj = nn.Linear(self.intermediate_size, self.hidden_size, bias=False)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+
+class HyV4FlashDenseMLP(HyV4FlashMLP):
+    """Layer-0 dense SwiGLU MLP with sandwich `post_fc2_norm`."""
+
+    def __init__(self, config: TextConfig):
+        super().__init__(config, intermediate_size=config.intermediate_size)
+        self.post_fc2_norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+    def __call__(self, x: mx.array) -> mx.array:
+        return self.post_fc2_norm(super().__call__(x))
+
+
+class HyV4FlashTopkRouter(nn.Module):
+    """Sigmoid top-k MoE router with fp32 `e_score_correction_bias`."""
+
+    def __init__(self, config: TextConfig):
+        super().__init__()
+        self.top_k = config.num_experts_per_tok
+        self.n_routed_experts = config.n_routed_experts
+        self.n_group = config.n_group
+        self.topk_group = config.topk_group
+        self.norm_topk_prob = config.norm_topk_prob
+        self.routed_scaling_factor = config.routed_scaling_factor
+        self.weight = mx.zeros(
+            (self.n_routed_experts, config.hidden_size), dtype=mx.float32
+        )
+        self.e_score_correction_bias = mx.zeros(
+            (self.n_routed_experts,), dtype=mx.float32
+        )
+
+    def __call__(self, x: mx.array):
+        router_logits = x.astype(mx.float32) @ self.weight.astype(mx.float32).T
+        scores = mx.sigmoid(router_logits)
+        scores_for_choice = scores + self.e_score_correction_bias.astype(mx.float32)
+
+        if self.n_group > 1:
+            experts_per_group = self.n_routed_experts // self.n_group
+            grouped = scores_for_choice.reshape(
+                *scores_for_choice.shape[:-1], self.n_group, experts_per_group
+            )
+            group_scores = mx.topk(grouped, 2, axis=-1).sum(axis=-1, keepdims=True)
+            drop_groups = self.n_group - self.topk_group
+            if drop_groups > 0:
+                drop_idx = mx.argpartition(
+                    group_scores, kth=drop_groups - 1, axis=-2
+                )[..., :drop_groups, :]
+                grouped = mx.put_along_axis(
+                    grouped,
+                    mx.stop_gradient(drop_idx),
+                    mx.array(-float("inf"), dtype=mx.float32),
+                    axis=-2,
+                )
+            scores_for_choice = grouped.reshape(scores_for_choice.shape)
+
+        k = self.top_k
+        if k < self.n_routed_experts:
+            inds = mx.argpartition(-scores_for_choice, kth=k - 1, axis=-1)[..., :k]
+        else:
+            inds = mx.broadcast_to(
+                mx.arange(self.n_routed_experts, dtype=mx.int32),
+                (*scores_for_choice.shape[:-1], self.n_routed_experts),
+            )
+        inds = mx.stop_gradient(inds)
+        topk_weights = mx.take_along_axis(scores, inds, axis=-1)
+        if self.norm_topk_prob:
+            denominator = topk_weights.sum(axis=-1, keepdims=True) + 1e-20
+            topk_weights = topk_weights / denominator
+        topk_weights = topk_weights * self.routed_scaling_factor
+        return inds, topk_weights
+
+
+class HyV4FlashMoE(nn.Module):
+    """Latent MoE block: down-project -> routed FusedSwitchGLU -> up-project + shared expert -> norm."""
+
+    def __init__(self, config: TextConfig):
+        super().__init__()
+        self.config = config
+        self.gate = HyV4FlashTopkRouter(config)
+        self.routed_expert_down_proj = nn.Linear(
+            config.hidden_size, config.routed_expert_hidden_size, bias=False
+        )
+        self.switch_mlp = FusedSwitchGLU(
+            config.routed_expert_hidden_size,
+            config.moe_intermediate_size,
+            config.n_routed_experts,
+            activation=LimitedSwiGLU(config.swiglu_limit),
+        )
+        self.routed_expert_up_proj = nn.Linear(
+            config.routed_expert_hidden_size, config.hidden_size, bias=False
+        )
+        self.shared_experts = (
+            HyV4FlashMLP(
+                config,
+                intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
+            )
+            if config.n_shared_experts
+            else None
+        )
+        self.combine_output_norm = nn.RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+
+    def __call__(self, x: mx.array) -> mx.array:
+        indices, scores = self.gate(x)
+        routed_in = self.routed_expert_down_proj(x)
+        routed_out = weighted_expert_sum(self.switch_mlp(routed_in, indices), scores)
+        routed_out = self.routed_expert_up_proj(routed_out)
+        if self.shared_experts is not None:
+            routed_out = routed_out + self.shared_experts(x)
+        return self.combine_output_norm(routed_out)
+
+
+class HyV4FlashAttention(nn.Module):
+    """Gated MLA supporting 32-head sparse (compressed indexer) and 64-head SWA layers."""
+
+    def __init__(self, config: TextConfig, layer_idx: int):
+        super().__init__()
+        self.config = config
+        self.layer_idx = layer_idx
+        self.is_sliding = config.is_sliding_layer(layer_idx)
+        self.sliding_window = config.sliding_window
+
+        self.hidden_size = config.hidden_size
+        self.num_heads = config.layer_num_attention_heads(layer_idx)
+        self.q_lora_rank = config.q_lora_rank
+        self.kv_lora_rank = config.kv_lora_rank
+        self.qk_nope_head_dim = config.layer_qk_nope_head_dim(layer_idx)
+        self.qk_rope_head_dim = config.layer_qk_rope_head_dim(layer_idx)
+        self.v_head_dim = config.layer_v_head_dim(layer_idx)
+        self.qk_head_dim = self.qk_nope_head_dim + self.qk_rope_head_dim
+        self.scale = self.qk_head_dim**-0.5
+
+        self.q_a_proj = nn.Linear(
+            self.hidden_size, self.q_lora_rank, bias=config.attention_bias
+        )
+        self.q_a_layernorm = nn.RMSNorm(self.q_lora_rank, eps=config.rms_norm_eps)
+        self.q_b_proj = nn.Linear(
+            self.q_lora_rank, self.num_heads * self.qk_head_dim, bias=False
+        )
+
+        self.kv_a_proj_with_mqa = nn.Linear(
+            self.hidden_size,
+            self.kv_lora_rank + self.qk_rope_head_dim,
+            bias=config.attention_bias,
+        )
+        self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
+
+        self.embed_q = MultiLinear(
+            self.qk_nope_head_dim, self.kv_lora_rank, self.num_heads
+        )
+        self.unembed_out = MultiLinear(
+            self.kv_lora_rank, self.v_head_dim, self.num_heads
+        )
+
+        self.linear_gate = nn.Linear(
+            self.hidden_size, self.num_heads * self.v_head_dim, bias=False
+        )
+        self.learnable_sink_param = mx.full(
+            (self.num_heads,), config.learnable_sink_init, dtype=mx.float32
+        )
+        self.o_proj = nn.Linear(
+            self.num_heads * self.v_head_dim,
+            self.hidden_size,
+            bias=config.attention_bias,
+        )
+        self.post_proj_norm = nn.RMSNorm(self.hidden_size, eps=config.rms_norm_eps)
+
+        self.compressed_indexer = (
+            HYV4FlashCompressedIndexer(config, layer_idx)
+            if (not self.is_sliding and config.use_compressed_indexer)
+            else None
+        )
+
+    def __call__(
+        self,
+        x: mx.array,
+        cos_half: mx.array,
+        sin_half: mx.array,
+        mask: Optional[mx.array] = None,
+        cache: Optional[Any] = None,
+    ) -> mx.array:
+        batch_size, seq_len, _ = x.shape
+
+        gate = self.linear_gate(x).reshape(
+            batch_size, seq_len, self.num_heads, self.v_head_dim
+        )
+        gate = mx.sigmoid(gate).transpose(0, 2, 1, 3)
+
+        qr = self.q_a_layernorm(self.q_a_proj(x))
+        q = self.q_b_proj(qr).reshape(
+            batch_size, seq_len, self.num_heads, self.qk_head_dim
+        ).transpose(0, 2, 1, 3)
+        q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
+
+        compressed_kv = self.kv_a_proj_with_mqa(x)
+        kv_pass, k_pe = mx.split(compressed_kv, [self.kv_lora_rank], axis=-1)
+        kv_latent = mx.expand_dims(self.kv_a_layernorm(kv_pass), axis=1)
+        k_pe = k_pe.reshape(
+            batch_size, seq_len, 1, self.qk_rope_head_dim
+        ).transpose(0, 2, 1, 3)
+
+        q_pe = apply_interleaved_mrope(q_pe, cos_half, sin_half, unsqueeze_dim=1)
+        k_pe = apply_interleaved_mrope(k_pe, cos_half, sin_half, unsqueeze_dim=1)
+
+        if self.is_sliding:
+            if cache is not None:
+                if seq_len > 1:
+                    mask = cache.make_mask(
+                        seq_len, window_size=self.sliding_window, return_array=True
+                    )
+                else:
+                    mask = None
+                kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
+            elif seq_len > 1:
+                mask = create_causal_mask(seq_len, 0, window_size=self.sliding_window)
+            kv_cache_for_sdpa = cache
+        else:
+            kv_cache = cache[0] if cache is not None else None
+            idx_cache = cache[1] if cache is not None else None
+            if kv_cache is not None:
+                kv_latent, k_pe = kv_cache.update_and_fetch(kv_latent, k_pe)
+
+            if self.compressed_indexer is not None:
+                selection = self.compressed_indexer(
+                    x, qr, cos_half, sin_half, cache=idx_cache
+                )
+                if selection is not None:
+                    kind, payload = selection
+                    if kind == "indices":
+                        gather_idx = payload[:, :, :, None]
+                        kv_latent = mx.take_along_axis(
+                            kv_latent,
+                            mx.broadcast_to(
+                                gather_idx,
+                                (*payload.shape, kv_latent.shape[-1]),
+                            ),
+                            axis=2,
+                        )
+                        k_pe = mx.take_along_axis(
+                            k_pe,
+                            mx.broadcast_to(
+                                gather_idx,
+                                (*payload.shape, k_pe.shape[-1]),
+                            ),
+                            axis=2,
+                        )
+                        mask = None
+                    else:
+                        mask = payload if mask is None else (payload & mask)
+
+                if kv_cache is not None and idx_cache is not None:
+                    deps = [
+                        arr
+                        for arr in (idx_cache.compressed_keys, idx_cache.tail_keys)
+                        if arr is not None
+                    ]
+                    if deps:
+                        kv_cache.keys = mx.depends(kv_cache.keys, tuple(deps))
+            kv_cache_for_sdpa = kv_cache
+
+        pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
+        if mask is not None:
+            pe_scores = mx.where(
+                mask,
+                pe_scores,
+                mx.array(-mx.inf, dtype=pe_scores.dtype),
+            )
+
+        if seq_len == 1:
+            q_attn = self.embed_q(q_nope)
+            k = v = kv_latent
+        else:
+            q_attn = q_nope
+            k = self.embed_q(kv_latent, transpose=False)
+            v = self.unembed_out(kv_latent)
+
+        output = scaled_dot_product_attention(
+            q_attn,
+            k,
+            v,
+            cache=kv_cache_for_sdpa,
+            scale=self.scale,
+            mask=pe_scores,
+            sinks=self.learnable_sink_param.astype(q_attn.dtype),
+        )
+        if seq_len == 1:
+            output = self.unembed_out(output)
+
+        output = output * gate
+        output = output.transpose(0, 2, 1, 3).reshape(batch_size, seq_len, -1)
+        return self.post_proj_norm(self.o_proj(output))
+
+
+class HyV4FlashDecoderLayer(nn.Module):
+    def __init__(self, config: TextConfig, layer_idx: int):
+        super().__init__()
+        self.layer_idx = layer_idx
+        self.is_sliding = config.is_sliding_layer(layer_idx)
+        self.engram_layer = (
+            HYV4FlashEngramLayer(config, layer_idx + 1)
+            if config.has_engram_layer(layer_idx)
+            else None
+        )
+        self.hc_attn_layer = IdentityHyperConnection(config)
+        self.input_layernorm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = HyV4FlashAttention(config, layer_idx)
+        self.hc_mlp_layer = IdentityHyperConnection(config)
+        self.post_attention_layernorm = nn.RMSNorm(
+            config.hidden_size, eps=config.rms_norm_eps
+        )
+        self.mlp = (
+            HyV4FlashMoE(config)
+            if config.is_sparse_mlp(layer_idx)
+            else HyV4FlashDenseMLP(config)
+        )
+
+    def __call__(
+        self,
+        h: mx.array,
+        cos_half: mx.array,
+        sin_half: mx.array,
+        mask: Optional[mx.array] = None,
+        cache: Optional[Any] = None,
+        ple_input_ids: Optional[mx.array] = None,
+        ple_mask: Optional[mx.array] = None,
+    ) -> mx.array:
+        if self.engram_layer is not None and ple_input_ids is not None:
+            h = h + self.engram_layer(h, ple_input_ids, ple_mask)
+
+        residual = h
+        x, post = self.hc_attn_layer(h)
+        x = self.self_attn(
+            self.input_layernorm(x),
+            cos_half=cos_half,
+            sin_half=sin_half,
+            mask=mask,
+            cache=cache,
+        )
+        h = hc_expand(x, residual, post)
+
+        residual = h
+        x, post = self.hc_mlp_layer(h)
+        x = self.mlp(self.post_attention_layernorm(x))
+        return hc_expand(x, residual, post)
+
+
+class HyV4FlashModel(nn.Module):
+    def __init__(self, config: TextConfig):
+        super().__init__()
+        self.config = config
+        self.vocab_size = config.vocab_size
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = [
+            HyV4FlashDecoderLayer(config, idx)
+            for idx in range(config.num_hidden_layers)
+        ]
+        self.hc_head = IdentityHyperHead(config)
+        self.norm = nn.RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+
+        sparse_rope = config.rope_parameters["deepseek_sparse_attention"]
+        sliding_rope = config.rope_parameters["sliding_attention"]
+        sparse_dim = config.qk_rope_head_dim
+        sliding_dim = config.swa_qk_rope_head_dim or config.qk_rope_head_dim
+
+        object.__setattr__(
+            self,
+            "_sparse_inv_freq",
+            1.0
+            / (
+                float(sparse_rope["rope_theta"])
+                ** (mx.arange(0, sparse_dim, 2, dtype=mx.float32) / sparse_dim)
+            ),
+        )
+        object.__setattr__(
+            self,
+            "_sliding_inv_freq",
+            1.0
+            / (
+                float(sliding_rope["rope_theta"])
+                ** (mx.arange(0, sliding_dim, 2, dtype=mx.float32) / sliding_dim)
+            ),
+        )
+        self._sparse_mrope_section = list(sparse_rope["mrope_section"])
+        self._sliding_mrope_section = list(sliding_rope["mrope_section"])
+
+    def _cache_offset(self, cache) -> int:
+        if not cache:
+            return 0
+        first = cache[0]
+        if first is None:
+            return 0
+        if hasattr(first, "caches"):
+            return int(first.caches[0].offset)
+        return int(first.offset)
+
+    def _build_ple_inputs(
+        self,
+        input_ids: Optional[mx.array],
+        cache: Optional[Any],
+    ):
+        if not self.config.engram_layer_ids or input_ids is None:
+            return None, None
+        engram_history = None
+        if cache and cache[0] is not None:
+            engram_history = getattr(cache[0], "engram_history", None)
+            if engram_history is None:
+                engram_history = EngramHistoryCache(
+                    ngram_size=self.config.engram_max_ngram_size,
+                    pad_id=self.config.engram_pad_id,
+                )
+                cache[0].engram_history = engram_history
+        if engram_history is None:
+            engram_history = EngramHistoryCache(
+                ngram_size=self.config.engram_max_ngram_size,
+                pad_id=self.config.engram_pad_id,
+            )
+        ple_input_ids = engram_history.build_ngram_tokens(input_ids)
+        ple_mask = (
+            (input_ids != self.config.image_token_id)
+            & (input_ids != self.config.video_token_id)
+            & (input_ids != self.config.engram_pad_id)
+        )
+        return ple_input_ids, ple_mask
+
+    def __call__(
+        self,
+        inputs: Optional[mx.array] = None,
+        cache: Optional[Any] = None,
+        inputs_embeds: Optional[mx.array] = None,
+        position_ids: Optional[mx.array] = None,
+        ple_input_ids: Optional[mx.array] = None,
+        ple_mask: Optional[mx.array] = None,
+    ) -> mx.array:
+        if inputs_embeds is None:
+            h_in = self.embed_tokens(inputs)
+        else:
+            h_in = inputs_embeds
+
+        batch_size, seq_len, hidden_size = h_in.shape
+        offset = self._cache_offset(cache)
+
+        if position_ids is None:
+            pos = mx.arange(offset, offset + seq_len, dtype=mx.int32)
+            pos_3d = mx.broadcast_to(pos[None, None, :], (3, batch_size, seq_len))
+        elif position_ids.ndim == 2:
+            pos_3d = mx.broadcast_to(
+                position_ids[None, :, :], (3, batch_size, seq_len)
+            )
+        elif position_ids.shape[0] == 4:
+            pos_3d = position_ids[1:]
+        else:
+            pos_3d = position_ids
+
+        cos_sparse, sin_sparse = compute_mrope_cos_sin(
+            pos_3d, self._sparse_inv_freq, self._sparse_mrope_section
+        )
+        cos_sliding, sin_sliding = compute_mrope_cos_sin(
+            pos_3d, self._sliding_inv_freq, self._sliding_mrope_section
+        )
+
+        if ple_input_ids is None and self.config.engram_layer_ids:
+            ple_input_ids, ple_mask = self._build_ple_inputs(inputs, cache)
+
+        h = mx.broadcast_to(
+            h_in[:, :, None, :],
+            (batch_size, seq_len, self.config.hc_mult, hidden_size),
+        )
+        h = mx.contiguous(h)
+
+        if cache is None:
+            cache = [None] * len(self.layers)
+
+        sparse_mask = (
+            create_causal_mask(seq_len, offset=offset)[None, None, :, :]
+            if seq_len > 1
+            else None
+        )
+
+        for idx, layer in enumerate(self.layers):
+            if layer.is_sliding:
+                h = layer(
+                    h,
+                    cos_half=cos_sliding,
+                    sin_half=sin_sliding,
+                    mask=None,
+                    cache=cache[idx],
+                    ple_input_ids=ple_input_ids,
+                    ple_mask=ple_mask,
+                )
+            else:
+                h = layer(
+                    h,
+                    cos_half=cos_sparse,
+                    sin_half=sin_sparse,
+                    mask=sparse_mask,
+                    cache=cache[idx],
+                    ple_input_ids=ple_input_ids,
+                    ple_mask=ple_mask,
+                )
+
+        return self.norm(self.hc_head(h))
+
+
+def _pack_mxfp8_if_raw_bytes(weight: mx.array) -> mx.array:
+    if weight.dtype in (mx.uint8, mx.int8):
+        return weight.view(mx.uint32)
+    return weight
+
+
+class LanguageModel(nn.Module):
+    def __init__(self, config: TextConfig):
+        super().__init__()
+        self.args = config
+        self.config = config
+        self.model_type = config.model_type
+        self.model = HyV4FlashModel(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def __call__(
+        self,
+        inputs: Optional[mx.array] = None,
+        cache: Optional[Any] = None,
+        inputs_embeds: Optional[mx.array] = None,
+        **kwargs,
+    ) -> LanguageModelOutput:
+        if inputs is None:
+            inputs = kwargs.get("input_ids")
+        position_ids = kwargs.get("position_ids")
+        ple_input_ids = kwargs.get("ple_input_ids")
+        ple_mask = kwargs.get("ple_mask")
+        return_hidden = kwargs.pop("return_hidden", False)
+        skip_logits = kwargs.pop("skip_logits", False)
+
+        hidden = self.model(
+            inputs=inputs,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            position_ids=position_ids,
+            ple_input_ids=ple_input_ids,
+            ple_mask=ple_mask,
+        )
+        if skip_logits:
+            logits = None
+        elif isinstance(self.lm_head, nn.QuantizedLinear):
+            logits = self.lm_head(hidden)
+        elif self.config.enable_lm_head_fp32:
+            logits = self.lm_head(hidden.astype(self.lm_head.weight.dtype))
+        else:
+            logits = self.lm_head(hidden)
+
+        return LanguageModelOutput(
+            logits=logits,
+            hidden_states=[hidden] if return_hidden else None,
+        )
+
+    @property
+    def layers(self):
+        return self.model.layers
+
+    @property
+    def cast_predicate(self):
+        enable_lm_head_fp32 = self.config.enable_lm_head_fp32
+
+        def predicate(path: str) -> bool:
+            if (
+                "e_score_correction_bias" in path
+                or path.endswith(".mlp.gate.weight")
+                or "learnable_sink_param" in path
+                or ".hc_attn_layer." in path
+                or ".hc_mlp_layer." in path
+                or ".hc_head." in path
+                or ".compressed_indexer.key_value_projection" in path
+                or ".compressed_indexer.key_gate_projection" in path
+                or ".compressed_indexer.intra_group_ape" in path
+                or "engram_layer.lookup_table" in path
+            ):
+                return False
+            if enable_lm_head_fp32 and (path == "lm_head" or path.endswith(".lm_head")):
+                return False
+            return True
+
+        return predicate
+
+    def make_cache(self):
+        caches = []
+        has_engram = bool(self.config.engram_layer_ids)
+        for idx, layer in enumerate(self.layers):
+            engram_history = (
+                EngramHistoryCache(
+                    ngram_size=self.config.engram_max_ngram_size,
+                    pad_id=self.config.engram_pad_id,
+                )
+                if (idx == 0 and has_engram)
+                else None
+            )
+            if layer.is_sliding:
+                caches.append(
+                    HyV4FlashRotatingKVCache(
+                        max_size=self.config.sliding_window,
+                        engram_history=engram_history,
+                    )
+                )
+            else:
+                caches.append(
+                    HyV4FlashSparseCache(
+                        compress_ratio=self.config.compress_ratio,
+                        engram_history=engram_history,
+                    )
+                )
+        return caches
+
+    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+        """Idempotently sanitize raw HF, smt-quantized, or mlx-vlm weights."""
+        weights = dict(weights)
+
+        # Normalize optional language_model prefix so sanitize works both standalone
+        # and when invoked from top-level Model.sanitize().
+        has_lm_prefix = any(k.startswith("language_model.") for k in weights)
+        prefix = "language_model." if has_lm_prefix else ""
+
+        # Drop serving-only draft layers (dfly / mtp).
+        weights = {
+            k: v
+            for k, v in weights.items()
+            if not (
+                k.startswith(f"{prefix}model.dfly_layers.")
+                or k.startswith("model.dfly_layers.")
+                or k.startswith(f"{prefix}model.mtp.")
+                or k.startswith("model.mtp.")
+                or k.startswith("mtp.")
+            )
+        }
+
+        for layer_idx in range(self.config.num_hidden_layers):
+            mlp_prefix = f"{prefix}model.layers.{layer_idx}.mlp"
+            switch_prefix = f"{mlp_prefix}.switch_mlp"
+
+            if self.config.is_sparse_mlp(layer_idx):
+                # 1. Raw HF / smt fused expert tensors: experts.{gate_up_proj,down_proj}[.{weight,scales,biases}]
+                for proj in ("gate_up_proj", "down_proj"):
+                    bare_key = f"{mlp_prefix}.experts.{proj}"
+                    bare_scale_key = f"{mlp_prefix}.experts.{proj}_scale"
+                    if bare_key in weights:
+                        w = weights.pop(bare_key)
+                        if bare_scale_key in weights:
+                            weights[f"{switch_prefix}.{proj}.weight"] = (
+                                _pack_mxfp8_if_raw_bytes(w)
+                            )
+                            weights[f"{switch_prefix}.{proj}.scales"] = weights.pop(
+                                bare_scale_key
+                            )
+                        else:
+                            weights[f"{switch_prefix}.{proj}.weight"] = w
+
+                    for suffix in EXPERT_WEIGHT_SUFFIXES:
+                        src_key = f"{mlp_prefix}.experts.{proj}.{suffix}"
+                        if src_key in weights:
+                            val = weights.pop(src_key)
+                            if suffix == "weight":
+                                val = _pack_mxfp8_if_raw_bytes(val)
+                            weights[f"{switch_prefix}.{proj}.{suffix}"] = val
+
+                # 2. Optional per-expert unstacked layout: experts.{e}.{gate_proj,up_proj,down_proj}.*
+                for name in ("gate_proj", "up_proj", "down_proj"):
+                    stack_expert_projection(
+                        weights,
+                        f"{mlp_prefix}.experts",
+                        name,
+                        f"{switch_prefix}.{name}",
+                        self.config.n_routed_experts,
+                    )
+                expand_expert_scales(
+                    weights,
+                    [f"{switch_prefix}.{name}" for name in ("gate_proj", "up_proj")],
+                )
+                for suffix in EXPERT_WEIGHT_SUFFIXES:
+                    gate_key = f"{switch_prefix}.gate_proj.{suffix}"
+                    up_key = f"{switch_prefix}.up_proj.{suffix}"
+                    if gate_key in weights and up_key in weights:
+                        weights[f"{switch_prefix}.gate_up_proj.{suffix}"] = (
+                            mx.concatenate(
+                                [weights.pop(gate_key), weights.pop(up_key)], axis=1
+                            )
+                        )
+
+            # 3. Split MLA kv_b_proj into embed_q / unembed_out for absorbed decode.
+            attn_prefix = f"{prefix}model.layers.{layer_idx}.self_attn"
+            kv_w_key = f"{attn_prefix}.kv_b_proj.weight"
+            if kv_w_key in weights:
+                kv_s_key = f"{attn_prefix}.kv_b_proj.scales"
+                kv_b_key = f"{attn_prefix}.kv_b_proj.biases"
+                kv_alt_scale_key = f"{attn_prefix}.kv_b_proj.weight_scale"
+                num_heads = self.config.layer_num_attention_heads(layer_idx)
+                qk_nope = self.config.layer_qk_nope_head_dim(layer_idx)
+                v_dim = self.config.layer_v_head_dim(layer_idx)
+                kv_rank = self.config.kv_lora_rank
+
+                kv_w = weights.pop(kv_w_key)
+                scales = weights.pop(kv_s_key, None)
+                if scales is None:
+                    scales = weights.pop(kv_alt_scale_key, None)
+                biases = weights.pop(kv_b_key, None)
+
+                if scales is not None:
+                    packed_w = _pack_mxfp8_if_raw_bytes(kv_w)
+                    bits = 32 * packed_w.shape[-1] // kv_rank
+                    group_size = kv_rank // scales.shape[-1]
+                    mode = (
+                        f"mxfp{bits}"
+                        if (biases is None and scales.dtype == mx.uint8)
+                        else "affine"
+                    )
+                    kv_f = mx.dequantize(
+                        packed_w,
+                        scales,
+                        biases,
+                        group_size=group_size,
+                        bits=bits,
+                        mode=mode,
+                        dtype=mx.bfloat16,
+                    )
+                    kv_f = kv_f.reshape(num_heads, qk_nope + v_dim, kv_rank)
+                    embed_q_w = mx.contiguous(kv_f[:, :qk_nope, :].swapaxes(-1, -2))
+                    unembed_out_w = mx.contiguous(kv_f[:, qk_nope:, :])
+
+                    if qk_nope % group_size == 0:
+                        q_parts = mx.quantize(
+                            embed_q_w, group_size=group_size, bits=bits, mode=mode
+                        )
+                        weights[f"{attn_prefix}.embed_q.weight"] = q_parts[0]
+                        weights[f"{attn_prefix}.embed_q.scales"] = q_parts[1]
+                        if len(q_parts) > 2:
+                            weights[f"{attn_prefix}.embed_q.biases"] = q_parts[2]
+                    else:
+                        weights[f"{attn_prefix}.embed_q.weight"] = embed_q_w
+
+                    if kv_rank % group_size == 0:
+                        u_parts = mx.quantize(
+                            unembed_out_w, group_size=group_size, bits=bits, mode=mode
+                        )
+                        weights[f"{attn_prefix}.unembed_out.weight"] = u_parts[0]
+                        weights[f"{attn_prefix}.unembed_out.scales"] = u_parts[1]
+                        if len(u_parts) > 2:
+                            weights[f"{attn_prefix}.unembed_out.biases"] = u_parts[2]
+                    else:
+                        weights[f"{attn_prefix}.unembed_out.weight"] = unembed_out_w
+                else:
+                    kv_f = kv_w.reshape(num_heads, qk_nope + v_dim, kv_rank)
+                    weights[f"{attn_prefix}.embed_q.weight"] = mx.contiguous(
+                        kv_f[:, :qk_nope, :].swapaxes(-1, -2)
+                    )
+                    weights[f"{attn_prefix}.unembed_out.weight"] = mx.contiguous(
+                        kv_f[:, qk_nope:, :]
+                    )
+
+        # 4. Promote unquantized fp32-sensitive parameters once at load time.
+        for key in list(weights):
+            val = weights[key]
+            if not mx.issubdtype(val.dtype, mx.floating):
+                continue
+            stem = key[: -len(".weight")] if key.endswith(".weight") else key
+            if f"{stem}.scales" in weights:
+                continue
+            if (
+                key.endswith(".mlp.gate.weight")
+                or key.endswith(".mlp.gate.e_score_correction_bias")
+                or key.endswith(".self_attn.learnable_sink_param")
+                or ".hc_attn_layer." in key
+                or ".hc_mlp_layer." in key
+                or ".hc_head." in key
+                or key.endswith(".compressed_indexer.intra_group_ape")
+                or key.endswith(".compressed_indexer.key_value_projection.weight")
+                or key.endswith(".compressed_indexer.key_gate_projection.weight")
+                or (
+                    self.config.enable_lm_head_fp32
+                    and key in ("lm_head.weight", "language_model.lm_head.weight")
+                )
+            ):
+                weights[key] = val.astype(mx.float32)
+
+        return weights
+
+
+__all__ = [
+    "HyV4FlashAttention",
+    "HyV4FlashDecoderLayer",
+    "HyV4FlashDenseMLP",
+    "HyV4FlashMLP",
+    "HyV4FlashMoE",
+    "HyV4FlashModel",
+    "HyV4FlashTopkRouter",
+    "LanguageModel",
+    "LimitedSwiGLU",
+]

@@ -3876,6 +3876,10 @@ WIRE_CALLS = {
     "gemma4": '<|tool_call>call:get_weather{city:<|"|>Paris<|"|>,days:3}<tool_call|>',
     "glm47": "<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_value>"
     "<arg_key>days</arg_key><arg_value>3</arg_value></tool_call>",
+    "hy4": "<tool_calls:opensource><tool_call:opensource>get_weather"
+    "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource>"
+    "<arg_key:opensource>days</arg_key:opensource><arg_value:opensource>3</arg_value:opensource>"
+    "</tool_call:opensource></tool_calls:opensource>",
     "json_tools": '<tool_call>{"name":"get_weather",'
     '"arguments":{"city":"Paris","days":3}}</tool_call>',
     "kimi_k2": "<|tool_calls_section_begin|><|tool_call_begin|>functions.get_weather:0"
