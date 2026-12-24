@@ -54,6 +54,16 @@ SPECS: Tuple[ParserSpec, ...] = (
     ParserSpec("minimax_m2", (("<minimax:tool_call>",),)),
     ParserSpec("minicpm5", (("<function name=", "<param name="),)),
     ParserSpec("longcat", (("<longcat_tool_call>",),)),
+    ParserSpec(
+        "hy4",
+        (
+            ("<tool_calls:opensource>",),
+            ("<tool_call:opensource>",),
+            ("<arg_key:opensource>",),
+            ("<tool_calls{}>", "<arg_key{}>"),
+        ),
+        priority=110,
+    ),
     ParserSpec("glm47", (("<arg_key>",),)),
     ParserSpec(
         "pythonic",
