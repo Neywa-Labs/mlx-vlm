@@ -23,6 +23,40 @@ _bool_types = {"boolean", "bool", "binary"}
 _obj_types = {"object", "array", "arr"}
 
 
+def _unwrap_union(schema: Any) -> dict:
+    """Normalize union parameters for both streaming and final parsing.
+
+    ``union`` marks the result: a value that does not convert stays text.
+    """
+    if not isinstance(schema, dict):
+        return {}
+    types = schema.get("type")
+    if isinstance(types, list):
+        options = [{"type": t} for t in types]
+    elif types is None:
+        options = schema.get("anyOf") or schema.get("oneOf")
+    else:
+        return schema
+    if not isinstance(options, list):
+        return schema
+    others = [_unwrap_union(o) for o in options]
+    others = [o for o in others if o.get("type") != "null"]
+    nullable = (
+        len(others) < len(options)
+        or bool(schema.get("nullable"))
+        or any(o.get("nullable") for o in others)
+    )
+    # XML carries text. If a string is allowed, preserve values such as "123"
+    # instead of guessing their type after the stream has already emitted them.
+    if any(str(o.get("type")).strip().lower() in _string_types for o in others):
+        return {"type": "string", "nullable": nullable, "union": True}
+    if len(others) == 1:
+        return {**others[0], "nullable": nullable, "union": True}
+    if types:
+        return {"type": "object", "union": True}
+    return schema
+
+
 def _get_arguments_config(func_name: str, tools: Optional[Any]) -> dict:
     """Extract argument configuration for a function."""
     if tools is None:
@@ -33,7 +67,8 @@ def _get_arguments_config(func_name: str, tools: Optional[Any]) -> dict:
         if function["name"] == func_name:
             if not (params := function.get("parameters", False)):
                 return {}
-            return params.get("properties", {})
+            properties = params.get("properties") or {}
+            return {name: _unwrap_union(s) for name, s in properties.items()}
     return {}
 
 
@@ -69,6 +104,9 @@ def _convert_param_value(param_value: str, param_name: str, param_config: dict) 
         return value if isinstance(value, (dict, list)) else param_value
     if param_type in _string_types:
         return param_value
+    elif param_value == "None" and param.get("nullable"):
+        # Chat templates that print arguments with Jinja write null as "None".
+        return None
     elif (
         param_type.startswith("int")
         or param_type.startswith("uint")
@@ -121,11 +159,13 @@ def _parse_xml_function_call(function_call_str: str, tools: Optional[Any]):
             param_dict[param_name] = _convert_param_value(
                 param_value, param_name, param_config
             )
-        except (ValueError, SyntaxError, TypeError):
+        except (ValueError, SyntaxError, TypeError, OverflowError):
             # An unclosed last parameter may be cut short; drop it as main did
             # rather than fail the whole call.
             if closer:
-                raise
+                if not param_config[param_name].get("union"):
+                    raise
+                param_dict[param_name] = param_value
     return dict(name=function_name, arguments=param_dict)
 
 
