@@ -305,7 +305,7 @@ def get_model_and_args(
     if model_type is None:
         raise KeyError("model_type")
 
-    last_err: Optional[ImportError] = None
+    errors: list[str] = []
     for pkg in ("mlx_vlm.models", "mlx_vlm.speculative.drafters"):
         try:
             arch = importlib.import_module(f"{pkg}.{model_type}")
@@ -313,10 +313,10 @@ def get_model_and_args(
         except ImportError as e:
             if model_type not in str(e):
                 raise
-            last_err = e
+            errors.append(f"{pkg}: {e}")
             continue
 
-    msg = f"Model type {model_type} not supported. Error: {last_err}"
+    msg = f"Model type {model_type} not supported. Errors: {'; '.join(errors)}"
     logging.error(msg)
     raise ValueError(msg)
 
