@@ -14,6 +14,8 @@ class EngramHistoryCache(_BaseCache):
         self.pad_id = pad_id
         self.history: Optional[mx.array] = None
         self.offset: int = 0
+        self.left_pad: int = 0
+        self.right_pad: int = 0
 
     def memory_profile(self, token_count):
         size = cache_nbytes(self.history)
@@ -82,6 +84,8 @@ class EngramHistoryCache(_BaseCache):
     def extract(self, idx):
         cache = EngramHistoryCache(self.ngram_size, self.pad_id)
         cache.offset = self.offset
+        cache.left_pad = self.left_pad
+        cache.right_pad = self.right_pad
         if self.history is not None:
             cache.history = self.history[idx : idx + 1]
         return cache
@@ -93,7 +97,12 @@ class EngramHistoryCache(_BaseCache):
         return self.offset
 
     def empty(self) -> bool:
-        return self.history is None
+        return (
+            self.history is None
+            and self.offset == 0
+            and self.left_pad == 0
+            and self.right_pad == 0
+        )
 
     @property
     def nbytes(self) -> int:
@@ -109,11 +118,37 @@ class EngramHistoryCache(_BaseCache):
 
     @property
     def meta_state(self):
-        return tuple(map(str, (self.ngram_size, self.pad_id, self.offset)))
+        return tuple(
+            map(
+                str,
+                (
+                    self.ngram_size,
+                    self.pad_id,
+                    self.offset,
+                    self.left_pad,
+                    self.right_pad,
+                ),
+            )
+        )
 
     @meta_state.setter
     def meta_state(self, v):
-        self.ngram_size, self.pad_id, self.offset = map(int, v)
+        vals = tuple(map(int, v))
+        if len(vals) == 3:
+            self.ngram_size, self.pad_id, self.offset = vals
+            self.left_pad = 0
+            self.right_pad = 0
+        elif len(vals) == 4:
+            self.ngram_size, self.pad_id, self.offset, self.left_pad = vals
+            self.right_pad = 0
+        else:
+            (
+                self.ngram_size,
+                self.pad_id,
+                self.offset,
+                self.left_pad,
+                self.right_pad,
+            ) = vals
 
 
 class CompressedIndexerCache(_BaseCache):
@@ -127,6 +162,7 @@ class CompressedIndexerCache(_BaseCache):
         self.tail_sin: Optional[mx.array] = None
         self.offset: int = 0
         self.left_pad: int = 0
+        self.right_pad: int = 0
 
     def memory_profile(self, token_count):
         size = self.nbytes
@@ -149,7 +185,13 @@ class CompressedIndexerCache(_BaseCache):
         return self.offset
 
     def empty(self) -> bool:
-        return self.compressed_keys is None and self.tail_keys is None
+        return (
+            self.compressed_keys is None
+            and self.tail_keys is None
+            and self.offset == 0
+            and self.left_pad == 0
+            and self.right_pad == 0
+        )
 
     @property
     def nbytes(self) -> int:
@@ -178,7 +220,12 @@ class CompressedIndexerCache(_BaseCache):
 
     @property
     def meta_state(self):
-        return tuple(map(str, (self.compress_ratio, self.offset, self.left_pad)))
+        return tuple(
+            map(
+                str,
+                (self.compress_ratio, self.offset, self.left_pad, self.right_pad),
+            )
+        )
 
     @meta_state.setter
     def meta_state(self, v):
@@ -186,13 +233,18 @@ class CompressedIndexerCache(_BaseCache):
         if len(vals) == 2:
             self.compress_ratio, self.offset = vals
             self.left_pad = 0
-        else:
+            self.right_pad = 0
+        elif len(vals) == 3:
             self.compress_ratio, self.offset, self.left_pad = vals
+            self.right_pad = 0
+        else:
+            self.compress_ratio, self.offset, self.left_pad, self.right_pad = vals
 
     def extract(self, idx):
         cache = CompressedIndexerCache(self.compress_ratio)
         cache.offset = self.offset
         cache.left_pad = self.left_pad
+        cache.right_pad = self.right_pad
         if self.compressed_keys is not None:
             cache.compressed_keys = self.compressed_keys[idx : idx + 1]
         if self.tail_keys is not None:
@@ -209,6 +261,44 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
 
     def __init__(self, max_size: int, keep: int = 0):
         super().__init__(max_size=max_size, keep=keep)
+        self.left_pad: int = 0
+        self.right_pad: int = 0
+
+    @property
+    def meta_state(self):
+        return tuple(
+            map(
+                str,
+                (
+                    self.keep,
+                    self.max_size,
+                    self.offset,
+                    self._idx,
+                    self.left_pad,
+                    self.right_pad,
+                ),
+            )
+        )
+
+    @meta_state.setter
+    def meta_state(self, v):
+        vals = tuple(map(int, v))
+        if len(vals) == 4:
+            self.keep, self.max_size, self.offset, self._idx = vals
+            self.left_pad = 0
+            self.right_pad = 0
+        elif len(vals) == 5:
+            self.keep, self.max_size, self.offset, self._idx, self.left_pad = vals
+            self.right_pad = 0
+        else:
+            (
+                self.keep,
+                self.max_size,
+                self.offset,
+                self._idx,
+                self.left_pad,
+                self.right_pad,
+            ) = vals
 
     def is_trimmable(self) -> bool:
         return False

@@ -484,15 +484,20 @@ class HyV4FlashModel(nn.Module):
         self._sparse_mrope_section = list(sparse_rope["mrope_section"])
         self._sliding_mrope_section = list(sliding_rope["mrope_section"])
 
+    @staticmethod
+    def _has_active_cache(cache) -> bool:
+        return bool(cache) and any(c is not None for c in cache)
+
     def _cache_offset(self, cache) -> int:
         if not cache:
             return 0
-        first = cache[0]
-        if first is None:
-            return 0
-        if hasattr(first, "caches"):
-            return int(first.caches[0].offset)
-        return int(first.offset)
+        for entry in cache:
+            if entry is None:
+                continue
+            if hasattr(entry, "caches"):
+                return int(entry.caches[0].offset)
+            return int(entry.offset)
+        return 0
 
     def _find_engram_history(self, cache) -> Optional[EngramHistoryCache]:
         if not cache or cache[0] is None:
@@ -507,14 +512,7 @@ class HyV4FlashModel(nn.Module):
                     return child
         return None
 
-    def _build_ple_inputs(
-        self,
-        input_ids: Optional[mx.array],
-        cache: Optional[Any],
-        valid_mask: Optional[mx.array] = None,
-    ):
-        if not self.config.engram_layer_ids or input_ids is None:
-            return None, None
+    def _get_or_create_engram_history(self, cache) -> EngramHistoryCache:
         engram_history = self._find_engram_history(cache)
         if engram_history is None:
             engram_history = EngramHistoryCache(
@@ -527,6 +525,53 @@ class HyV4FlashModel(nn.Module):
                     first.caches = (*first.caches, engram_history)
                 else:
                     first.engram_history = engram_history
+        return engram_history
+
+    def _cache_padding_state(self, cache) -> Tuple[int, int]:
+        if not cache:
+            return 0, 0
+        engram_history = self._find_engram_history(cache)
+        if engram_history is not None:
+            return int(engram_history.left_pad), int(engram_history.right_pad)
+        for entry in cache:
+            if entry is None:
+                continue
+            if isinstance(entry, CacheList):
+                for child in entry.caches:
+                    if hasattr(child, "left_pad") and hasattr(child, "right_pad"):
+                        return int(child.left_pad), int(child.right_pad)
+            elif hasattr(entry, "left_pad") and hasattr(entry, "right_pad"):
+                return int(entry.left_pad), int(entry.right_pad)
+        return 0, 0
+
+    def _update_cache_padding_state(self, cache, left_pad: int, right_pad: int) -> None:
+        if not cache:
+            return
+        engram_history = self._find_engram_history(cache)
+        if engram_history is not None:
+            engram_history.left_pad = left_pad
+            engram_history.right_pad = right_pad
+        for entry in cache:
+            if entry is None:
+                continue
+            if isinstance(entry, CacheList):
+                for child in entry.caches:
+                    if isinstance(child, HyV4FlashRotatingKVCache):
+                        child.left_pad = left_pad
+                        child.right_pad = right_pad
+            elif isinstance(entry, HyV4FlashRotatingKVCache):
+                entry.left_pad = left_pad
+                entry.right_pad = right_pad
+
+    def _build_ple_inputs(
+        self,
+        input_ids: Optional[mx.array],
+        cache: Optional[Any],
+        valid_mask: Optional[mx.array] = None,
+    ):
+        if not self.config.engram_layer_ids or input_ids is None:
+            return None, None
+        engram_history = self._get_or_create_engram_history(cache)
         ple_input_ids = engram_history.build_ngram_tokens(
             input_ids, valid_mask=valid_mask
         )
@@ -555,10 +600,31 @@ class HyV4FlashModel(nn.Module):
         batch_size: int,
         seq_len: int,
         offset: int,
-    ) -> Tuple[Optional[mx.array], Optional[mx.array], mx.array]:
+        *,
+        cached_left_pad: int = 0,
+        cached_right_pad: int = 0,
+        has_cache: bool = False,
+    ) -> Tuple[Optional[mx.array], Optional[mx.array], mx.array, int, int]:
+        prev_valid_offset = offset - cached_left_pad - cached_right_pad
+        if prev_valid_offset < 0:
+            raise ValueError(
+                f"Corrupt cache padding state: offset={offset}, "
+                f"left_pad={cached_left_pad}, right_pad={cached_right_pad}."
+            )
+
+        prefix_mask_1d: Optional[np.ndarray] = None
+        if offset > 0:
+            prefix_mask_1d = np.zeros((offset,), dtype=bool)
+            if prev_valid_offset > 0:
+                prefix_mask_1d[
+                    cached_left_pad : cached_left_pad + prev_valid_offset
+                ] = True
+
         kv_valid_mask: Optional[mx.array] = None
         cur_valid_mask: Optional[mx.array] = None
         cur_valid_np: Optional[np.ndarray] = None
+        new_left_pad = cached_left_pad
+        new_right_pad = cached_right_pad
 
         if attention_mask is not None:
             if not isinstance(attention_mask, mx.array):
@@ -597,14 +663,50 @@ class HyV4FlashModel(nn.Module):
             if mask_len == expected_total:
                 kv_valid_mask = mask_bool
                 cur_valid_mask = mask_bool[:, offset:]
+                kv_valid_np = np.asarray(kv_valid_mask)
+                if offset > 0 and has_cache and prefix_mask_1d is not None:
+                    if not bool(
+                        np.all(kv_valid_np[:, :offset] == prefix_mask_1d[None, :])
+                    ):
+                        raise ValueError(
+                            "attention_mask prefix does not match cached padding state."
+                        )
             else:
                 cur_valid_mask = mask_bool
-                kv_valid_mask = mx.concatenate(
-                    [mx.ones((batch_size, offset), dtype=mx.bool_), mask_bool], axis=1
+                prefix_mx = mx.broadcast_to(
+                    mx.array(prefix_mask_1d)[None, :], (batch_size, offset)
                 )
-            kv_valid_np = np.asarray(kv_valid_mask)
+                kv_valid_mask = mx.concatenate([prefix_mx, mask_bool], axis=1)
+                kv_valid_np = np.asarray(kv_valid_mask)
+
             self._validate_contiguous_mask(kv_valid_np)
+            if has_cache and batch_size > 1:
+                if not bool(np.all(kv_valid_np == kv_valid_np[0:1])):
+                    raise ValueError(
+                        "Heterogeneous per-row padding is not supported with stateful cache."
+                    )
             cur_valid_np = kv_valid_np[:, offset:]
+            nz = np.flatnonzero(kv_valid_np[0])
+            if nz.size == 0:
+                new_left_pad = offset + seq_len
+                new_right_pad = 0
+            else:
+                new_left_pad = int(nz[0])
+                new_right_pad = (offset + seq_len) - (int(nz[-1]) + 1)
+        elif cached_left_pad > 0 or cached_right_pad > 0:
+            if cached_right_pad > 0:
+                raise ValueError(
+                    "Non-contiguous or interior-padded attention_mask is not supported: "
+                    "cannot continue with valid tokens after trailing padding."
+                )
+            prefix_mx = mx.broadcast_to(
+                mx.array(prefix_mask_1d)[None, :], (batch_size, offset)
+            )
+            kv_valid_mask = mx.concatenate(
+                [prefix_mx, mx.ones((batch_size, seq_len), dtype=mx.bool_)], axis=1
+            )
+            new_left_pad = cached_left_pad
+            new_right_pad = 0
 
         if position_ids is None:
             if kv_valid_mask is not None:
@@ -617,6 +719,9 @@ class HyV4FlashModel(nn.Module):
                 pos = mx.arange(offset, offset + seq_len, dtype=mx.int32)
                 pos_3d = mx.broadcast_to(pos[None, None, :], (3, batch_size, seq_len))
         else:
+            if not isinstance(position_ids, mx.array):
+                position_ids = mx.array(position_ids)
+            is_strict_1d_text = False
             if position_ids.ndim == 2:
                 if position_ids.shape != (batch_size, seq_len):
                     raise ValueError(
@@ -627,6 +732,7 @@ class HyV4FlashModel(nn.Module):
                 pos_3d = mx.broadcast_to(
                     position_ids[None, :, :], (3, batch_size, seq_len)
                 )
+                is_strict_1d_text = True
             elif position_ids.ndim == 3 and position_ids.shape[0] == 4:
                 if position_ids.shape[1:] != (batch_size, seq_len):
                     raise ValueError(
@@ -635,6 +741,7 @@ class HyV4FlashModel(nn.Module):
                     )
                 pos_text = position_ids[0]
                 pos_3d = position_ids[1:]
+                is_strict_1d_text = True
             elif position_ids.ndim == 3 and position_ids.shape[0] == 3:
                 if position_ids.shape[1:] != (batch_size, seq_len):
                     raise ValueError(
@@ -655,12 +762,31 @@ class HyV4FlashModel(nn.Module):
                     if cur_valid_np is not None
                     else pos_text_np[b]
                 )
+                if valid_pos.size == 0:
+                    continue
                 if valid_pos.size >= 2 and bool(np.any(np.diff(valid_pos) < 0)):
                     raise ValueError(
                         "Packed multi-document position_ids are not supported without a block-diagonal mask."
                     )
+                if has_cache:
+                    if int(valid_pos[0]) != prev_valid_offset:
+                        raise ValueError(
+                            f"Cross-call position_ids start ({int(valid_pos[0])}) does not "
+                            f"match expected next logical position ({prev_valid_offset}); "
+                            "document resets or position jumps are not supported on a stateful cache."
+                        )
+                    if is_strict_1d_text:
+                        expected_seq = np.arange(
+                            prev_valid_offset,
+                            prev_valid_offset + valid_pos.size,
+                            dtype=valid_pos.dtype,
+                        )
+                        if not bool(np.array_equal(valid_pos, expected_seq)):
+                            raise ValueError(
+                                "Non-sequential position_ids are not supported on a stateful cache."
+                            )
 
-        return kv_valid_mask, cur_valid_mask, pos_3d
+        return kv_valid_mask, cur_valid_mask, pos_3d, new_left_pad, new_right_pad
 
     def __call__(
         self,
@@ -688,10 +814,51 @@ class HyV4FlashModel(nn.Module):
             h_in = inputs_embeds
 
         batch_size, seq_len, hidden_size = h_in.shape
-        offset = self._cache_offset(cache)
+        if inputs is not None and tuple(inputs.shape) != (batch_size, seq_len):
+            raise ValueError(
+                f"Expected inputs shape {(batch_size, seq_len)}, got {tuple(inputs.shape)}."
+            )
+        if ple_input_ids is not None:
+            if not isinstance(ple_input_ids, mx.array):
+                ple_input_ids = mx.array(ple_input_ids)
+            expected_ple_shape = (
+                batch_size,
+                seq_len,
+                self.config.engram_max_ngram_size,
+            )
+            if tuple(ple_input_ids.shape) != expected_ple_shape:
+                raise ValueError(
+                    f"Expected ple_input_ids shape {expected_ple_shape}, "
+                    f"got {tuple(ple_input_ids.shape)}."
+                )
+        if ple_mask is not None:
+            if not isinstance(ple_mask, mx.array):
+                ple_mask = mx.array(ple_mask)
+            if tuple(ple_mask.shape) != (batch_size, seq_len):
+                raise ValueError(
+                    f"Expected ple_mask shape {(batch_size, seq_len)}, "
+                    f"got {tuple(ple_mask.shape)}."
+                )
 
-        kv_valid_mask, cur_valid_mask, pos_3d = self._validate_mask_and_positions(
-            attention_mask, position_ids, batch_size, seq_len, offset
+        has_cache = self._has_active_cache(cache)
+        offset = self._cache_offset(cache)
+        cached_left_pad, cached_right_pad = self._cache_padding_state(cache)
+
+        (
+            kv_valid_mask,
+            cur_valid_mask,
+            pos_3d,
+            new_left_pad,
+            new_right_pad,
+        ) = self._validate_mask_and_positions(
+            attention_mask,
+            position_ids,
+            batch_size,
+            seq_len,
+            offset,
+            cached_left_pad=cached_left_pad,
+            cached_right_pad=cached_right_pad,
+            has_cache=has_cache,
         )
 
         cos_sparse, sin_sparse = compute_mrope_cos_sin(
@@ -701,10 +868,27 @@ class HyV4FlashModel(nn.Module):
             pos_3d, self._sliding_inv_freq, self._sliding_mrope_section
         )
 
-        if ple_input_ids is None and self.config.engram_layer_ids:
-            ple_input_ids, ple_mask = self._build_ple_inputs(
-                inputs, cache, valid_mask=cur_valid_mask
-            )
+        if self.config.engram_layer_ids:
+            if ple_input_ids is None:
+                ple_input_ids, ple_mask = self._build_ple_inputs(
+                    inputs, cache, valid_mask=cur_valid_mask
+                )
+            else:
+                if has_cache:
+                    history_tokens = (
+                        inputs if inputs is not None else ple_input_ids[..., 0]
+                    )
+                    engram_history = self._get_or_create_engram_history(cache)
+                    engram_history.build_ngram_tokens(
+                        history_tokens, valid_mask=cur_valid_mask
+                    )
+                if cur_valid_mask is not None:
+                    cur_valid_bool = cur_valid_mask.astype(mx.bool_)
+                    ple_mask = (
+                        cur_valid_bool
+                        if ple_mask is None
+                        else (ple_mask.astype(mx.bool_) & cur_valid_bool)
+                    )
 
         h = mx.broadcast_to(
             h_in[:, :, None, :],
@@ -744,6 +928,9 @@ class HyV4FlashModel(nn.Module):
                     ple_mask=ple_mask,
                     kv_valid_mask=kv_valid_mask,
                 )
+
+        if has_cache:
+            self._update_cache_padding_state(cache, new_left_pad, new_right_pad)
 
         return self.norm(self.hc_head(h))
 

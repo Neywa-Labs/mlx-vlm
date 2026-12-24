@@ -386,7 +386,9 @@ class HYV4FlashCompressedIndexer(nn.Module):
             - `("mask", sparse_mask)` of shape `[B, 1, L, total_kv_len]` (bool) for `L > 1`.
         """
         batch_size, seq_len, _ = hidden_states.shape
-        if attention_mask is None and (cache is None or cache.left_pad == 0):
+        if attention_mask is None and (
+            cache is None or (cache.left_pad == 0 and cache.right_pad == 0)
+        ):
             return self._run_unpadded(hidden_states, q_resid, cos_half, sin_half, cache)
 
         if cache is None:
@@ -430,7 +432,7 @@ class HYV4FlashCompressedIndexer(nn.Module):
             raw_total_kv_len = int(attention_mask.shape[1])
             cur_mask_np = np.asarray(attention_mask[:, -seq_len:].astype(mx.bool_))
         else:
-            raw_total_kv_len = cache.left_pad + cache.offset + seq_len
+            raw_total_kv_len = cache.left_pad + cache.offset + cache.right_pad + seq_len
             cur_mask_np = np.ones((batch_size, seq_len), dtype=bool)
 
         if batch_size > 1 and not bool(np.all(cur_mask_np == cur_mask_np[0:1])):
@@ -441,17 +443,22 @@ class HYV4FlashCompressedIndexer(nn.Module):
         v_start, v_end = self._contiguous_span(cur_mask_np[0])
         v_len = v_end - v_start
         if cache.offset == 0:
-            cache.left_pad = v_start
-            left_pad = v_start
-        else:
+            if v_len == 0:
+                cache.left_pad += seq_len
+                return None
+            cache.left_pad += v_start
             left_pad = cache.left_pad
-            if v_start > 0:
+            cache.right_pad = seq_len - v_end
+        else:
+            if v_len == 0:
+                cache.right_pad += seq_len
+                return None
+            if cache.right_pad > 0 or v_start > 0:
                 raise ValueError(
                     "Padding tokens cannot appear after cached valid tokens."
                 )
-
-        if v_len == 0:
-            return None
+            left_pad = cache.left_pad
+            cache.right_pad = seq_len - v_end
 
         sub = self._run_unpadded(
             hidden_states[:, v_start:v_end],

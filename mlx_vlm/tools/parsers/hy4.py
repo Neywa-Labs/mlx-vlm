@@ -9,6 +9,7 @@ HY4.1-Flash emits tool calls wrapped in ``<tool_calls:opensource>``::
 
 import ast
 import json
+import math
 from typing import Any, List, Optional, Union
 
 import regex as re
@@ -48,6 +49,33 @@ def _get_string_arg_names(tool_name: str, tools: Optional[List[Any]]) -> set[str
     return set()
 
 
+class _NonFiniteNumberError(ValueError):
+    pass
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise _NonFiniteNumberError(
+        f"Non-finite JSON numeric constant is not allowed: {token!r}."
+    )
+
+
+def _assert_finite_numbers(value: Any) -> None:
+    if isinstance(value, bool):
+        return
+    if isinstance(value, float):
+        if not math.isfinite(value):
+            raise _NonFiniteNumberError(
+                f"Non-finite numeric value is not allowed: {value!r}."
+            )
+        return
+    if isinstance(value, list):
+        for item in value:
+            _assert_finite_numbers(item)
+    elif isinstance(value, dict):
+        for v in value.values():
+            _assert_finite_numbers(v)
+
+
 def _is_json_compatible(value: Any) -> bool:
     if value is None or isinstance(value, (bool, int, float, str)):
         return True
@@ -62,14 +90,27 @@ def _is_json_compatible(value: Any) -> bool:
 
 def _deserialize(value: str) -> Any:
     try:
-        return json.loads(value)
+        parsed = json.loads(value, parse_constant=_reject_json_constant)
+    except _NonFiniteNumberError:
+        raise
     except Exception:
-        pass
+        parsed = None
+        json_ok = False
+    else:
+        json_ok = True
+
+    if json_ok:
+        _assert_finite_numbers(parsed)
+        return parsed
+
     try:
         parsed = ast.literal_eval(value)
     except Exception:
         return value
-    return parsed if _is_json_compatible(parsed) else value
+    if not _is_json_compatible(parsed):
+        return value
+    _assert_finite_numbers(parsed)
+    return parsed
 
 
 def _parse_single_call(body: str, tools: Optional[List[Any]]) -> dict:

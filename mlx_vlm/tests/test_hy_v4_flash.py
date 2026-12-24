@@ -1873,3 +1873,418 @@ def test_hy4_tool_parser_rejects_malformed_and_guards_literal_eval():
         "intkey_dict": "{1: 'a'}",
         "py_dict": {"k": [1, True, None]},
     }
+
+
+def _snapshot_cache_offsets(cache):
+    """Collect exact offsets and padding metadata for every cache child across all layers."""
+    snap = []
+    for entry in cache:
+        if isinstance(entry, CacheList):
+            snap.append(
+                tuple(
+                    (
+                        type(child).__name__,
+                        int(child.offset),
+                        int(getattr(child, "left_pad", 0)),
+                        int(getattr(child, "right_pad", 0)),
+                    )
+                    for child in entry.caches
+                )
+            )
+        else:
+            snap.append(
+                (
+                    type(entry).__name__,
+                    int(entry.offset),
+                    int(getattr(entry, "left_pad", 0)),
+                    int(getattr(entry, "right_pad", 0)),
+                )
+            )
+    return snap
+
+
+def test_padded_cache_continuation_and_all_padding_first_chunk(tmp_path):
+    """Padded cache continuation (full/chunk/omitted mask + APC clone/disk) and all-padding first chunk must match unpadded."""
+    cfg = ModelConfig.from_dict(_tiny_config_dict())
+    raw = _make_random_raw_weights(cfg, seed=19)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    pad = cfg.text_config.engram_pad_id
+
+    # --- Repro 1: prefill [60,60,1,8,15,22,29] with mask [0,0,1,1,1,1,1], decode [36] ---
+    unpadded_full = mx.array([[1, 8, 15, 22, 29, 36]], dtype=mx.int32)
+    ref_logits = model(unpadded_full).logits
+    mx.eval(ref_logits)
+    ref_last = ref_logits[:, -1:, :].astype(mx.float32)
+
+    prefill_ids = mx.array([[pad, pad, 1, 8, 15, 22, 29]], dtype=mx.int32)
+    prefill_mask = mx.array([[0, 0, 1, 1, 1, 1, 1]], dtype=mx.int32)
+    next_id = mx.array([[36]], dtype=mx.int32)
+
+    modes = [
+        ("full_mask", mx.array([[0, 0, 1, 1, 1, 1, 1, 1]], dtype=mx.int32)),
+        ("chunk_mask", mx.array([[1]], dtype=mx.int32)),
+        ("omitted_mask", None),
+    ]
+    decoded_by_mode = {}
+    for label, dec_mask in modes:
+        c = model.make_cache()
+        pre = model(prefill_ids, attention_mask=prefill_mask, cache=c).logits
+        dec = model(next_id, attention_mask=dec_mask, cache=c).logits
+        mx.eval(pre, dec)
+        pre_diff = float(
+            mx.max(
+                mx.abs(
+                    pre[:, 2:, :].astype(mx.float32)
+                    - ref_logits[:, :5, :].astype(mx.float32)
+                )
+            ).item()
+        )
+        dec_diff = float(mx.max(mx.abs(dec.astype(mx.float32) - ref_last)).item())
+        assert pre_diff < 1e-4, f"{label} prefill diff={pre_diff}"
+        assert dec_diff < 1e-4, f"{label} decode diff={dec_diff}"
+        decoded_by_mode[label] = dec
+
+    # Full mask, 1-token mask, and omitted mask must agree identically.
+    for label in ("chunk_mask", "omitted_mask"):
+        parity = float(
+            mx.max(
+                mx.abs(
+                    decoded_by_mode[label].astype(mx.float32)
+                    - decoded_by_mode["full_mask"].astype(mx.float32)
+                )
+            ).item()
+        )
+        assert parity == 0.0, f"{label} vs full_mask diff={parity}"
+
+    # Verify APC clone and exact disk round-trip preserve left_pad for both L0-sparse and L0-SWA layouts.
+    for swa_pattern in ([0, 1, 1, 0], [1, 0, 1, 0]):
+        lay_cfg_dict = _tiny_config_dict()
+        lay_cfg_dict["text_config"]["swa_pattern"] = swa_pattern
+        lay_cfg_dict["text_config"]["layer_types"] = [
+            "sliding_attention" if flag else "deepseek_sparse_attention"
+            for flag in swa_pattern
+        ]
+        lay_cfg = ModelConfig.from_dict(lay_cfg_dict)
+        lay_raw = _make_random_raw_weights(lay_cfg, seed=19)
+        lay_model = Model(lay_cfg)
+        lay_model.load_weights(list(lay_model.sanitize(lay_raw).items()), strict=True)
+        mx.eval(lay_model.parameters())
+
+        lay_ref = lay_model(unpadded_full).logits[:, -1:, :].astype(mx.float32)
+        base_cache = lay_model.make_cache()
+        lay_model(prefill_ids, attention_mask=prefill_mask, cache=base_cache)
+
+        cloned = apc._clone_prompt_cache_for_apc(base_cache)
+        assert cloned is not None
+
+        store = apc.DiskBlockStore(
+            tmp_path / f"padded_apc_{''.join(map(str, swa_pattern))}",
+            namespace="hy41_pad",
+        )
+        try:
+            assert store.save_exact_cache(
+                777,
+                [pad, pad, 1, 8, 15, 22, 29],
+                0,
+                base_cache,
+                synchronous=True,
+            )
+            loaded = store.load_exact_cache(777)
+            assert loaded is not None
+            _, _, disk_cache = loaded
+        finally:
+            store.close()
+
+        clone_dec = lay_model(next_id, cache=cloned).logits.astype(mx.float32)
+        disk_dec = lay_model(next_id, cache=disk_cache).logits.astype(mx.float32)
+        mx.eval(lay_ref, clone_dec, disk_dec)
+        clone_diff = float(mx.max(mx.abs(clone_dec - lay_ref)).item())
+        disk_diff = float(mx.max(mx.abs(disk_dec - lay_ref)).item())
+        assert clone_diff < 1e-4, f"APC clone padded decode diff={clone_diff}"
+        assert disk_diff < 1e-4, f"APC disk padded decode diff={disk_diff}"
+
+    # --- Repro 2: all-padding first chunk [60, 60] (mask [0, 0]) -> 13 valid tokens (+ decode) ---
+    valid_13 = [1, 8, 15, 22, 29, 36, 43, 5, 12, 19, 26, 33, 40]
+    next_after_13 = [47]
+    unpadded_14 = mx.array([valid_13 + next_after_13], dtype=mx.int32)
+    ref_14 = model(unpadded_14).logits
+    mx.eval(ref_14)
+
+    pad_chunk = mx.array([[pad, pad]], dtype=mx.int32)
+    pad_chunk_mask = mx.array([[0, 0]], dtype=mx.int32)
+    valid_13_arr = mx.array([valid_13], dtype=mx.int32)
+    next_14_arr = mx.array([next_after_13], dtype=mx.int32)
+
+    followup_modes = [
+        ("full_followup_mask", mx.array([[0, 0] + [1] * 13], dtype=mx.int32)),
+        ("chunk_ones_mask", mx.ones((1, 13), dtype=mx.int32)),
+        ("omitted_followup_mask", None),
+    ]
+    for label, follow_mask in followup_modes:
+        c = model.make_cache()
+        out_pad = model(pad_chunk, attention_mask=pad_chunk_mask, cache=c).logits
+        assert c[0][1].offset == 0
+        assert c[0][1].left_pad == 2
+        assert c[0].engram_history.left_pad == 2
+
+        out_13 = model(valid_13_arr, attention_mask=follow_mask, cache=c).logits
+        out_dec = model(next_14_arr, cache=c).logits
+        mx.eval(out_pad, out_13, out_dec)
+        assert bool(mx.all(mx.isfinite(out_pad)).item())
+
+        got_14 = mx.concatenate([out_13, out_dec], axis=1).astype(mx.float32)
+        diff = float(mx.max(mx.abs(got_14 - ref_14.astype(mx.float32))).item())
+        assert diff < 1e-4, f"All-pad first chunk ({label}) max_abs_diff={diff}"
+
+
+def test_preflight_rejects_heterogeneous_batch_and_cross_call_reset_without_mutating_cache():
+    """Heterogeneous padded batch and cross-call position resets/jumps must fail before touching any cache child."""
+    cfg = ModelConfig.from_dict(_tiny_config_dict())
+    raw = _make_random_raw_weights(cfg, seed=19)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    pad = cfg.text_config.engram_pad_id
+
+    # --- Repro 1: heterogeneous batch on fresh cache ---
+    fresh_cache = model.make_cache()
+    before_fresh = _snapshot_cache_offsets(fresh_cache)
+    with pytest.raises(ValueError, match="Heterogeneous"):
+        model(
+            mx.array([[pad, 2, 3], [1, 2, 3]], dtype=mx.int32),
+            attention_mask=mx.array([[0, 1, 1], [1, 1, 1]], dtype=mx.int32),
+            cache=fresh_cache,
+        )
+    assert _snapshot_cache_offsets(fresh_cache) == before_fresh
+    assert fresh_cache[0][0].offset == 0
+    assert fresh_cache[0][1].offset == 0
+    assert fresh_cache[0].engram_history.offset == 0
+    assert fresh_cache[1].offset == 0
+    assert fresh_cache[2].offset == 0
+    assert fresh_cache[3][0].offset == 0
+    assert fresh_cache[3][1].offset == 0
+
+    # --- Repro 2: cross-call document reset and jumps after 5 valid cached tokens ---
+    pop_cache = model.make_cache()
+    model(mx.array([[1, 8, 15, 22, 29]], dtype=mx.int32), cache=pop_cache)
+    before_pop = _snapshot_cache_offsets(pop_cache)
+    assert pop_cache[0][0].offset == 5
+    assert pop_cache[0][1].offset == 5
+    assert pop_cache[0].engram_history.offset == 5
+    assert pop_cache[1].offset == 5
+    assert pop_cache[2].offset == 5
+    assert pop_cache[3][0].offset == 5
+    assert pop_cache[3][1].offset == 5
+
+    # Reset to position 0
+    with pytest.raises(ValueError, match="position_ids"):
+        model(
+            mx.array([[36]], dtype=mx.int32),
+            position_ids=mx.array([[0]], dtype=mx.int32),
+            cache=pop_cache,
+        )
+    assert _snapshot_cache_offsets(pop_cache) == before_pop
+
+    # Jump ahead to position 7
+    with pytest.raises(ValueError, match="position_ids"):
+        model(
+            mx.array([[36]], dtype=mx.int32),
+            position_ids=mx.array([[7]], dtype=mx.int32),
+            cache=pop_cache,
+        )
+    assert _snapshot_cache_offsets(pop_cache) == before_pop
+
+    # Within-call jump starting at expected offset 5 ([5, 7])
+    with pytest.raises(ValueError, match="position_ids"):
+        model(
+            mx.array([[36, 43]], dtype=mx.int32),
+            position_ids=mx.array([[5, 7]], dtype=mx.int32),
+            cache=pop_cache,
+        )
+    assert _snapshot_cache_offsets(pop_cache) == before_pop
+
+    # Full-mask prefix contradicting cached padding state also rejects without mutating cache
+    padded_cache = model.make_cache()
+    model(
+        mx.array([[pad, pad, 1, 8, 15, 22, 29]], dtype=mx.int32),
+        attention_mask=mx.array([[0, 0, 1, 1, 1, 1, 1]], dtype=mx.int32),
+        cache=padded_cache,
+    )
+    before_padded = _snapshot_cache_offsets(padded_cache)
+    with pytest.raises(ValueError, match="prefix"):
+        model(
+            mx.array([[36]], dtype=mx.int32),
+            attention_mask=mx.ones((1, 8), dtype=mx.int32),
+            cache=padded_cache,
+        )
+    assert _snapshot_cache_offsets(padded_cache) == before_padded
+
+    # On padded cache (physical 7, logical 5), position_ids=[[7]] (physical) rejects while [[5]] (logical) succeeds.
+    with pytest.raises(ValueError, match="position_ids"):
+        model(
+            mx.array([[36]], dtype=mx.int32),
+            position_ids=mx.array([[7]], dtype=mx.int32),
+            cache=padded_cache,
+        )
+    assert _snapshot_cache_offsets(padded_cache) == before_padded
+
+    ok_out = model(
+        mx.array([[36]], dtype=mx.int32),
+        position_ids=mx.array([[5]], dtype=mx.int32),
+        cache=padded_cache,
+    ).logits
+    mx.eval(ok_out)
+    assert ok_out.shape == (1, 1, 64)
+    assert padded_cache[0][0].offset == 8
+    assert padded_cache[0][1].offset == 6
+
+
+def test_explicit_ple_prefill_followed_by_id_decode_matches_exact():
+    """Prefilling via inputs_embeds + explicit ple_input_ids/ple_mask must update EngramHistoryCache for ID decode."""
+    cfg = ModelConfig.from_dict(_tiny_config_dict())
+    raw = _make_random_raw_weights(cfg, seed=19)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    pad = cfg.text_config.engram_pad_id
+    prefix = [1, 8, 15, 22, 29, 36, 43]
+    next_tok = [50]
+
+    prefix_ids = mx.array([prefix], dtype=mx.int32)
+    next_ids = mx.array([next_tok], dtype=mx.int32)
+
+    # Pure ID-based reference: prefill 7 -> decode 1
+    ref_cache = model.make_cache()
+    ref_pre = model(prefix_ids, cache=ref_cache).logits
+    ref_dec = model(next_ids, cache=ref_cache).logits
+    mx.eval(ref_pre, ref_dec)
+
+    # Explicit PLE prefill (inputs_embeds + ple_input_ids + ple_mask) -> ID-based decode
+    embeds = model.get_input_embeddings(prefix_ids).inputs_embeds
+    ple_helper = EngramHistoryCache(
+        ngram_size=cfg.text_config.engram_max_ngram_size, pad_id=pad
+    )
+    ple_input_ids = ple_helper.build_ngram_tokens(prefix_ids)
+    ple_mask = (
+        (prefix_ids != cfg.image_token_id)
+        & (prefix_ids != cfg.video_token_id)
+        & (prefix_ids != pad)
+    )
+    mx.eval(embeds, ple_input_ids, ple_mask)
+
+    ple_cache = model.make_cache()
+    ple_pre = model(
+        inputs_embeds=embeds,
+        ple_input_ids=ple_input_ids,
+        ple_mask=ple_mask,
+        cache=ple_cache,
+    ).logits
+    assert ple_cache[0].engram_history.offset == 7
+    ple_dec = model(next_ids, cache=ple_cache).logits
+    assert ple_cache[0].engram_history.offset == 8
+    mx.eval(ple_pre, ple_dec)
+
+    pre_diff = float(
+        mx.max(mx.abs(ple_pre.astype(mx.float32) - ref_pre.astype(mx.float32))).item()
+    )
+    dec_diff = float(
+        mx.max(mx.abs(ple_dec.astype(mx.float32) - ref_dec.astype(mx.float32))).item()
+    )
+    assert pre_diff == 0.0, f"Explicit PLE prefill diff={pre_diff}"
+    assert dec_diff == 0.0, f"Explicit PLE -> ID decode diff={dec_diff}"
+
+    # Invalid explicit ple_input_ids shape must reject before mutating any cache.
+    bad_cache = model.make_cache()
+    before_bad = _snapshot_cache_offsets(bad_cache)
+    with pytest.raises(ValueError, match="ple_input_ids"):
+        model(
+            inputs_embeds=embeds,
+            ple_input_ids=ple_input_ids[..., :2],
+            ple_mask=ple_mask,
+            cache=bad_cache,
+        )
+    assert _snapshot_cache_offsets(bad_cache) == before_bad
+
+
+def test_hy4_tool_parser_rejects_nonfinite_numbers_and_preserves_string_schema():
+    """Non-finite JSON/Python numbers must fail parsing while schema-declared string args remain strings."""
+    parser = load_tool_module("hy4")
+
+    nonfinite_values = [
+        "NaN",
+        "Infinity",
+        "-Infinity",
+        "1e9999",
+        "-1e9999",
+        "[1, 1e9999]",
+        '{"nested": [1, -Infinity]}',
+        "{'nested_py': [1, 1e9999]}",
+    ]
+    for raw_val in nonfinite_values:
+        payload = (
+            "<tool_calls:opensource><tool_call:opensource>compute"
+            f"<arg_key:opensource>n</arg_key:opensource><arg_value:opensource>{raw_val}</arg_value:opensource>"
+            "</tool_call:opensource></tool_calls:opensource>"
+        )
+        res = process_tool_calls(payload, parser, None)
+        assert (
+            res.calls == []
+        ), f"Expected non-finite value {raw_val!r} to be rejected, got {res.calls}"
+        assert (
+            len(res.errors) >= 1
+        ), f"Expected parse error for non-finite value {raw_val!r}"
+
+    # Schema-declared string parameters must preserve literal "NaN", "Infinity", and "1e9999".
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "log_label",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "a": {"type": "string"},
+                        "b": {"type": "string"},
+                        "c": {"type": "string"},
+                        "d": {"type": "string"},
+                    },
+                },
+            },
+        }
+    ]
+    string_payload = (
+        "<tool_calls:opensource><tool_call:opensource>log_label"
+        "<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>NaN</arg_value:opensource>"
+        "<arg_key:opensource>b</arg_key:opensource><arg_value:opensource>Infinity</arg_value:opensource>"
+        "<arg_key:opensource>c</arg_key:opensource><arg_value:opensource>-Infinity</arg_value:opensource>"
+        "<arg_key:opensource>d</arg_key:opensource><arg_value:opensource>1e9999</arg_value:opensource>"
+        "</tool_call:opensource></tool_calls:opensource>"
+    )
+    res_str = process_tool_calls(string_payload, parser, tools)
+    assert res_str.errors == []
+    assert len(res_str.calls) == 1
+    assert json.loads(res_str.calls[0]["function"]["arguments"]) == {
+        "a": "NaN",
+        "b": "Infinity",
+        "c": "-Infinity",
+        "d": "1e9999",
+    }
+
+    # Quoted JSON strings ("NaN", "Infinity") without schema are valid JSON strings, not floats.
+    quoted_payload = (
+        "<tool_calls:opensource><tool_call:opensource>log_label"
+        '<arg_key:opensource>a</arg_key:opensource><arg_value:opensource>"NaN"</arg_value:opensource>'
+        '<arg_key:opensource>b</arg_key:opensource><arg_value:opensource>"Infinity"</arg_value:opensource>'
+        "</tool_call:opensource></tool_calls:opensource>"
+    )
+    res_quoted = process_tool_calls(quoted_payload, parser, None)
+    assert res_quoted.errors == []
+    assert json.loads(res_quoted.calls[0]["function"]["arguments"]) == {
+        "a": "NaN",
+        "b": "Infinity",
+    }
