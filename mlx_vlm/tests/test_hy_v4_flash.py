@@ -2288,3 +2288,37 @@ def test_hy4_tool_parser_rejects_nonfinite_numbers_and_preserves_string_schema()
         "a": "NaN",
         "b": "Infinity",
     }
+
+
+def test_wired_limit_excludes_offloaded_engram_bytes(tmp_path):
+    """wired_limit() must not count SSD-offloaded Engram tables restored for convert."""
+    from mlx.utils import tree_flatten
+
+    from mlx_vlm.generate.common import _resident_model_bytes
+
+    ckpt_dir = tmp_path / "hy4_offload_bytes"
+    ckpt_dir.mkdir()
+    cfg = ModelConfig.from_dict(_tiny_config_dict())
+    raw_weights = _make_random_raw_weights(cfg, seed=21)
+    mx.save_safetensors(str(ckpt_dir / "model.safetensors"), raw_weights)
+
+    cfg.model_path = str(ckpt_dir)
+    model = Model(cfg)
+    sanitized = model.sanitize(dict(raw_weights))
+    model.load_weights(list(sanitized.items()), strict=True)
+    # Emulate load_model_weights() restoring lazy Engram refs for convert()
+    model.model_path = ckpt_dir
+
+    engram_emb = model.layers[1].engram_layer.multi_head_embedding.embedding
+    assert isinstance(engram_emb, HYV4FlashOffloadedEngramEmbedding)
+    engram_bytes = sum(
+        v.nbytes for _, v in tree_flatten(engram_emb) if isinstance(v, mx.array)
+    )
+    assert engram_bytes > 0
+
+    total_bytes = sum(
+        v.nbytes for _, v in tree_flatten(model) if isinstance(v, mx.array)
+    )
+    resident_bytes = _resident_model_bytes(model)
+    assert resident_bytes == total_bytes - engram_bytes
+    engram_emb.close()

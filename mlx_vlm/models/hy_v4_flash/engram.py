@@ -74,6 +74,8 @@ def _resolve_checkpoint_key(prefix: str, name: str, available_keys) -> str:
 class HYV4FlashOffloadedEngramEmbedding(OffloadedEngramEmbedding):
     """Safetensors-backed SSD-offloaded Engram table with memmap and macOS F_NOCACHE pread backends."""
 
+    _offloaded_parameters = True
+
     def __init__(
         self,
         path,
