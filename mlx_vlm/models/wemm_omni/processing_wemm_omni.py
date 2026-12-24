@@ -723,15 +723,10 @@ def _pil_to_temporary_file(image) -> Path:
     return Path(handle.name)
 
 
-def _waveform_to_temporary_file(source) -> Path:
+def _waveform_to_temporary_file(source, sample_rate: int = 16000) -> Path:
     """Store decoded-audio arrays as PCM s16 WAV for the in-process reader."""
     import tempfile
     import wave
-
-    if isinstance(source, (list, tuple)):
-        source = source[0]
-    if isinstance(source, dict):
-        source = source.get("array", source.get("waveform"))
     if hasattr(source, "numpy"):
         source = source.numpy()
     source = np.asarray(source, dtype=np.float32).reshape(-1)
@@ -743,7 +738,7 @@ def _waveform_to_temporary_file(source) -> Path:
         with wave.open(handle, "wb") as sink:
             sink.setnchannels(1)
             sink.setsampwidth(2)
-            sink.setframerate(16000)
+            sink.setframerate(int(sample_rate))
             sink.writeframes(samples.tobytes())
     finally:
         handle.close()
@@ -754,6 +749,29 @@ def _as_list(value) -> list:
     if value is None:
         return []
     return list(value) if isinstance(value, (list, tuple)) else [value]
+
+
+def _sample_to_path(sample) -> Path:
+    """Persist a loaded media sample so ``__call__`` can decode it by path.
+
+    ``mlx_vlm.utils.prepare_inputs`` hands over already-decoded media: PIL
+    images, mono float32 waveforms (16 kHz, resampled by ``load_audio``),
+    or ``{"array", "sampling_rate"}`` dicts from audio-embedded videos.
+    The per-sample helpers re-decode from disk, so every non-path input is
+    written to a temporary file first.
+    """
+    if isinstance(sample, dict):
+        if "array" not in sample or "sampling_rate" not in sample:
+            raise ValueError(
+                "audio sample dict requires 'array' and 'sampling_rate'"
+            )
+        return _waveform_to_temporary_file(sample["array"], sample["sampling_rate"])
+    if isinstance(sample, Image.Image):
+        return _pil_to_temporary_file(sample)
+    array = np.asarray(sample)
+    if array.ndim == 1 and array.dtype.kind == "f":
+        return _waveform_to_temporary_file(array)
+    raise ValueError(f"unsupported video frame container {array.shape} {array.dtype}")
 
 
 class _Encoding:
@@ -779,8 +797,9 @@ class _TokenizerSurface:
     ``tokenizers.Tokenizer`` has no ``model_max_length`` (the embedding
     server would fall back to 512 and silently truncate) and rejects
     ``return_tensors="mlx"``; this wrapper normalises both, batch-calls the
-    underlying single-string tokenizer, and left-pads to the shape the
-    embedding server expects.  Raw ``encode`` stays delegated, so the
+    underlying single-string tokenizer, and right-pads to match the
+    pooling contract in ``Model.embed`` (right-padded batches, last valid
+    token is ``<embedding>``).  Raw ``encode`` stays delegated, so the
     processor's own template handling is untouched.
     """
 
@@ -803,16 +822,32 @@ class _TokenizerSurface:
         add_special_tokens=None,
         **kwargs,
     ):
-        # The embedding template is applied by the processor (``_encode_text``)
-        # or by callers that render the chat template themselves, so raw
-        # tokenization defaults to no special tokens unless asked.
-        if add_special_tokens is None:
-            add_special_tokens = False
+        # The exported model only ever sees the embedding template (one user
+        # turn, trailing ``<embedding>``).  ``add_special_tokens=False``
+        # callers (mlx-vlm's placeholder-splitting in ``prepare_inputs``)
+        # receive the template as a literal string from ``_encode_text`` and
+        # must get plain encoding back; server-side callers that pass raw
+        # text still need the template applied here.
+        template = add_special_tokens is not False
+        add_special_tokens = False
         texts = [text] if isinstance(text, str) else list(text)
+        if template:
+            texts = [
+                f"\n<|im_start|>user\n{item}<|im_end|>\n<embedding>" for item in texts
+            ]
         encodings = []
         for item in texts:
             enc = self._inner.encode(item, add_special_tokens=add_special_tokens)
-            encodings.append(enc if not (truncation and max_length) else enc.ids[:max_length])
+            if template:
+                # The template tokens stay; truncate the body before them.
+                ids = enc.ids
+                if truncation and max_length and len(ids) > max_length:
+                    ids = ids[: max_length - 5] + ids[-5:]
+                encodings.append(ids)
+            else:
+                encodings.append(
+                    enc.ids if not (truncation and max_length) else enc.ids[:max_length]
+                )
         lengths = [
             len(enc) if isinstance(enc, list) else len(enc.ids) for enc in encodings
         ]
@@ -824,8 +859,8 @@ class _TokenizerSurface:
         for enc, length in zip(encodings, lengths):
             ids = enc if isinstance(enc, list) else enc.ids
             deficit = width - length
-            input_ids.append([pad_id] * deficit + ids if deficit else ids)
-            attention.append([0] * deficit + [1] * length)
+            input_ids.append(ids + [pad_id] * deficit if deficit else ids)
+            attention.append([1] * length + [0] * deficit)
         data = {"input_ids": input_ids, "attention_mask": attention}
         if return_tensors in ("np", "numpy"):
             data = {key: np.asarray(value) for key, value in data.items()}
@@ -1192,11 +1227,11 @@ class WeMMOmniProcessor:
                 else None
             )
             if image is not None and not isinstance(image, (str, Path)):
-                image = _pil_to_temporary_file(image)
+                image = _sample_to_path(image)
             if source is not None and not isinstance(source, (str, Path)):
-                source = _waveform_to_temporary_file(source)
+                source = _sample_to_path(source)
             if video is not None and not isinstance(video, (str, Path)):
-                video = _frames_to_temporary_file(video)
+                video = _sample_to_path(video)
             rows.append(
                 self(
                     prompt,
