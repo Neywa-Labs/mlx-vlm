@@ -18,7 +18,11 @@ from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..kv_quant import kv_bits_for_model
 from ..models import cache
 from ..prompt_utils import apply_chat_template
-from ..speculative.utils import format_speculative_stats
+from ..speculative.utils import (
+    format_speculative_stats,
+    speculative_stats_since,
+    speculative_stats_snapshot,
+)
 from ..tokenizer_utils import make_streaming_detokenizer
 from ..utils import (
     StoppingCriteria,
@@ -1132,6 +1136,27 @@ def stream_generate(
                     extra_hash=apc_extra_hash,
                 )
 
+        # Drafter counters are lifetime totals; diff them to attribute this call.
+        draft_model = kwargs.get("draft_model")
+        draft_snapshot = (
+            speculative_stats_snapshot(draft_model) if draft_model is not None else None
+        )
+
+        def speculative_usage() -> Dict[str, Any]:
+            if draft_snapshot is None:
+                return {}
+            rounds, accepted, drafted = speculative_stats_since(
+                draft_model, draft_snapshot
+            )
+            if rounds is None:
+                return {}
+            return {
+                "draft_kind": kwargs.get("draft_kind", "dflash"),
+                "draft_rounds": rounds,
+                "draft_n": drafted,
+                "draft_n_accepted": accepted,
+            }
+
         gen = generate_step(
             input_ids,
             model,
@@ -1199,6 +1224,7 @@ def stream_generate(
                 cached_tokens=reused_prefix_len,
                 finish_reason="length",
                 token_ids=[],
+                **speculative_usage(),
             )
             return
 
@@ -1219,6 +1245,7 @@ def stream_generate(
                 int(t.item()) if hasattr(t, "item") else int(t)
                 for t in generated_tokens
             ],
+            **speculative_usage(),
         )
 
         # Save cache state for potential reuse on next turn
@@ -1378,6 +1405,10 @@ def generate(
         diffusion_work_tokens=last_response.diffusion_work_tokens,
         diffusion_canvas_tps=last_response.diffusion_canvas_tps,
         diffusion_work_tps=last_response.diffusion_work_tps,
+        draft_kind=last_response.draft_kind,
+        draft_rounds=last_response.draft_rounds,
+        draft_n=last_response.draft_n,
+        draft_n_accepted=last_response.draft_n_accepted,
     )
 
 
