@@ -1970,6 +1970,16 @@ class TestVisionFeatureCache:
         assert cache.get("b.jpg") is not None
         assert cache.get("c.jpg") is not None
 
+    def test_multi_image_key_preserves_filename_boundaries(self):
+        cache = VisionFeatureCache()
+        features = mx.ones((1, 2, 3))
+        sources = ["frame|1.jpg", "frame2.jpg"]
+        cache.put(sources, features)
+
+        assert cache.get(["frame", "1.jpg|frame2.jpg"]) is None
+        assert cache.get("frame|1.jpg|frame2.jpg") is None
+        assert cache.get(sources.copy()) is features
+
     def test_multi_image_key(self):
         cache = VisionFeatureCache()
         features = mx.ones((1, 560, 1536))
@@ -1982,6 +1992,43 @@ class TestVisionFeatureCache:
         cache.put("a.jpg", mx.ones((1, 10, 64)))
         assert "a.jpg" in cache
         assert "b.jpg" not in cache
+
+    def test_pil_images_with_same_bytes_but_different_layout_do_not_collide(self):
+        from PIL import Image
+
+        wide = Image.new("RGB", (4, 2), "white")
+        tall = Image.new("RGB", (2, 4), "white")
+        assert wide.tobytes() == tall.tobytes()
+        cache = VisionFeatureCache()
+        features = mx.ones((1, 2, 3))
+        cache.put(wide, features)
+
+        assert cache.get(tall) is None
+        assert cache.get(wide.copy()) is features
+
+    def test_pil_images_with_different_palettes_do_not_collide(self):
+        from PIL import Image
+
+        red = Image.new("P", (2, 2))
+        red.putpalette([255, 0, 0] + [0] * 765)
+        blue = red.copy()
+        blue.putpalette([0, 0, 255] + [0] * 765)
+        assert red.tobytes() == blue.tobytes()
+        cache = VisionFeatureCache()
+        cache.put(red, mx.ones((1, 2, 3)))
+
+        assert cache.get(blue) is None
+
+    def test_path_and_equivalent_string_share_an_entry(self):
+        from pathlib import Path
+
+        cache = VisionFeatureCache()
+        features = mx.ones((1, 2, 3))
+        original, equivalent = Path("a.jpg"), Path("a.jpg")
+        cache.put(original, features)
+
+        assert cache.get(equivalent) is features
+        assert cache.get("a.jpg") is features
 
     def test_overwrite_existing_key(self):
         cache = VisionFeatureCache(max_size=2)

@@ -7,13 +7,16 @@ expensive re-computation when the same image is discussed across turns.
 
 import hashlib
 from collections import OrderedDict
+from os import PathLike, fsdecode
 from typing import Any, Optional, Sequence, Union
 
 import mlx.core as mx
+from PIL import Image
 
 from .apc import semantic_extra_hash
 
 VisionFeatures = Union[mx.array, Sequence[mx.array]]
+CacheKey = Union[str, tuple["CacheKey", ...]]
 
 
 def processed_image_key(pixel_values, image_grid_thw=None, **kwargs) -> str:
@@ -50,24 +53,34 @@ class VisionFeatureCache:
 
     def __init__(self, max_size: int = 20):
         self.max_size = max_size
-        self._cache: OrderedDict[str, VisionFeatures] = OrderedDict()
+        self._cache: OrderedDict[CacheKey, VisionFeatures] = OrderedDict()
 
-    def _make_key(self, image_source: Any) -> str:
+    def _make_key(self, image_source: Any) -> CacheKey:
         """Derive a cache key from an image source.
 
         For str/Path: use the string directly (path or URL).
         For lists: create a composite key from individual keys.
-        For PIL images: hash the image bytes.
+        For PIL images: hash both layout and image content.
         """
-        if isinstance(image_source, str):
-            return image_source
+        if isinstance(image_source, (str, PathLike)):
+            return fsdecode(image_source)
         elif isinstance(image_source, list):
-            return "|".join(self._make_key(img) for img in image_source)
-        else:
-            if hasattr(image_source, "tobytes"):
-                h = hashlib.sha256(image_source.tobytes()).hexdigest()[:16]
-                return f"pil:{h}"
-            return f"obj:{id(image_source)}"
+            return tuple(self._make_key(img) for img in image_source)
+        elif isinstance(image_source, Image.Image):
+            palette = image_source.palette
+            metadata = (
+                image_source.mode,
+                image_source.size,
+                palette.getdata() if palette is not None else None,
+                image_source.info.get("transparency"),
+            )
+            digest = hashlib.sha256(repr(metadata).encode())
+            digest.update(image_source.tobytes())
+            return f"pil:{digest.hexdigest()[:16]}"
+        elif hasattr(image_source, "tobytes"):
+            digest = hashlib.sha256(image_source.tobytes()).hexdigest()[:16]
+            return f"bytes:{digest}"
+        return f"obj:{id(image_source)}"
 
     def get(self, image_source: Any) -> Optional[VisionFeatures]:
         """Look up cached features. Returns None on miss."""
