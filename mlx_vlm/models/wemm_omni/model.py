@@ -432,8 +432,11 @@ class Model(nn.Module):
 
         Returns [batch, dimension|embedding_dimension] float32.
         """
+        input_ids = mx.array(input_ids)
         if attention_mask is None:
             attention_mask = mx.ones_like(input_ids)
+        else:
+            attention_mask = mx.array(attention_mask)
         if attention_mask.ndim != 2 or attention_mask.shape != input_ids.shape:
             raise ValueError("input_ids and attention_mask require matching [batch, length] shapes")
         lengths = attention_mask.astype(mx.int32).sum(axis=-1)
@@ -473,8 +476,11 @@ class Model(nn.Module):
         **kwargs,
     ) -> EmbeddingOutput:
         """mlx-vlm embedding contract: pool the last valid token, L2-normalize in float32."""
+        input_ids = mx.array(input_ids)
         if attention_mask is None:
             attention_mask = mx.ones_like(input_ids)
+        else:
+            attention_mask = mx.array(attention_mask)
         lengths = attention_mask.astype(mx.int32).sum(axis=-1)
         last = mx.maximum(lengths - 1, 0)
         hidden = self._hidden_states(input_ids, attention_mask, **kwargs)
