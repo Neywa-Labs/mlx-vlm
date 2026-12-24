@@ -75,6 +75,13 @@ class AudioConfig(BaseModelConfig):
         params["qformer_config"] = QFormerConfig.from_dict(qfc)
         return cls(**_filter_dataclass_kwargs(cls, params))
 
+    def __post_init__(self):
+        # The test harness builds nested configs with the generic
+        # dataclass constructor, bypassing from_dict; normalise here so
+        # consumers always see a QFormerConfig.
+        if isinstance(self.qformer_config, dict):
+            self.qformer_config = QFormerConfig.from_dict(self.qformer_config)
+
 
 VisionConfig = Qwen3_5DenseVisionConfig
 
