@@ -234,6 +234,109 @@ def test_minimax_m3_batch_filter_preserves_unprocessed_padding():
     assert cache.left_padding.tolist() == [6]
 
 
+@pytest.mark.parametrize(
+    "factory",
+    [QSAKVCache, partial(QSAQuantizedKVCache, 32, 4), partial(BatchQSAKVCache, [0])],
+)
+def test_qsa_index_decode_growth_and_rollback(factory):
+    cache = factory()
+    step = cache.step
+
+    def append(cache, start, count, mrope=False):
+        pos = mx.arange(start, start + count)[None]
+        keys = mx.broadcast_to(pos[..., None], (1, count, 32)).astype(mx.float32)
+        if mrope:
+            pos = pos[None] + mx.arange(3)[:, None, None]
+        result = cache.update_indexer(keys, pos)
+        cache.update_and_fetch(keys[:, None], keys[:, None])
+        return result
+
+    append(cache, 0, step - 2)
+    append(cache, step - 2, 1)
+    keys, positions = append(cache, step - 1, 3, mrope=True)
+    assert keys.shape == (1, step + 2, 32)
+    assert positions.shape == (3, 1, step + 2)
+    assert cache._index_keys.shape[1] == 2 * step
+    size = cache.nbytes
+    profile = cache.memory_profile(step + 2)
+    assert profile.source_bytes == size
+    assert profile.footprint(step + 2) >= size
+    saved = cache.state
+    restored = type(cache).from_state(saved, cache.meta_state)
+    assert restored.index_keys.shape == keys.shape
+    assert mx.array_equal(restored.index_keys, keys)
+    assert mx.array_equal(restored.index_position_ids, positions)
+
+    # An append within capacity grows only the position IDs.
+    append(cache, step + 2, 1)
+    assert cache.nbytes - size == 3 * positions.itemsize
+    assert cache.trim(2) == 2
+    assert cache._index_keys.shape[1] == 2 * step
+    actual, ids = append(cache, 999, 1)
+    assert actual[0, :, 0].tolist() == [*range(step + 1), 999]
+    assert ids[:, 0, -2:].tolist() == [[step, 999], [step + 1, 999], [step + 2, 999]]
+    assert restored.index_keys[0, -1, 0].item() == step + 1
+    assert cache.trim(step + 2) == step + 2
+    actual, _ = append(cache, 77, 1)
+    assert actual[0, :, 0].tolist() == [77]
+
+
+def test_qsa_index_capacity_before_kv_update():
+    cache = QSAKVCache()
+    for i in range(2):
+        cache.update_indexer(mx.ones((1, 1, 128), mx.bfloat16), mx.array([[i]]))
+    profile = cache.memory_profile(2)
+    assert profile.source_bytes == cache.nbytes
+    assert profile.footprint(2) >= cache.nbytes
+
+
+def test_qsa_index_full_snapshot_survives_rollback():
+    cache = QSAKVCache()
+    ids = mx.arange(cache.step)[None]
+    keys = ids[..., None].astype(mx.float32)
+    cache.update_indexer(keys, ids)
+    cache.update_and_fetch(keys[:, None], keys[:, None])
+    saved = cache.state
+    restored = QSAKVCache.from_state(saved, cache.meta_state)
+    cache.trim(1)
+    cache.update_indexer(mx.array([[[999.0]]]), mx.array([[999]]))
+    assert cache.index_keys[0, -1, 0].item() == 999
+    assert saved[2][0, -1, 0].item() == cache.step - 1
+    assert restored.index_keys[0, -1, 0].item() == cache.step - 1
+
+
+def test_qsa_index_bulk_append_ignores_spare_capacity():
+    cache = QSAKVCache()
+    step = cache.step
+    for start, count in [(0, step - 1), (step - 1, 1), (step, 1), (step + 1, step)]:
+        ids = mx.arange(start, start + count)[None]
+        keys, _ = cache.update_indexer(ids[..., None].astype(mx.float16), ids)
+        assert keys[0, :, 0].tolist() == list(range(start + count))
+        if start + count == step:
+            assert cache._index_keys.shape[1] > step
+        if count == step:
+            assert cache._index_keys.shape[1] == start + count
+
+    ids = mx.array([[1024]])
+    keys, _ = cache.update_indexer(ids[..., None].astype(mx.float32), ids)
+    assert keys.dtype == mx.float32
+    assert keys[0, -1, 0].item() == 1024
+
+
+def test_qsa_index_batch_padding_and_extract():
+    cache = BatchQSAKVCache([2, 0])
+    for start, count in [(0, 4), (4, 1)]:
+        ids = mx.arange(start, start + count)[None] + mx.array([[0], [10]])
+        keys = ids[..., None].astype(mx.float32)
+        cache.update_indexer(keys, ids)
+        cache.update_and_fetch(keys[:, None], keys[:, None])
+    cache.filter(mx.array([0]))
+    assert cache.index_offset == 3
+    row = cache.extract(0)
+    assert row.index_keys[0, :, 0].tolist() == [2, 3, 4]
+    assert row.index_position_ids.tolist() == [[2, 3, 4]]
+
+
 def test_qsa_batch_filter_preserves_unprocessed_padding():
     cache = BatchQSAKVCache([9, 0])
     keys = mx.ones((2, 1, 3, 4))
