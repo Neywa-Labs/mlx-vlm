@@ -1,7 +1,16 @@
 from dataclasses import dataclass, field
 from typing import Any, Dict, Iterator, Optional
 
+from fastapi import HTTPException
+
 from .runtime_config import RuntimeConfig
+
+
+class TextModelInUseError(HTTPException):
+    def __init__(self):
+        super().__init__(
+            409, "The current text model is in use. Retry when it is idle."
+        )
 
 
 class ModelCacheRegistry:
