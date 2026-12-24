@@ -1645,7 +1645,11 @@ def check_arguments(kind, case, model, config):
 
 @pytest.mark.parametrize("case", DATA["cases"], ids=lambda case: case["id"])
 def test_model_contract(case):
-    if {"multimodal", "causal_visual_prefix"}.intersection(case["checks"]):
+    # Sparse routing can change discontinuously for near-tied random weights.
+    # Keep the fixture independent of test order and the worker's RNG state.
+    if "seed" in case:
+        mx.random.seed(case["seed"])
+    elif {"multimodal", "causal_visual_prefix"}.intersection(case["checks"]):
         mx.random.seed(17)
     module = importlib.import_module("mlx_vlm.models." + case["module"])
     config = build_config(module, case["config"])

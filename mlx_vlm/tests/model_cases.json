@@ -29,6 +29,7 @@
     {
       "id": "glm_loop",
       "module": "glm_loop",
+      "seed": 17,
       "config": {
         "image_token_id": 124,
         "video_token_id": 125,
