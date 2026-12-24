@@ -6,9 +6,7 @@ from ..hy_v4.hyper_connection import (
 from ..hy_v4.hyper_connection import (
     IdentityHyperConnectionPre as _BaseIdentityHyperConnectionPre,
 )
-from ..hy_v4.hyper_connection import (
-    IdentityHyperHead as _BaseIdentityHyperHead,
-)
+from ..hy_v4.hyper_connection import IdentityHyperHead as _BaseIdentityHyperHead
 from ..hy_v4.hyper_connection import hc_expand
 
 

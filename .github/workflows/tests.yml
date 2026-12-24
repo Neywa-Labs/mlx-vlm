@@ -140,6 +140,7 @@ jobs:
             tests: >-
               tests/test_gated_delta.py
               tests/test_generation_stream.py
+              tests/test_hy_v4_flash.py
               tests/test_inkling.py
               tests/test_interpolate.py
               tests/test_minimax_m3_tool_parser.py

@@ -76,7 +76,21 @@ class Model(nn.Module):
             image_grid_thw=kwargs.get("image_grid_thw"),
             video_grid_thw=kwargs.get("video_grid_thw"),
         )
-        return self.language_model(input_ids, cache=cache, **kwargs)
+        attn_mask = kwargs.pop("attention_mask", None)
+        if mask is not None and attn_mask is not None:
+            if mask.shape != attn_mask.shape or not bool(
+                mx.array_equal(mask.astype(mx.bool_), attn_mask.astype(mx.bool_)).item()
+            ):
+                raise ValueError(
+                    "Conflicting `mask` and `attention_mask` passed to hy_v4_flash.Model."
+                )
+        effective_mask = mask if mask is not None else attn_mask
+        return self.language_model(
+            input_ids,
+            cache=cache,
+            attention_mask=effective_mask,
+            **kwargs,
+        )
 
     @property
     def model_path(self):

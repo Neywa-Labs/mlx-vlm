@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 import struct
+import threading
 from pathlib import Path
 from typing import List, Optional
 
@@ -83,127 +84,188 @@ class HYV4FlashOffloadedEngramEmbedding(OffloadedEngramEmbedding):
     ):
         nn.Module.__init__(self)
         object.__setattr__(self, "_source_embedding", source)
+        object.__setattr__(self, "_io_cond", threading.Condition(threading.Lock()))
+        object.__setattr__(self, "_active_reads", 0)
+        object.__setattr__(self, "_closed", False)
         self._use_pread_nocache = bool(use_pread_nocache)
         self._pread_entries = {}
         self._fds = {}
         self._arrays = {}
         self._dtypes = {}
 
-        path = Path(path)
-        index_path = path / "model.safetensors.index.json"
-        index = (
-            json.loads(index_path.read_text())["weight_map"]
-            if index_path.exists()
-            else None
-        )
-        self._quantization = (
-            dict(group_size=source.group_size, bits=source.bits, mode=source.mode)
-            if isinstance(source, QuantizedEngramEmbedding)
-            else None
-        )
-        if self._quantization is not None:
-            for attr, val in self._quantization.items():
-                setattr(self, attr, val)
+        try:
+            path = Path(path)
+            index_path = path / "model.safetensors.index.json"
+            index = (
+                json.loads(index_path.read_text())["weight_map"]
+                if index_path.exists()
+                else None
+            )
+            self._quantization = (
+                dict(group_size=source.group_size, bits=source.bits, mode=source.mode)
+                if isinstance(source, QuantizedEngramEmbedding)
+                else None
+            )
+            if self._quantization is not None:
+                for attr, val in self._quantization.items():
+                    setattr(self, attr, val)
 
-        headers = {}
-        for name in ("weight", "scales", "biases"):
-            value = getattr(source, name, None)
-            if value is None:
-                continue
-            if index is not None:
-                key = _resolve_checkpoint_key(prefix, name, index)
-                shard = path / index[key]
-            else:
-                shard = path / "model.safetensors"
-                key = None
-
-            if shard not in headers:
-                with shard.open("rb") as handle:
-                    length = struct.unpack("<Q", handle.read(8))[0]
-                    headers[shard] = (8 + length, json.loads(handle.read(length)))
-            header_offset, header = headers[shard]
-            if key is None or key not in header:
-                key = _resolve_checkpoint_key(prefix, name, header)
-            tensor = header[key]
-            np_dtype = np.dtype(_MX_TO_NP_DTYPE[value.dtype])
-            start, end = tensor["data_offsets"]
-            shape = tuple(tensor["shape"])
-            if name == "weight" and tensor["dtype"] in ("F8_E4M3", "I8", "U8"):
-                shape = (shape[0], shape[1] // 4)
-            if shape != value.shape or end - start != value.nbytes:
-                raise ValueError(
-                    f"Engram checkpoint tensor {key!r} mismatch: "
-                    f"header shape={shape} bytes={end - start}, "
-                    f"expected shape={value.shape} bytes={value.nbytes}"
-                )
-
-            byte_offset = header_offset + start
-            self._dtypes[name] = value.dtype
-            if self._use_pread_nocache:
-                shard_str = str(shard)
-                fd = self._fds.get(shard_str)
-                if fd is None:
-                    fd = os.open(shard_str, os.O_RDONLY)
-                    f_nocache = getattr(fcntl, "F_NOCACHE", None)
-                    if f_nocache is not None:
-                        fcntl.fcntl(fd, f_nocache, 1)
-                    self._fds[shard_str] = fd
-                row_shape = value.shape[1:]
-                row_nbytes = int(np.prod(row_shape)) * np_dtype.itemsize
-                self._pread_entries[name] = (
-                    fd,
-                    byte_offset,
-                    value.shape[0],
-                    row_shape,
-                    row_nbytes,
-                    np_dtype,
-                )
-            else:
-                self._arrays[name] = np.memmap(
-                    shard,
-                    mode="r",
-                    dtype=np_dtype,
-                    offset=byte_offset,
-                    shape=value.shape,
-                )
-
-    def _read_rows_pread(self, indices):
-        out = {}
-        for name, (
-            fd,
-            base_offset,
-            num_rows,
-            row_shape,
-            row_nbytes,
-            np_dtype,
-        ) in self._pread_entries.items():
-            if isinstance(indices, slice):
-                start, stop, step = indices.indices(num_rows)
-                if step == 1:
-                    count = max(0, stop - start)
-                    raw = (
-                        _pread_exact(
-                            fd, count * row_nbytes, base_offset + start * row_nbytes
-                        )
-                        if count > 0
-                        else b""
-                    )
-                    arr = np.frombuffer(raw, dtype=np_dtype).reshape(count, *row_shape)
+            headers = {}
+            for name in ("weight", "scales", "biases"):
+                value = getattr(source, name, None)
+                if value is None:
+                    continue
+                if index is not None:
+                    key = _resolve_checkpoint_key(prefix, name, index)
+                    shard = path / index[key]
                 else:
-                    idx_arr = np.arange(start, stop, step, dtype=np.int64)
-                    arr = self._pread_indexed(
-                        fd, base_offset, row_shape, row_nbytes, np_dtype, idx_arr
+                    shard = path / "model.safetensors"
+                    key = None
+
+                if shard not in headers:
+                    with shard.open("rb") as handle:
+                        length = struct.unpack("<Q", handle.read(8))[0]
+                        headers[shard] = (8 + length, json.loads(handle.read(length)))
+                header_offset, header = headers[shard]
+                if key is None or key not in header:
+                    key = _resolve_checkpoint_key(prefix, name, header)
+                tensor = header[key]
+                np_dtype = np.dtype(_MX_TO_NP_DTYPE[value.dtype])
+                start, end = tensor["data_offsets"]
+                shape = tuple(tensor["shape"])
+                if name == "weight" and tensor["dtype"] in ("F8_E4M3", "I8", "U8"):
+                    shape = (shape[0], shape[1] // 4)
+                if shape != value.shape or end - start != value.nbytes:
+                    raise ValueError(
+                        f"Engram checkpoint tensor {key!r} mismatch: "
+                        f"header shape={shape} bytes={end - start}, "
+                        f"expected shape={value.shape} bytes={value.nbytes}"
                     )
-            else:
-                idx_arr = np.asarray(indices, dtype=np.int64)
-                arr = self._pread_indexed(
-                    fd, base_offset, row_shape, row_nbytes, np_dtype, idx_arr
-                )
-            out[name] = mx.array(arr).view(self._dtypes[name], stream=mx.cpu)
-        return out
+
+                byte_offset = header_offset + start
+                self._dtypes[name] = value.dtype
+                if self._use_pread_nocache:
+                    shard_str = str(shard)
+                    fd = self._fds.get(shard_str)
+                    if fd is None:
+                        fd = os.open(shard_str, os.O_RDONLY)
+                        try:
+                            f_nocache = getattr(fcntl, "F_NOCACHE", None)
+                            if f_nocache is None:
+                                raise OSError(
+                                    "fcntl.F_NOCACHE is unavailable on this platform"
+                                )
+                            fcntl.fcntl(fd, f_nocache, 1)
+                        except BaseException:
+                            os.close(fd)
+                            raise
+                        self._fds[shard_str] = fd
+                    row_shape = value.shape[1:]
+                    row_nbytes = int(np.prod(row_shape)) * np_dtype.itemsize
+                    self._pread_entries[name] = (
+                        fd,
+                        byte_offset,
+                        value.shape[0],
+                        row_shape,
+                        row_nbytes,
+                        np_dtype,
+                    )
+                else:
+                    self._arrays[name] = np.memmap(
+                        shard,
+                        mode="r",
+                        dtype=np_dtype,
+                        offset=byte_offset,
+                        shape=value.shape,
+                    )
+        except BaseException:
+            self.close()
+            raise
 
     @staticmethod
-    def _pread_indexed(fd, base_offset, row_shape, row_nbytes, np_dtype, idx_arr):
+    def _validate_indices(idx_arr: np.ndarray, num_rows: int) -> None:
+        if not np.issubdtype(idx_arr.dtype, np.integer):
+            raise TypeError(f"Engram row indices must be integers, got {idx_arr.dtype}")
+        if idx_arr.size == 0:
+            return
+        min_idx = int(idx_arr.min())
+        max_idx = int(idx_arr.max())
+        if min_idx < 0 or max_idx >= num_rows:
+            raise IndexError(
+                f"Engram row index out of bounds for table with {num_rows} rows: "
+                f"min={min_idx}, max={max_idx}"
+            )
+
+    def _read_rows_pread(self, indices):
+        with self._io_cond:
+            if self._closed or not self._pread_entries:
+                raise RuntimeError(
+                    "HYV4FlashOffloadedEngramEmbedding is closed and cannot be read."
+                )
+            entries = dict(self._pread_entries)
+            object.__setattr__(self, "_active_reads", self._active_reads + 1)
+
+        try:
+            out = {}
+            for name, (
+                fd,
+                base_offset,
+                num_rows,
+                row_shape,
+                row_nbytes,
+                np_dtype,
+            ) in entries.items():
+                if isinstance(indices, slice):
+                    start, stop, step = indices.indices(num_rows)
+                    if step == 1:
+                        count = max(0, stop - start)
+                        raw = (
+                            _pread_exact(
+                                fd, count * row_nbytes, base_offset + start * row_nbytes
+                            )
+                            if count > 0
+                            else b""
+                        )
+                        arr = np.frombuffer(raw, dtype=np_dtype).reshape(
+                            count, *row_shape
+                        )
+                    else:
+                        idx_arr = np.arange(start, stop, step, dtype=np.int64)
+                        arr = self._pread_indexed(
+                            fd,
+                            base_offset,
+                            num_rows,
+                            row_shape,
+                            row_nbytes,
+                            np_dtype,
+                            idx_arr,
+                        )
+                else:
+                    idx_arr = np.asarray(indices)
+                    self._validate_indices(idx_arr, num_rows)
+                    arr = self._pread_indexed(
+                        fd,
+                        base_offset,
+                        num_rows,
+                        row_shape,
+                        row_nbytes,
+                        np_dtype,
+                        idx_arr.astype(np.int64, copy=False),
+                    )
+                out[name] = mx.array(arr).view(self._dtypes[name], stream=mx.cpu)
+            return out
+        finally:
+            with self._io_cond:
+                remaining = self._active_reads - 1
+                object.__setattr__(self, "_active_reads", remaining)
+                if remaining == 0:
+                    self._io_cond.notify_all()
+
+    @classmethod
+    def _pread_indexed(
+        cls, fd, base_offset, num_rows, row_shape, row_nbytes, np_dtype, idx_arr
+    ):
+        cls._validate_indices(idx_arr, num_rows)
         orig_shape = idx_arr.shape
         flat = idx_arr.reshape(-1)
         if flat.size == 0:
@@ -222,18 +284,56 @@ class HYV4FlashOffloadedEngramEmbedding(OffloadedEngramEmbedding):
     def _read_rows(self, indices):
         if self._use_pread_nocache:
             return self._read_rows_pread(indices)
-        return super()._read_rows(indices)
+        with self._io_cond:
+            if self._closed or not self._arrays:
+                raise RuntimeError(
+                    "HYV4FlashOffloadedEngramEmbedding is closed and cannot be read."
+                )
+            arrays = dict(self._arrays)
+            object.__setattr__(self, "_active_reads", self._active_reads + 1)
+        try:
+            out = {}
+            for name, rows in arrays.items():
+                if not isinstance(indices, slice):
+                    idx_arr = np.asarray(indices)
+                    self._validate_indices(idx_arr, rows.shape[0])
+                    selected = rows[idx_arr]
+                else:
+                    selected = rows[indices]
+                out[name] = mx.array(selected).view(self._dtypes[name], stream=mx.cpu)
+            return out
+        finally:
+            with self._io_cond:
+                remaining = self._active_reads - 1
+                object.__setattr__(self, "_active_reads", remaining)
+                if remaining == 0:
+                    self._io_cond.notify_all()
 
     def close(self):
-        fds = getattr(self, "_fds", None)
-        if not fds:
+        cond = getattr(self, "_io_cond", None)
+        if cond is None:
             return
-        for fd in list(fds.values()):
+        with cond:
+            object.__setattr__(self, "_closed", True)
+            while getattr(self, "_active_reads", 0) > 0:
+                cond.wait()
+            pread_entries = getattr(self, "_pread_entries", None)
+            if pread_entries is not None:
+                pread_entries.clear()
+            arrays = getattr(self, "_arrays", None)
+            if arrays is not None:
+                arrays.clear()
+            fds = getattr(self, "_fds", None)
+            if fds:
+                to_close = list(fds.values())
+                fds.clear()
+            else:
+                to_close = []
+        for fd in to_close:
             try:
                 os.close(fd)
             except OSError:
                 pass
-        fds.clear()
 
     def __del__(self):
         self.close()
@@ -310,8 +410,7 @@ class HYV4FlashEngramLayer(nn.Module):
 
         self.multi_head_embedding = HYV4FlashEngramEmbedding(head_vocab_sizes, head_dim)
         self.lookup_per_head_norms = [
-            nn.RMSNorm(head_dim, eps=_TORCH_RMS_EPS)
-            for _ in range(self.num_hash_heads)
+            nn.RMSNorm(head_dim, eps=_TORCH_RMS_EPS) for _ in range(self.num_hash_heads)
         ]
         self.value_proj = nn.Linear(engram_size, self.hidden_size, bias=True)
         self.key_projs = [

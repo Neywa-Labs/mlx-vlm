@@ -1,7 +1,10 @@
+import errno
+import fcntl
 import importlib.util
 import json
 import os
 import sys
+import threading
 import types
 from pathlib import Path
 
@@ -10,6 +13,7 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from mlx_vlm import apc
 from mlx_vlm.models.cache import CacheList, RotatingKVCache
 from mlx_vlm.models.hy_v4_flash import Model, ModelConfig, TextConfig, VisionConfig
 from mlx_vlm.models.hy_v4_flash.cache import (
@@ -22,6 +26,8 @@ from mlx_vlm.models.hy_v4_flash.engram import (
     HYV4FlashOffloadedEngramEmbedding,
     QuantizedEngramEmbedding,
 )
+from mlx_vlm.models.hy_v4_flash.language import HyV4FlashAttention
+from mlx_vlm.models.mla import QuantizedMultiLinear
 from mlx_vlm.tools import load_tool_module, process_tool_calls
 from mlx_vlm.tools.registry import _infer_tool_parser
 from mlx_vlm.utils import load_model
@@ -178,9 +184,7 @@ def _make_random_raw_weights(cfg: ModelConfig, seed: int = 1234):
         weights[f"{ap}.kv_b_proj.weight"] = randn(
             (num_heads * (qk_nope + v_dim), tc.kv_lora_rank)
         )
-        weights[f"{ap}.linear_gate.weight"] = randn(
-            (num_heads * v_dim, tc.hidden_size)
-        )
+        weights[f"{ap}.linear_gate.weight"] = randn((num_heads * v_dim, tc.hidden_size))
         weights[f"{ap}.learnable_sink_param"] = randn((num_heads,), 0.3)
         weights[f"{ap}.o_proj.weight"] = randn((tc.hidden_size, num_heads * v_dim))
         weights[f"{ap}.post_proj_norm.weight"] = rand_norm(tc.hidden_size)
@@ -192,12 +196,8 @@ def _make_random_raw_weights(cfg: ModelConfig, seed: int = 1234):
             weights[f"{ip}.query_projection.weight"] = randn(
                 (ih * idim, tc.q_lora_rank)
             )
-            weights[f"{ip}.head_weight_projection.weight"] = randn(
-                (ih, tc.hidden_size)
-            )
-            weights[f"{ip}.token_key_projection.weight"] = randn(
-                (idim, tc.hidden_size)
-            )
+            weights[f"{ip}.head_weight_projection.weight"] = randn((ih, tc.hidden_size))
+            weights[f"{ip}.token_key_projection.weight"] = randn((idim, tc.hidden_size))
             weights[f"{ip}.token_key_norm.weight"] = rand_norm(idim)
             weights[f"{ip}.key_value_projection.weight"] = randn((idim, idim))
             weights[f"{ip}.key_gate_projection.weight"] = randn((idim, idim))
@@ -294,14 +294,20 @@ def _make_random_raw_weights(cfg: ModelConfig, seed: int = 1234):
     return weights
 
 
-def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: np.ndarray):
+def _torch_reference_forward(
+    cfg: ModelConfig, raw_weights: dict, input_ids_np: np.ndarray
+):
     """Faithful PyTorch reference matching ManaEstras/transformers@aac86b46 modeling_hy_v4_flash.py."""
     import torch
     import torch.nn.functional as F
 
     tc = cfg.text_config
     w = {
-        k: torch.from_numpy(np.asarray(v.astype(mx.float32) if mx.issubdtype(v.dtype, mx.floating) else v))
+        k: torch.from_numpy(
+            np.asarray(
+                v.astype(mx.float32) if mx.issubdtype(v.dtype, mx.floating) else v
+            )
+        )
         for k, v in raw_weights.items()
     }
     input_ids = torch.from_numpy(input_ids_np.astype(np.int64))
@@ -320,14 +326,25 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
         return torch.stack((-x2, x1), dim=-1).flatten(-2)
 
     def apply_rope(x, cos, sin, unsqueeze_dim):
-        c = cos.unsqueeze(unsqueeze_dim)[..., : cos.shape[-1] // 2].repeat_interleave(2, dim=-1)
-        s = sin.unsqueeze(unsqueeze_dim)[..., : sin.shape[-1] // 2].repeat_interleave(2, dim=-1)
+        c = cos.unsqueeze(unsqueeze_dim)[..., : cos.shape[-1] // 2].repeat_interleave(
+            2, dim=-1
+        )
+        s = sin.unsqueeze(unsqueeze_dim)[..., : sin.shape[-1] // 2].repeat_interleave(
+            2, dim=-1
+        )
         return ((x.float() * c) + (rotate_half(x).float() * s)).to(x.dtype)
 
     def build_rope(layer_type):
         rp = tc.rope_parameters[layer_type]
-        dim = tc.swa_qk_rope_head_dim if layer_type == "sliding_attention" else tc.qk_rope_head_dim
-        inv_freq = 1.0 / (float(rp["rope_theta"]) ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim))
+        dim = (
+            tc.swa_qk_rope_head_dim
+            if layer_type == "sliding_attention"
+            else tc.qk_rope_head_dim
+        )
+        inv_freq = 1.0 / (
+            float(rp["rope_theta"])
+            ** (torch.arange(0, dim, 2, dtype=torch.float32) / dim)
+        )
         pos = torch.arange(L, dtype=torch.long).view(1, 1, L).expand(3, B, L)
         freqs = pos[..., None].float() * inv_freq
         cos, sin = freqs.cos(), freqs.sin()
@@ -337,7 +354,9 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
             idx = slice(offset, mrope_section[dim_i] * 3, 3)
             cos_thw[..., idx] = cos[dim_i, ..., idx]
             sin_thw[..., idx] = sin[dim_i, ..., idx]
-        return torch.cat((cos_thw, cos_thw), dim=-1), torch.cat((sin_thw, sin_thw), dim=-1)
+        return torch.cat((cos_thw, cos_thw), dim=-1), torch.cat(
+            (sin_thw, sin_thw), dim=-1
+        )
 
     rope_map = {
         "deepseek_sparse_attention": build_rope("deepseek_sparse_attention"),
@@ -373,11 +392,19 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
             half_bound = max(1, np.iinfo(np.int64).max // comp_vocab // 2)
             gen = np.random.default_rng(tc.engram_seed + 10007 * (idx + 1))
             mults = torch.tensor(
-                (gen.integers(0, half_bound, size=tc.engram_max_ngram_size, dtype=np.int64) * 2 + 1).tolist(),
+                (
+                    gen.integers(
+                        0, half_bound, size=tc.engram_max_ngram_size, dtype=np.int64
+                    )
+                    * 2
+                    + 1
+                ).tolist(),
                 dtype=torch.int64,
             )
             sizes = [
-                s for order in tc.engram_layer_head_vocab_sizes[str(idx + 1)] for s in order
+                s
+                for order in tc.engram_layer_head_vocab_sizes[str(idx + 1)]
+                for s in order
             ]
             offsets = torch.tensor([0] + sizes[:-1], dtype=torch.int64).cumsum(0)
             mixed = comp.long() * mults
@@ -387,17 +414,28 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
                 for off in range(1, order):
                     mix = torch.bitwise_xor(mix, mixed[..., off])
                 st = (order - 2) * tc.engram_n_head_per_ngram
-                mod = torch.tensor(sizes[st : st + tc.engram_n_head_per_ngram], dtype=torch.int64)
+                mod = torch.tensor(
+                    sizes[st : st + tc.engram_n_head_per_ngram], dtype=torch.int64
+                )
                 hids.append(mix.unsqueeze(-1) % mod)
             hash_ids = torch.cat(hids, dim=-1)
-            emb = F.embedding(hash_ids + offsets, w[f"{ep}.multi_head_embedding.embedding.weight"]).to(h.dtype)
+            emb = F.embedding(
+                hash_ids + offsets, w[f"{ep}.multi_head_embedding.embedding.weight"]
+            ).to(h.dtype)
             # Dynamic FP8 E4M3 round-trip
             info = torch.finfo(torch.float8_e4m3fn)
             sc = emb.abs().amax(dim=-1, keepdim=True).clamp(min=1e-12) / info.max
-            emb = (emb / sc).clamp(-info.max, info.max).to(torch.float8_e4m3fn).to(emb.dtype) * sc
+            emb = (emb / sc).clamp(-info.max, info.max).to(torch.float8_e4m3fn).to(
+                emb.dtype
+            ) * sc
             emb = torch.stack(
                 [
-                    F.rms_norm(emb[:, :, hi], (emb.shape[-1],), w[f"{ep}.lookup_per_head_norms.{hi}.weight"], torch_rms_eps)
+                    F.rms_norm(
+                        emb[:, :, hi],
+                        (emb.shape[-1],),
+                        w[f"{ep}.lookup_per_head_norms.{hi}.weight"],
+                        torch_rms_eps,
+                    )
                     for hi in range(len(sizes))
                 ],
                 dim=2,
@@ -406,7 +444,11 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
             gates = []
             for c in range(tc.hc_mult):
                 k_c = F.rms_norm(
-                    F.linear(emb, w[f"{ep}.key_projs.{c}.weight"], w[f"{ep}.key_projs.{c}.bias"]),
+                    F.linear(
+                        emb,
+                        w[f"{ep}.key_projs.{c}.weight"],
+                        w[f"{ep}.key_projs.{c}.bias"],
+                    ),
                     (tc.hidden_size,),
                     w[f"{ep}.norm_key.{c}.weight"],
                     torch_rms_eps,
@@ -421,22 +463,34 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
                 g_c = g_c.abs().clamp_min(1e-6).sqrt() * g_c.sign()
                 gates.append(g_c.sigmoid())
             gates = torch.stack(gates, dim=2).unsqueeze(-1)
-            val = F.linear(emb, w[f"{ep}.value_proj.weight"], w[f"{ep}.value_proj.bias"])
-            main_sig = w[f"{ep}.unified_pre_gamma"] * F.rms_norm(val, (tc.hidden_size,), None, torch_rms_eps)
-            branch = torch.stack(
-                [w[f"{ep}.unified_per_hc_scales.{c}"] * main_sig for c in range(tc.hc_mult)], dim=2
+            val = F.linear(
+                emb, w[f"{ep}.value_proj.weight"], w[f"{ep}.value_proj.bias"]
             )
-            engram_out = (gates * main_sig.unsqueeze(2) + branch).masked_fill(~ple_mask[:, :, None, None], 0.0)
+            main_sig = w[f"{ep}.unified_pre_gamma"] * F.rms_norm(
+                val, (tc.hidden_size,), None, torch_rms_eps
+            )
+            branch = torch.stack(
+                [
+                    w[f"{ep}.unified_per_hc_scales.{c}"] * main_sig
+                    for c in range(tc.hc_mult)
+                ],
+                dim=2,
+            )
+            engram_out = (gates * main_sig.unsqueeze(2) + branch).masked_fill(
+                ~ple_mask[:, :, None, None], 0.0
+            )
             h = h + engram_out.to(h.dtype)
 
         # Attention HC
         res = h
         flat = h.flatten(2).float()
-        mixes = F.linear(flat, w[f"{p}.hc_attn_layer.hc_pre.hc_fn"].float()) * torch.rsqrt(
-            flat.square().mean(-1, keepdim=True) + eps
-        )
+        mixes = F.linear(
+            flat, w[f"{p}.hc_attn_layer.hc_pre.hc_fn"].float()
+        ) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + eps)
         pre_l, post_l = mixes.split(tc.hc_mult, dim=-1)
-        pre_b, post_b = w[f"{p}.hc_attn_layer.hc_pre.hc_base"].float().split(tc.hc_mult, dim=-1)
+        pre_b, post_b = (
+            w[f"{p}.hc_attn_layer.hc_pre.hc_base"].float().split(tc.hc_mult, dim=-1)
+        )
         pre_s, post_s = w[f"{p}.hc_attn_layer.hc_pre.hc_scale"].float().unbind(0)
         pre = torch.sigmoid(pre_l * pre_s + pre_b) + tc.hc_eps
         post = tc.hc_magnitude * torch.sigmoid(post_l * post_s + post_b) + tc.hc_eps
@@ -453,16 +507,28 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
         dr = tc.layer_qk_rope_head_dim(idx)
         dv = tc.layer_v_head_dim(idx)
         gate_states = F.linear(x, w[f"{ap}.linear_gate.weight"]).view(B, L, H, dv)
-        qr = rms_norm(F.linear(x, w[f"{ap}.q_a_proj.weight"]), w[f"{ap}.q_a_layernorm.weight"])
-        q = F.linear(qr, w[f"{ap}.q_b_proj.weight"]).view(B, L, H, dn + dr).transpose(1, 2)
+        qr = rms_norm(
+            F.linear(x, w[f"{ap}.q_a_proj.weight"]), w[f"{ap}.q_a_layernorm.weight"]
+        )
+        q = (
+            F.linear(qr, w[f"{ap}.q_b_proj.weight"])
+            .view(B, L, H, dn + dr)
+            .transpose(1, 2)
+        )
         q_nope, q_rot = q.split([dn, dr], dim=-1)
         ckv = F.linear(x, w[f"{ap}.kv_a_proj_with_mqa.weight"])
         kv_pass, k_rot = ckv.split([tc.kv_lora_rank, dr], dim=-1)
-        kv_pass = rms_norm(kv_pass, w[f"{ap}.kv_a_layernorm.weight"]).view(B, 1, L, tc.kv_lora_rank)
+        kv_pass = rms_norm(kv_pass, w[f"{ap}.kv_a_layernorm.weight"]).view(
+            B, 1, L, tc.kv_lora_rank
+        )
         k_rot = k_rot.view(B, 1, L, dr)
         q_rot = apply_rope(q_rot, cos, sin, unsqueeze_dim=1)
         k_rot = apply_rope(k_rot, cos, sin, unsqueeze_dim=1)
-        kv_exp = F.linear(kv_pass, w[f"{ap}.kv_b_proj.weight"]).view(B, L, H, dn + dv).transpose(1, 2)
+        kv_exp = (
+            F.linear(kv_pass, w[f"{ap}.kv_b_proj.weight"])
+            .view(B, L, H, dn + dv)
+            .transpose(1, 2)
+        )
         k_nope, v_states = kv_exp.split([dn, dv], dim=-1)
         q_states = torch.cat([q_nope, q_rot], dim=-1)
         k_states = torch.cat([k_nope, k_rot.expand(-1, H, -1, -1)], dim=-1)
@@ -480,17 +546,40 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
             qi = F.linear(qr, w[f"{ip}.query_projection.weight"]).view(B, L, ih, idim)
             qi_p, qi_r = qi.split([idim - dr, dr], dim=-1)
             qi = torch.cat([qi_p, apply_rope(qi_r, cos, sin, unsqueeze_dim=2)], dim=-1)
-            tk = rms_norm(F.linear(x, w[f"{ip}.token_key_projection.weight"]), w[f"{ip}.token_key_norm.weight"])
+            tk = rms_norm(
+                F.linear(x, w[f"{ip}.token_key_projection.weight"]),
+                w[f"{ip}.token_key_norm.weight"],
+            )
             n_complete = L // g
             if n_complete > 0:
                 gk = tk[:, : n_complete * g].view(B, n_complete, g, idim).float()
                 vals = F.linear(gk, w[f"{ip}.key_value_projection.weight"].float())
-                gs = F.linear(gk, w[f"{ip}.key_gate_projection.weight"].float()) + w[f"{ip}.intra_group_ape"].float()
-                pooled = rms_norm((vals * gs.softmax(dim=2)).sum(dim=2), w[f"{ip}.key_norm.weight"]).to(tk.dtype)
+                gs = (
+                    F.linear(gk, w[f"{ip}.key_gate_projection.weight"].float())
+                    + w[f"{ip}.intra_group_ape"].float()
+                )
+                pooled = rms_norm(
+                    (vals * gs.softmax(dim=2)).sum(dim=2), w[f"{ip}.key_norm.weight"]
+                ).to(tk.dtype)
                 kp, kr = pooled.unsqueeze(2).split([idim - dr, dr], dim=-1)
-                kg = torch.cat([kp, apply_rope(kr, cos[:, 0 : n_complete * g : g], sin[:, 0 : n_complete * g : g], unsqueeze_dim=2)], dim=-1).squeeze(2)
+                kg = torch.cat(
+                    [
+                        kp,
+                        apply_rope(
+                            kr,
+                            cos[:, 0 : n_complete * g : g],
+                            sin[:, 0 : n_complete * g : g],
+                            unsqueeze_dim=2,
+                        ),
+                    ],
+                    dim=-1,
+                ).squeeze(2)
                 sc = F.relu(torch.einsum("bqhd,bgd->bqhg", qi.float(), kg.float()))
-                hw = F.linear(x, w[f"{ip}.head_weight_projection.weight"]).float() * (ih**-0.5) * (idim**-0.5)
+                hw = (
+                    F.linear(x, w[f"{ip}.head_weight_projection.weight"]).float()
+                    * (ih**-0.5)
+                    * (idim**-0.5)
+                )
                 gscores = torch.matmul(hw.unsqueeze(-2), sc).squeeze(-2)
                 own_g = q_pos // g
                 g_idx = torch.arange(n_complete)[None, :]
@@ -510,24 +599,34 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
                 allowed = (k_pos <= q_pos)[None].expand(B, -1, -1)
             attn_mask = torch.where(allowed[:, None], 0.0, float("-inf"))
 
-        scores = torch.matmul(q_states, k_states.transpose(2, 3)) * ((dn + dr) ** -0.5) + attn_mask
+        scores = (
+            torch.matmul(q_states, k_states.transpose(2, 3)) * ((dn + dr) ** -0.5)
+            + attn_mask
+        )
         sinks = w[f"{ap}.learnable_sink_param"].view(1, H, 1, 1).expand(B, H, L, 1)
         scores = torch.cat([scores, sinks], dim=-1)
         scores = scores - scores.max(dim=-1, keepdim=True).values
         probs = F.softmax(scores, dim=-1)[..., :-1]
         attn_out = torch.matmul(probs, v_states).transpose(1, 2).contiguous()
         attn_out = (attn_out * torch.sigmoid(gate_states)).reshape(B, L, -1)
-        attn_out = rms_norm(F.linear(attn_out, w[f"{ap}.o_proj.weight"]), w[f"{ap}.post_proj_norm.weight"])
-        h = (post.unsqueeze(-1) * attn_out.float().unsqueeze(-2) + res.float()).to(h.dtype)
+        attn_out = rms_norm(
+            F.linear(attn_out, w[f"{ap}.o_proj.weight"]),
+            w[f"{ap}.post_proj_norm.weight"],
+        )
+        h = (post.unsqueeze(-1) * attn_out.float().unsqueeze(-2) + res.float()).to(
+            h.dtype
+        )
 
         # MLP HC
         res = h
         flat = h.flatten(2).float()
-        mixes = F.linear(flat, w[f"{p}.hc_mlp_layer.hc_pre.hc_fn"].float()) * torch.rsqrt(
-            flat.square().mean(-1, keepdim=True) + eps
-        )
+        mixes = F.linear(
+            flat, w[f"{p}.hc_mlp_layer.hc_pre.hc_fn"].float()
+        ) * torch.rsqrt(flat.square().mean(-1, keepdim=True) + eps)
         pre_l, post_l = mixes.split(tc.hc_mult, dim=-1)
-        pre_b, post_b = w[f"{p}.hc_mlp_layer.hc_pre.hc_base"].float().split(tc.hc_mult, dim=-1)
+        pre_b, post_b = (
+            w[f"{p}.hc_mlp_layer.hc_pre.hc_base"].float().split(tc.hc_mult, dim=-1)
+        )
         pre_s, post_s = w[f"{p}.hc_mlp_layer.hc_pre.hc_scale"].float().unbind(0)
         pre = torch.sigmoid(pre_l * pre_s + pre_b) + tc.hc_eps
         post = tc.hc_magnitude * torch.sigmoid(post_l * post_s + post_b) + tc.hc_eps
@@ -540,7 +639,9 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
             rlogits = F.linear(x_flat.float(), w[f"{mp}.gate.weight"].float())
             rscores = rlogits.sigmoid()
             rchoice = rscores + w[f"{mp}.gate.e_score_correction_bias"].float()
-            topk_idx = torch.topk(rchoice, k=tc.num_experts_per_tok, dim=-1, sorted=False).indices
+            topk_idx = torch.topk(
+                rchoice, k=tc.num_experts_per_tok, dim=-1, sorted=False
+            ).indices
             topk_w = rscores.gather(1, topk_idx)
             if tc.norm_topk_prob:
                 topk_w = topk_w / (topk_w.sum(dim=-1, keepdim=True) + 1e-20)
@@ -563,7 +664,9 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
                 * F.linear(x_flat, w[f"{mp}.shared_experts.up_proj.weight"]),
                 w[f"{mp}.shared_experts.down_proj.weight"],
             )
-            mlp_out = rms_norm(rout + shared, w[f"{mp}.combine_output_norm.weight"]).view(B, L, tc.hidden_size)
+            mlp_out = rms_norm(
+                rout + shared, w[f"{mp}.combine_output_norm.weight"]
+            ).view(B, L, tc.hidden_size)
         else:
             mlp_out = F.linear(
                 F.silu(F.linear(x, w[f"{mp}.gate_proj.weight"]))
@@ -572,14 +675,22 @@ def _torch_reference_forward(cfg: ModelConfig, raw_weights: dict, input_ids_np: 
             )
             mlp_out = rms_norm(mlp_out, w[f"{mp}.post_fc2_norm.weight"])
 
-        h = (post.unsqueeze(-1) * mlp_out.float().unsqueeze(-2) + res.float()).to(h.dtype)
+        h = (post.unsqueeze(-1) * mlp_out.float().unsqueeze(-2) + res.float()).to(
+            h.dtype
+        )
 
     # HC head + final norm + fp32 lm_head
     flat = h.flatten(2).float()
     mixes = F.linear(flat, w["model.hc_head.hc_head_fn"].float()) * torch.rsqrt(
         flat.square().mean(-1, keepdim=True) + eps
     )
-    pre = torch.sigmoid(mixes * w["model.hc_head.hc_head_scale"].float() + w["model.hc_head.hc_head_base"].float()) + tc.hc_eps
+    pre = (
+        torch.sigmoid(
+            mixes * w["model.hc_head.hc_head_scale"].float()
+            + w["model.hc_head.hc_head_base"].float()
+        )
+        + tc.hc_eps
+    )
     out = (pre.unsqueeze(-1) * h.float()).sum(dim=2).to(h.dtype)
     out = rms_norm(out, w["model.norm.weight"])
     logits = F.linear(out.float(), w["lm_head.weight"].float())
@@ -597,7 +708,10 @@ def test_config_and_cache_contract():
     assert isinstance(cfg.vision_config, VisionConfig)
     assert cfg.text_config.layer_num_attention_heads(0) == 4
     assert cfg.text_config.layer_num_attention_heads(1) == 8
-    assert cfg.text_config.rope_parameters["deepseek_sparse_attention"]["rope_theta"] == 10000000.0
+    assert (
+        cfg.text_config.rope_parameters["deepseek_sparse_attention"]["rope_theta"]
+        == 10000000.0
+    )
     assert cfg.text_config.rope_parameters["sliding_attention"]["rope_theta"] == 10000.0
     assert cfg.text_config.swiglu_limit == 10.0
     assert cfg.text_config.routed_expert_hidden_size == 32
@@ -639,7 +753,9 @@ def test_pytorch_prefill_and_cached_decode_parity():
 
     # 13 tokens crossing 4-token IndexPool boundaries (groups 0, 1, 2 + partial 3),
     # sliding window=8, plus pad (60), image (58), video (59) and out-of-table (63) tokens.
-    tokens = np.array([[5, 11, 22, 60, 7, 58, 19, 63, 3, 14, 59, 27, 41]], dtype=np.int32)
+    tokens = np.array(
+        [[5, 11, 22, 60, 7, 58, 19, 63, 3, 14, 59, 27, 41]], dtype=np.int32
+    )
     ref_logits = _torch_reference_forward(cfg, raw_weights, tokens)
 
     # 1. Full 13-token prefill parity
@@ -662,7 +778,9 @@ def test_pytorch_prefill_and_cached_decode_parity():
 
     decode_vs_prefill_diff = float(np.max(np.abs(mlx_decode_np - mlx_prefill_np)))
     decode_vs_ref_diff = float(np.max(np.abs(mlx_decode_np - ref_logits)))
-    assert decode_vs_prefill_diff < 1e-4, f"Decode vs prefill diff={decode_vs_prefill_diff}"
+    assert (
+        decode_vs_prefill_diff < 1e-4
+    ), f"Decode vs prefill diff={decode_vs_prefill_diff}"
     assert decode_vs_ref_diff < 1e-4, f"Decode vs PyTorch ref diff={decode_vs_ref_diff}"
 
     # 3. Chunked prefill (5 + 4 + 4 = 13) parity
@@ -694,7 +812,9 @@ def test_verbatim_manaestras_transformers_parity():
         for mod in ("configuration_hy_v4_flash", "modeling_hy_v4_flash"):
             full = f"{pkg_name}.{mod}"
             if full not in sys.modules:
-                spec = importlib.util.spec_from_file_location(full, ref_dir / f"{mod}.py")
+                spec = importlib.util.spec_from_file_location(
+                    full, ref_dir / f"{mod}.py"
+                )
                 module = importlib.util.module_from_spec(spec)
                 sys.modules[full] = module
                 spec.loader.exec_module(module)
@@ -707,7 +827,9 @@ def test_verbatim_manaestras_transformers_parity():
             HYV4FlashTextModel,
         )
     except ImportError:
-        pytest.skip("transformers.models.hy_v4_flash not installed and HY41_REF_DIR not set")
+        pytest.skip(
+            "transformers.models.hy_v4_flash not installed and HY41_REF_DIR not set"
+        )
 
     cfg = ModelConfig.from_dict(_tiny_config_dict())
     raw_weights = _make_random_raw_weights(cfg, seed=19)
@@ -772,14 +894,38 @@ def test_verbatim_manaestras_transformers_parity():
         (".mlp.routed_expert_down_proj.weight", ".mlp.pre_expert_proj.weight"),
         (".mlp.routed_expert_up_proj.weight", ".mlp.post_expert_proj.weight"),
         (".mlp.combine_output_norm.weight", ".mlp.post_experts_norm.weight"),
-        (".self_attn.compressed_indexer.query_projection.weight", ".self_attn.indexer.wq_b.weight"),
-        (".self_attn.compressed_indexer.head_weight_projection.weight", ".self_attn.indexer.selector.weights_proj.weight"),
-        (".self_attn.compressed_indexer.token_key_projection.weight", ".self_attn.indexer.wk.weight"),
-        (".self_attn.compressed_indexer.token_key_norm.weight", ".self_attn.indexer.k_norm.weight"),
-        (".self_attn.compressed_indexer.intra_group_ape", ".self_attn.indexer.key_compressor.position_bias"),
-        (".self_attn.compressed_indexer.key_gate_projection.weight", ".self_attn.indexer.key_compressor.gate_proj.weight"),
-        (".self_attn.compressed_indexer.key_value_projection.weight", ".self_attn.indexer.key_compressor.value_proj.weight"),
-        (".self_attn.compressed_indexer.key_norm.weight", ".self_attn.indexer.key_compressor.norm.weight"),
+        (
+            ".self_attn.compressed_indexer.query_projection.weight",
+            ".self_attn.indexer.wq_b.weight",
+        ),
+        (
+            ".self_attn.compressed_indexer.head_weight_projection.weight",
+            ".self_attn.indexer.selector.weights_proj.weight",
+        ),
+        (
+            ".self_attn.compressed_indexer.token_key_projection.weight",
+            ".self_attn.indexer.wk.weight",
+        ),
+        (
+            ".self_attn.compressed_indexer.token_key_norm.weight",
+            ".self_attn.indexer.k_norm.weight",
+        ),
+        (
+            ".self_attn.compressed_indexer.intra_group_ape",
+            ".self_attn.indexer.key_compressor.position_bias",
+        ),
+        (
+            ".self_attn.compressed_indexer.key_gate_projection.weight",
+            ".self_attn.indexer.key_compressor.gate_proj.weight",
+        ),
+        (
+            ".self_attn.compressed_indexer.key_value_projection.weight",
+            ".self_attn.indexer.key_compressor.value_proj.weight",
+        ),
+        (
+            ".self_attn.compressed_indexer.key_norm.weight",
+            ".self_attn.indexer.key_compressor.norm.weight",
+        ),
         (".hc_attn_layer.hc_pre.hc_fn", ".attn_hc.fn"),
         (".hc_attn_layer.hc_pre.hc_base", ".attn_hc.base"),
         (".hc_attn_layer.hc_pre.hc_scale", ".attn_hc.scale"),
@@ -798,7 +944,9 @@ def test_verbatim_manaestras_transformers_parity():
         for src, dst in renames:
             nk = nk.replace(src, dst)
         sd[nk] = torch.from_numpy(
-            np.asarray(v.astype(mx.float32) if mx.issubdtype(v.dtype, mx.floating) else v)
+            np.asarray(
+                v.astype(mx.float32) if mx.issubdtype(v.dtype, mx.floating) else v
+            )
         )
     missing, unexpected = hf_model.load_state_dict(sd, strict=False)
     assert not unexpected, f"Unexpected keys: {unexpected}"
@@ -815,10 +963,16 @@ def test_verbatim_manaestras_transformers_parity():
     mlx_model.load_weights(list(mlx_model.sanitize(raw_weights).items()), strict=True)
     mx.eval(mlx_model.parameters())
 
-    tokens = np.array([[5, 11, 22, 60, 7, 13, 19, 63, 3, 14, 21, 27, 41]], dtype=np.int32)
-    lm_head_w = torch.from_numpy(np.asarray(raw_weights["lm_head.weight"].astype(mx.float32)))
+    tokens = np.array(
+        [[5, 11, 22, 60, 7, 13, 19, 63, 3, 14, 21, 27, 41]], dtype=np.int32
+    )
+    lm_head_w = torch.from_numpy(
+        np.asarray(raw_weights["lm_head.weight"].astype(mx.float32))
+    )
     with torch.no_grad():
-        hf_hidden = hf_model(input_ids=torch.from_numpy(tokens.astype(np.int64))).last_hidden_state
+        hf_hidden = hf_model(
+            input_ids=torch.from_numpy(tokens.astype(np.int64))
+        ).last_hidden_state
         hf_logits = torch.nn.functional.linear(hf_hidden.float(), lm_head_w).numpy()
 
     mlx_logits = np.asarray(mlx_model(mx.array(tokens)).logits.astype(mx.float32))
@@ -836,8 +990,12 @@ def test_offloaded_engram_bf16_and_q4_bit_parity(tmp_path):
     # 1. BF16: resident vs memmap vs F_NOCACHE pread -> exact bit parity (max_abs_diff == 0.0)
     bf16_dir = tmp_path / "bf16_engram"
     bf16_dir.mkdir()
-    bf16_table = mx.array(rng.standard_normal((rows, dims)).astype(np.float32)).astype(mx.bfloat16)
-    mx.save_safetensors(str(bf16_dir / "model.safetensors"), {f"{raw_key}.weight": bf16_table})
+    bf16_table = mx.array(rng.standard_normal((rows, dims)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    mx.save_safetensors(
+        str(bf16_dir / "model.safetensors"), {f"{raw_key}.weight": bf16_table}
+    )
 
     resident = nn.Embedding(rows, dims)
     resident.weight = bf16_table
@@ -852,20 +1010,45 @@ def test_offloaded_engram_bf16_and_q4_bit_parity(tmp_path):
         out_mmap = memmap_emb(indices)
         out_pread = pread_emb(indices)
         mx.eval(out_res, out_mmap, out_pread)
-        assert float(mx.max(mx.abs(out_res.astype(mx.float32) - out_mmap.astype(mx.float32))).item()) == 0.0
-        assert float(mx.max(mx.abs(out_res.astype(mx.float32) - out_pread.astype(mx.float32))).item()) == 0.0
+        assert (
+            float(
+                mx.max(
+                    mx.abs(out_res.astype(mx.float32) - out_mmap.astype(mx.float32))
+                ).item()
+            )
+            == 0.0
+        )
+        assert (
+            float(
+                mx.max(
+                    mx.abs(out_res.astype(mx.float32) - out_pread.astype(mx.float32))
+                ).item()
+            )
+            == 0.0
+        )
         # Also verify contiguous slice read on pread backend
         slice_mmap = memmap_emb._read_rows(slice(5, 25))["weight"]
         slice_pread = pread_emb._read_rows(slice(5, 25))["weight"]
         mx.eval(slice_mmap, slice_pread)
-        assert float(mx.max(mx.abs(slice_mmap.astype(mx.float32) - slice_pread.astype(mx.float32))).item()) == 0.0
+        assert (
+            float(
+                mx.max(
+                    mx.abs(
+                        slice_mmap.astype(mx.float32) - slice_pread.astype(mx.float32)
+                    )
+                ).item()
+            )
+            == 0.0
+        )
     finally:
         pread_emb.close()
 
     # 2. Q4@32 affine: resident QuantizedEngramEmbedding vs memmap vs F_NOCACHE pread -> exact bit parity
     q4_dir = tmp_path / "q4_engram"
     q4_dir.mkdir()
-    q_weight, q_scales, q_biases = mx.quantize(bf16_table, group_size=32, bits=4, mode="affine")
+    q_weight, q_scales, q_biases = mx.quantize(
+        bf16_table, group_size=32, bits=4, mode="affine"
+    )
     mx.eval(q_weight, q_scales, q_biases)
     mx.save_safetensors(
         str(q4_dir / "model-00001-of-00001.safetensors"),
@@ -906,8 +1089,24 @@ def test_offloaded_engram_bf16_and_q4_bit_parity(tmp_path):
         q_out_mmap = q_mmap(indices)
         q_out_pread = q_pread(indices)
         mx.eval(q_out_res, q_out_mmap, q_out_pread)
-        assert float(mx.max(mx.abs(q_out_res.astype(mx.float32) - q_out_mmap.astype(mx.float32))).item()) == 0.0
-        assert float(mx.max(mx.abs(q_out_res.astype(mx.float32) - q_out_pread.astype(mx.float32))).item()) == 0.0
+        assert (
+            float(
+                mx.max(
+                    mx.abs(q_out_res.astype(mx.float32) - q_out_mmap.astype(mx.float32))
+                ).item()
+            )
+            == 0.0
+        )
+        assert (
+            float(
+                mx.max(
+                    mx.abs(
+                        q_out_res.astype(mx.float32) - q_out_pread.astype(mx.float32)
+                    )
+                ).item()
+            )
+            == 0.0
+        )
     finally:
         q_pread.close()
 
@@ -936,7 +1135,9 @@ def test_sanitize_idempotency_and_smt_mixed_precision_load(tmp_path):
     for k in once:
         assert once[k].shape == twice[k].shape
 
-    # 2. Build a mixed-precision smt-style quantized checkpoint on disk:
+    # 2. Build a mixed-precision smt-style quantized checkpoint on disk with exact
+    #    bare rank-3 expert keys (NO `.weight` suffix on `experts.gate_up_proj` /
+    #    `experts.down_proj`, matching Swift `smt quantize --verify` output):
     #    - experts.gate_up_proj -> mxfp4 (group_size=32, bits=4)
     #    - experts.down_proj -> affine Q8 (group_size=32, bits=8)
     #    - kv_b_proj -> affine Q4 (group_size=32, bits=4)
@@ -946,39 +1147,53 @@ def test_sanitize_idempotency_and_smt_mixed_precision_load(tmp_path):
     quant_cfg = {"group_size": 32, "bits": 4, "mode": "affine"}
     for k, v in raw.items():
         if k.endswith(".experts.gate_up_proj"):
-            qw, qs = mx.quantize(v.astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4")
-            ckpt_weights[f"{k}.weight"] = qw
+            qw, qs = mx.quantize(
+                v.astype(mx.bfloat16), group_size=32, bits=4, mode="mxfp4"
+            )
+            ckpt_weights[k] = qw
             ckpt_weights[f"{k}.scales"] = qs
             quant_cfg[k] = {"group_size": 32, "bits": 4, "mode": "mxfp4"}
         elif k.endswith(".experts.down_proj"):
-            qw, qs, qb = mx.quantize(v.astype(mx.bfloat16), group_size=32, bits=8, mode="affine")
-            ckpt_weights[f"{k}.weight"] = qw
+            qw, qs, qb = mx.quantize(
+                v.astype(mx.bfloat16), group_size=32, bits=8, mode="affine"
+            )
+            ckpt_weights[k] = qw
             ckpt_weights[f"{k}.scales"] = qs
             ckpt_weights[f"{k}.biases"] = qb
             quant_cfg[k] = {"group_size": 32, "bits": 8, "mode": "affine"}
         elif k.endswith(".self_attn.kv_b_proj.weight"):
             stem = k[: -len(".weight")]
-            qw, qs, qb = mx.quantize(v.astype(mx.bfloat16), group_size=32, bits=4, mode="affine")
+            qw, qs, qb = mx.quantize(
+                v.astype(mx.bfloat16), group_size=32, bits=4, mode="affine"
+            )
             ckpt_weights[f"{stem}.weight"] = qw
             ckpt_weights[f"{stem}.scales"] = qs
             ckpt_weights[f"{stem}.biases"] = qb
             quant_cfg[stem] = {"group_size": 32, "bits": 4, "mode": "affine"}
         elif k.endswith(".engram_layer.multi_head_embedding.embedding.weight"):
             stem = k[: -len(".weight")]
-            qw, qs, qb = mx.quantize(v.astype(mx.bfloat16), group_size=32, bits=4, mode="affine")
+            qw, qs, qb = mx.quantize(
+                v.astype(mx.bfloat16), group_size=32, bits=4, mode="affine"
+            )
             ckpt_weights[f"{stem}.weight"] = qw
             ckpt_weights[f"{stem}.scales"] = qs
             ckpt_weights[f"{stem}.biases"] = qb
             quant_cfg[stem] = {"group_size": 32, "bits": 4, "mode": "affine"}
-        elif k.endswith(".self_attn.o_proj.weight") or k.endswith(".self_attn.q_b_proj.weight"):
+        elif k.endswith(".self_attn.o_proj.weight") or k.endswith(
+            ".self_attn.q_b_proj.weight"
+        ):
             stem = k[: -len(".weight")]
-            qw, qs, qb = mx.quantize(v.astype(mx.bfloat16), group_size=32, bits=4, mode="affine")
+            qw, qs, qb = mx.quantize(
+                v.astype(mx.bfloat16), group_size=32, bits=4, mode="affine"
+            )
             ckpt_weights[f"{stem}.weight"] = qw
             ckpt_weights[f"{stem}.scales"] = qs
             ckpt_weights[f"{stem}.biases"] = qb
             quant_cfg[stem] = {"group_size": 32, "bits": 4, "mode": "affine"}
         else:
-            ckpt_weights[k] = v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v
+            ckpt_weights[k] = (
+                v.astype(mx.bfloat16) if mx.issubdtype(v.dtype, mx.floating) else v
+            )
 
     ckpt_dir = tmp_path / "smt_mixed_ckpt"
     ckpt_dir.mkdir()
@@ -996,6 +1211,9 @@ def test_sanitize_idempotency_and_smt_mixed_precision_load(tmp_path):
     assert loaded.layers[1].mlp.switch_mlp.gate_up_proj.mode == "mxfp4"
     assert loaded.layers[1].mlp.switch_mlp.down_proj.mode == "affine"
     assert loaded.layers[1].mlp.switch_mlp.down_proj.bits == 8
+    # Verify embed_q and unembed_out stayed quantized (no BF16 residency fallback)
+    assert isinstance(loaded.layers[0].self_attn.embed_q, QuantizedMultiLinear)
+    assert isinstance(loaded.layers[0].self_attn.unembed_out, QuantizedMultiLinear)
 
     # Prefill + decode must produce finite logits with zero NaNs/Infs
     ids = mx.array([[3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 43]], dtype=mx.int32)
@@ -1083,3 +1301,575 @@ def test_hy4_tool_parser_and_registry():
     second = result.calls[1]["function"]
     assert second["name"] == "get_status"
     assert json.loads(second["arguments"]) == {}
+
+
+def test_apc_clone_and_disk_roundtrip_preserves_engram_and_partial_group(tmp_path):
+    """Exact APC clone and disk round-trip must preserve EngramHistoryCache and partial 4-token group state."""
+    for swa_pattern in ([0, 1, 1, 0], [1, 0, 1, 0]):
+        cfg_dict = _tiny_config_dict()
+        cfg_dict["text_config"]["swa_pattern"] = swa_pattern
+        cfg_dict["text_config"]["layer_types"] = [
+            "sliding_attention" if flag else "deepseek_sparse_attention"
+            for flag in swa_pattern
+        ]
+        cfg = ModelConfig.from_dict(cfg_dict)
+        raw = _make_random_raw_weights(cfg, seed=19)
+        model = Model(cfg)
+        model.load_weights(list(model.sanitize(raw).items()), strict=True)
+        mx.eval(model.parameters())
+
+        prefix_tokens = [
+            1,
+            8,
+            15,
+            22,
+            29,
+            36,
+            43,
+        ]  # 7 tokens -> 1 complete group + 3-token tail
+        next_token = [50]
+
+        # Uninterrupted reference: prefill 7 -> decode 1
+        ref_cache = model.make_cache()
+        model(mx.array([prefix_tokens], dtype=mx.int32), cache=ref_cache)
+
+        # Clone via real APC clone entry point
+        cloned_cache = apc._clone_prompt_cache_for_apc(ref_cache)
+        assert cloned_cache is not None
+
+        # Disk round-trip via real APC DiskBlockStore exact cache serializer
+        store = apc.DiskBlockStore(
+            tmp_path / f"apc_{''.join(map(str, swa_pattern))}", namespace="hy41"
+        )
+        try:
+            assert store.save_exact_cache(
+                12345, prefix_tokens, 0, ref_cache, synchronous=True
+            )
+            loaded = store.load_exact_cache(12345)
+            assert loaded is not None
+            loaded_tokens, loaded_extra, disk_cache = loaded
+            assert list(loaded_tokens) == prefix_tokens
+            assert loaded_extra == 0
+        finally:
+            store.close()
+
+        # Now decode token 50 on all three caches and compare logits
+        ref_next = model(mx.array([next_token], dtype=mx.int32), cache=ref_cache).logits
+        clone_next = model(
+            mx.array([next_token], dtype=mx.int32), cache=cloned_cache
+        ).logits
+        disk_next = model(
+            mx.array([next_token], dtype=mx.int32), cache=disk_cache
+        ).logits
+        mx.eval(ref_next, clone_next, disk_next)
+
+        clone_diff = float(
+            mx.max(
+                mx.abs(clone_next.astype(mx.float32) - ref_next.astype(mx.float32))
+            ).item()
+        )
+        disk_diff = float(
+            mx.max(
+                mx.abs(disk_next.astype(mx.float32) - ref_next.astype(mx.float32))
+            ).item()
+        )
+        assert clone_diff == 0.0, f"APC clone drift={clone_diff} for swa={swa_pattern}"
+        assert disk_diff == 0.0, f"APC disk drift={disk_diff} for swa={swa_pattern}"
+
+
+@pytest.mark.parametrize(
+    "mode,bits,group_size,qk_nope,kv_rank",
+    [
+        ("affine", 4, 32, 32, 32),
+        ("affine", 4, 64, 192, 512),
+        ("affine", 4, 128, 192, 512),
+        ("mxfp4", 4, 32, 192, 512),
+    ],
+)
+def test_quantized_mla_kv_b_proj_exact_fidelity_no_requant(
+    tmp_path, mode, bits, group_size, qk_nope, kv_rank
+):
+    """Quantized kv_b_proj must split along axis 0 without dequantize/transpose/requantize or BF16 fallback."""
+    cfg_dict = _tiny_config_dict(skip_vision=True)
+    tc = cfg_dict["text_config"]
+    tc["num_hidden_layers"] = 1
+    tc["swa_pattern"] = [0]
+    tc["layer_types"] = ["deepseek_sparse_attention"]
+    tc["mlp_layer_types"] = ["dense"]
+    tc["engram_layer_ids"] = None
+    tc["engram_layer_head_vocab_sizes"] = None
+    tc["num_attention_heads"] = 4
+    tc["num_key_value_heads"] = 4
+    tc["qk_nope_head_dim"] = qk_nope
+    tc["kv_lora_rank"] = kv_rank
+    tc["v_head_dim"] = 64
+
+    cfg = ModelConfig.from_dict(cfg_dict)
+    raw = _make_random_raw_weights(cfg, seed=31)
+    kv_key = "model.layers.0.self_attn.kv_b_proj.weight"
+    kv_src = raw[kv_key].astype(mx.bfloat16) if mode.startswith("mxfp") else raw[kv_key]
+    parts = mx.quantize(kv_src, group_size=group_size, bits=bits, mode=mode)
+    qw, qs = parts[0], parts[1]
+    qb = parts[2] if len(parts) > 2 else None
+    mx.eval(qw, qs)
+    if qb is not None:
+        mx.eval(qb)
+
+    # Single reference dequantization of original kv_b_proj
+    deq_dtype = mx.bfloat16 if mode.startswith("mxfp") else mx.float32
+    kv_ref_deq = mx.dequantize(
+        qw, qs, qb, group_size=group_size, bits=bits, mode=mode, dtype=deq_dtype
+    ).reshape(4, qk_nope + 64, kv_rank)
+    wk_ref = kv_ref_deq[:, :qk_nope, :]
+    wv_ref = kv_ref_deq[:, qk_nope:, :]
+
+    # Save checkpoint with quantized kv_b_proj and load via load_model
+    ckpt_weights = dict(raw)
+    ckpt_weights[kv_key] = qw
+    ckpt_weights["model.layers.0.self_attn.kv_b_proj.scales"] = qs
+    if qb is not None:
+        ckpt_weights["model.layers.0.self_attn.kv_b_proj.biases"] = qb
+
+    ckpt_dir = tmp_path / f"mla_{mode}_{bits}_g{group_size}"
+    ckpt_dir.mkdir()
+    full_cfg = dict(cfg_dict)
+    full_cfg["quantization"] = {
+        "group_size": group_size,
+        "bits": bits,
+        "mode": mode,
+        "model.layers.0.self_attn.kv_b_proj": {
+            "group_size": group_size,
+            "bits": bits,
+            "mode": mode,
+        },
+    }
+    (ckpt_dir / "config.json").write_text(json.dumps(full_cfg))
+    mx.save_safetensors(str(ckpt_dir / "model.safetensors"), ckpt_weights)
+
+    loaded = load_model(ckpt_dir, strict=True)
+    attn: HyV4FlashAttention = loaded.layers[0].self_attn
+    assert isinstance(attn.embed_q, QuantizedMultiLinear)
+    assert isinstance(attn.unembed_out, QuantizedMultiLinear)
+    assert attn.embed_q.group_size == group_size
+    assert attn.embed_q.bits == bits
+    assert attn.embed_q.mode == mode
+
+    # 1. Zero weight dequantization drift (exact bit-for-bit preservation, zero re-quantization!)
+    wk_loaded = mx.dequantize(
+        attn.embed_q.weight,
+        attn.embed_q.scales,
+        attn.embed_q.biases,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        dtype=deq_dtype,
+    )
+    wv_loaded = mx.dequantize(
+        attn.unembed_out.weight,
+        attn.unembed_out.scales,
+        attn.unembed_out.biases,
+        group_size=group_size,
+        bits=bits,
+        mode=mode,
+        dtype=deq_dtype,
+    )
+    mx.eval(wk_loaded, wv_loaded, wk_ref, wv_ref)
+    assert float(mx.max(mx.abs(wk_loaded - wk_ref)).item()) == 0.0
+    assert float(mx.max(mx.abs(wv_loaded - wv_ref)).item()) == 0.0
+
+    # 2. Exact operator parity for BOTH prefill (transpose=True) and absorbed decode (transpose=False)
+    rng = np.random.default_rng(77)
+    kv_lat = mx.array(
+        rng.standard_normal((1, 1, 5, kv_rank)).astype(np.float32) * 0.1
+    ).astype(deq_dtype)
+    q_nope = mx.array(
+        rng.standard_normal((1, 4, 1, qk_nope)).astype(np.float32) * 0.1
+    ).astype(deq_dtype)
+
+    k_got = attn.embed_q(kv_lat, transpose=True)
+    k_exp = kv_lat @ wk_ref.swapaxes(-1, -2)
+    v_got = attn.unembed_out(kv_lat, transpose=True)
+    v_exp = kv_lat @ wv_ref.swapaxes(-1, -2)
+    qa_got = attn.embed_q(q_nope, transpose=False)
+    qa_exp = q_nope @ wk_ref
+    out_lat = mx.array(
+        rng.standard_normal((1, 4, 1, kv_rank)).astype(np.float32) * 0.1
+    ).astype(deq_dtype)
+    uo_got = attn.unembed_out(out_lat, transpose=True)
+    uo_exp = out_lat @ wv_ref.swapaxes(-1, -2)
+    mx.eval(k_got, k_exp, v_got, v_exp, qa_got, qa_exp, uo_got, uo_exp)
+
+    tol = 1e-5
+    for name, got, exp in (
+        ("prefill_k", k_got, k_exp),
+        ("prefill_v", v_got, v_exp),
+        ("decode_embed_q", qa_got, qa_exp),
+        ("decode_unembed_out", uo_got, uo_exp),
+    ):
+        diff = float(
+            mx.max(mx.abs(got.astype(mx.float32) - exp.astype(mx.float32))).item()
+        )
+        assert diff < tol, f"{mode} g={group_size} {name} diff={diff}"
+
+
+def test_offloaded_engram_lifecycle_fcntl_error_close_reuse_bounds_and_threads(
+    tmp_path, monkeypatch
+):
+    rng = np.random.default_rng(101)
+    rows, dims = 32, 16
+    prefix = "language_model.model.layers.1.engram_layer.multi_head_embedding.embedding"
+    raw_key = "model.layers.1.engram_layer.multi_head_embedding.embedding"
+
+    engram_dir = tmp_path / "engram_lifecycle"
+    engram_dir.mkdir()
+    table = mx.array(rng.standard_normal((rows, dims)).astype(np.float32)).astype(
+        mx.bfloat16
+    )
+    mx.save_safetensors(
+        str(engram_dir / "model.safetensors"), {f"{raw_key}.weight": table}
+    )
+
+    resident = nn.Embedding(rows, dims)
+    resident.weight = table
+
+    # (i-a) Injected OSError from fcntl.fcntl must raise AND close the opened fd (no leak).
+    opened_fds = []
+    real_open = os.open
+
+    def tracking_open(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_fds.append(fd)
+        return fd
+
+    def failing_fcntl(fd, cmd, arg=0):
+        raise OSError(errno.ENOTSUP, "F_NOCACHE unsupported")
+
+    monkeypatch.setattr(os, "open", tracking_open)
+    monkeypatch.setattr(fcntl, "fcntl", failing_fcntl)
+    with pytest.raises(OSError, match="F_NOCACHE unsupported"):
+        HYV4FlashOffloadedEngramEmbedding(
+            engram_dir, prefix, resident, use_pread_nocache=True
+        )
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(opened_fds[0])
+    assert exc_info.value.errno == errno.EBADF
+
+    # (i-b) Unavailable fcntl.F_NOCACHE attribute must raise OSError AND close fd.
+    opened_fds.clear()
+    monkeypatch.setattr(fcntl, "F_NOCACHE", None, raising=False)
+    with pytest.raises(OSError, match="F_NOCACHE is unavailable"):
+        HYV4FlashOffloadedEngramEmbedding(
+            engram_dir, prefix, resident, use_pread_nocache=True
+        )
+    assert len(opened_fds) == 1
+    with pytest.raises(OSError) as exc_info:
+        os.fstat(opened_fds[0])
+    assert exc_info.value.errno == errno.EBADF
+    monkeypatch.undo()
+
+    # (ii) close() followed by opening another sentinel file reusing the fd must raise RuntimeError.
+    emb = HYV4FlashOffloadedEngramEmbedding(
+        engram_dir, prefix, resident, use_pread_nocache=True
+    )
+    old_fd = next(iter(emb._fds.values()))
+    emb.close()
+    assert emb._pread_entries == {}
+    assert emb._fds == {}
+
+    sentinel = tmp_path / "sentinel.bin"
+    sentinel.write_bytes(b"SECRET_SENTINEL_" * 512)
+    reused_fd = os.open(str(sentinel), os.O_RDONLY)
+    try:
+        assert reused_fd == old_fd  # OS reused the closed descriptor number
+        with pytest.raises(RuntimeError, match="closed"):
+            emb(mx.array([[0, 1]], dtype=mx.int64))
+    finally:
+        os.close(reused_fd)
+
+    # (iii) Out-of-bounds row indices (-1 and num_rows) must raise IndexError on both backends.
+    for use_pread in (True, False):
+        bounded = HYV4FlashOffloadedEngramEmbedding(
+            engram_dir, prefix, resident, use_pread_nocache=use_pread
+        )
+        try:
+            with pytest.raises(IndexError):
+                bounded(mx.array([[-1]], dtype=mx.int64))
+            with pytest.raises(IndexError):
+                bounded(mx.array([[rows]], dtype=mx.int64))
+        finally:
+            bounded.close()
+
+    # (iv) Concurrent multi-threaded reads racing with close() must never leak EBADF or corrupt data.
+    concurrent = HYV4FlashOffloadedEngramEmbedding(
+        engram_dir, prefix, resident, use_pread_nocache=True
+    )
+    ref_idx = mx.array([[0, 5, 17, 31]], dtype=mx.int64)
+    expected = resident(ref_idx)
+    mx.eval(expected)
+
+    errors = []
+    started = threading.Barrier(5)
+
+    def reader():
+        try:
+            started.wait()
+            for _ in range(40):
+                try:
+                    got = concurrent(ref_idx)
+                    mx.eval(got)
+                    if not bool(mx.array_equal(got, expected).item()):
+                        errors.append(
+                            AssertionError("Corrupt bytes during concurrent read")
+                        )
+                        return
+                except RuntimeError:
+                    return
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=reader) for _ in range(4)]
+    for t in threads:
+        t.start()
+    started.wait()
+    concurrent.close()
+    for t in threads:
+        t.join(timeout=10.0)
+        assert not t.is_alive()
+    assert errors == [], f"Concurrent read/close errors: {errors}"
+
+
+def test_padded_inputs_and_rejected_masks():
+    """Left/right padded inputs must match unpadded logits; unsupported masks/packed positions must raise ValueError."""
+    cfg = ModelConfig.from_dict(_tiny_config_dict())
+    raw = _make_random_raw_weights(cfg, seed=19)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    pad = cfg.text_config.engram_pad_id
+
+    # 1. Exact seed-19 repro: [1,8,15,22,29] vs [pad,pad,1,8,15,22,29]
+    unpadded_ids = mx.array([[1, 8, 15, 22, 29]], dtype=mx.int32)
+    padded_ids = mx.array([[pad, pad, 1, 8, 15, 22, 29]], dtype=mx.int32)
+    attn_mask = mx.array([[0, 0, 1, 1, 1, 1, 1]], dtype=mx.int32)
+    pos_ids = mx.array([[0, 0, 0, 1, 2, 3, 4]], dtype=mx.int32)
+
+    ref_logits = model(unpadded_ids).logits
+    pad_logits_explicit = model(
+        padded_ids, attention_mask=attn_mask, position_ids=pos_ids
+    ).logits
+    pad_logits_mask_kw = model(padded_ids, mask=attn_mask, position_ids=pos_ids).logits
+    pad_logits_auto_pos = model(padded_ids, attention_mask=attn_mask).logits
+    mx.eval(ref_logits, pad_logits_explicit, pad_logits_mask_kw, pad_logits_auto_pos)
+
+    for label, got in (
+        ("explicit_pos", pad_logits_explicit[:, 2:, :]),
+        ("mask_kw", pad_logits_mask_kw[:, 2:, :]),
+        ("auto_pos", pad_logits_auto_pos[:, 2:, :]),
+    ):
+        diff = float(
+            mx.max(
+                mx.abs(got.astype(mx.float32) - ref_logits.astype(mx.float32))
+            ).item()
+        )
+        assert diff < 1e-4, f"Left-padded {label} max_abs_diff={diff}"
+
+    # Also verify non-pad token IDs at masked positions do not leak into Engram or attention
+    dirty_padded_ids = mx.array([[41, 42, 1, 8, 15, 22, 29]], dtype=mx.int32)
+    dirty_logits = model(
+        dirty_padded_ids, attention_mask=attn_mask, position_ids=pos_ids
+    ).logits
+    mx.eval(dirty_logits)
+    dirty_diff = float(
+        mx.max(
+            mx.abs(
+                dirty_logits[:, 2:, :].astype(mx.float32)
+                - ref_logits.astype(mx.float32)
+            )
+        ).item()
+    )
+    assert dirty_diff < 1e-4, f"Dirty left-pad max_abs_diff={dirty_diff}"
+
+    # 2. Longer sequence crossing index_topk=8 and sliding_window=8 (11 valid + 2 left pads = 13)
+    long_tokens = [1, 8, 15, 22, 29, 36, 43, 5, 12, 19, 26]
+    long_unpadded = mx.array([long_tokens], dtype=mx.int32)
+    long_padded = mx.array([[pad, pad, *long_tokens]], dtype=mx.int32)
+    long_mask = mx.array([[0, 0] + [1] * len(long_tokens)], dtype=mx.int32)
+    long_ref = model(long_unpadded).logits
+    long_got = model(long_padded, attention_mask=long_mask).logits
+    mx.eval(long_ref, long_got)
+    long_diff = float(
+        mx.max(
+            mx.abs(long_got[:, 2:, :].astype(mx.float32) - long_ref.astype(mx.float32))
+        ).item()
+    )
+    assert long_diff < 1e-4, f"Long left-padded (indexer+SWA) diff={long_diff}"
+
+    # Cached left-padded prefill (9 valid + 2 left pads) + 2 decode steps crossing index_topk=8
+    pad_cache = model.make_cache()
+    pre_out = model(
+        long_padded[:, :11], attention_mask=long_mask[:, :11], cache=pad_cache
+    ).logits
+    dec1 = model(
+        long_padded[:, 11:12], attention_mask=long_mask[:, :12], cache=pad_cache
+    ).logits
+    dec2 = model(
+        long_padded[:, 12:13], attention_mask=long_mask[:, :13], cache=pad_cache
+    ).logits
+    cached_pad = mx.concatenate([pre_out[:, 2:, :], dec1, dec2], axis=1)
+    mx.eval(cached_pad)
+    cached_pad_diff = float(
+        mx.max(
+            mx.abs(cached_pad.astype(mx.float32) - long_ref.astype(mx.float32))
+        ).item()
+    )
+    assert cached_pad_diff < 1e-4, f"Cached left-padded decode diff={cached_pad_diff}"
+
+    # 3. Right padding [1, 8, 15, 22, 29, pad, pad]
+    rpad_ids = mx.array([[1, 8, 15, 22, 29, pad, pad]], dtype=mx.int32)
+    rpad_mask = mx.array([[1, 1, 1, 1, 1, 0, 0]], dtype=mx.int32)
+    rpad_logits = model(rpad_ids, attention_mask=rpad_mask).logits
+    mx.eval(rpad_logits)
+    rpad_diff = float(
+        mx.max(
+            mx.abs(
+                rpad_logits[:, :5, :].astype(mx.float32) - ref_logits.astype(mx.float32)
+            )
+        ).item()
+    )
+    assert rpad_diff < 1e-4, f"Right-padded diff={rpad_diff}"
+
+    # 4. Unsupported / ambiguous masks and packed position_ids must fail closed without mutating cache.
+    fresh_cache = model.make_cache()
+    with pytest.raises(ValueError, match="2D"):
+        model(unpadded_ids, attention_mask=mx.ones((1, 1, 5, 5)), cache=fresh_cache)
+    with pytest.raises(ValueError, match="binary"):
+        model(
+            unpadded_ids,
+            attention_mask=mx.array([[1, 1, 2, 2, 2]], dtype=mx.int32),
+            cache=fresh_cache,
+        )
+    with pytest.raises(ValueError, match="interior-padded"):
+        model(
+            unpadded_ids,
+            attention_mask=mx.array([[1, 1, 0, 1, 1]], dtype=mx.int32),
+            cache=fresh_cache,
+        )
+    with pytest.raises(ValueError, match="Packed multi-document"):
+        model(
+            unpadded_ids,
+            attention_mask=mx.ones((1, 5), dtype=mx.int32),
+            position_ids=mx.array([[0, 1, 2, 0, 1]], dtype=mx.int32),
+            cache=fresh_cache,
+        )
+    with pytest.raises(ValueError, match="length"):
+        model(
+            unpadded_ids,
+            attention_mask=mx.ones((1, 4), dtype=mx.int32),
+            cache=fresh_cache,
+        )
+    for c in fresh_cache:
+        assert c.size() == 0
+
+
+def test_embedding_only_call_rejects_without_mutating_cache():
+    """Passing inputs_embeds without input_ids when Engram is active must raise ValueError before touching cache."""
+    cfg = ModelConfig.from_dict(_tiny_config_dict())
+    raw = _make_random_raw_weights(cfg, seed=19)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    ids = mx.array([[1, 8, 15, 22]], dtype=mx.int32)
+    embeds = model.get_input_embeddings(ids).inputs_embeds
+    mx.eval(embeds)
+
+    cache = model.make_cache()
+    with pytest.raises(ValueError, match="Engram layers require"):
+        model(inputs_embeds=embeds, cache=cache)
+    # Every cache component must remain completely untouched (offset == 0).
+    assert cache[0][0].offset == 0
+    assert cache[0][1].offset == 0
+    assert cache[0].engram_history.offset == 0
+    assert cache[1].offset == 0
+    assert cache[2].offset == 0
+    assert cache[3][0].offset == 0
+
+    # Passing both input_ids and inputs_embeds works and matches input_ids-only
+    out_ids = model(ids).logits
+    out_both = model(ids, inputs_embeds=embeds).logits
+    mx.eval(out_ids, out_both)
+    assert float(mx.max(mx.abs(out_ids - out_both)).item()) == 0.0
+
+    # When Engram is disabled, inputs_embeds alone is allowed
+    cfg_no_engram = _tiny_config_dict()
+    cfg_no_engram["text_config"]["engram_layer_ids"] = None
+    cfg_no_engram["text_config"]["engram_layer_head_vocab_sizes"] = None
+    model_no_engram = Model(ModelConfig.from_dict(cfg_no_engram))
+    out_emb = model_no_engram(inputs_embeds=embeds).logits
+    mx.eval(out_emb)
+    assert out_emb.shape == (1, 4, 64)
+
+
+def test_hy4_tool_parser_rejects_malformed_and_guards_literal_eval():
+    """Malformed HY4 tool calls must emit parse errors instead of silent {}; non-JSON literals must not crash json.dumps."""
+    parser = load_tool_module("hy4")
+
+    malformed_cases = [
+        # Truncated arg_key without arg_value
+        "<tool_calls:opensource><tool_call:opensource>get_weather"
+        "<arg_key:opensource>date</arg_key:opensource></tool_call:opensource></tool_calls:opensource>",
+        # Duplicate keys
+        "<tool_calls:opensource><tool_call:opensource>get_weather"
+        "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource>"
+        "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Lyon</arg_value:opensource>"
+        "</tool_call:opensource></tool_calls:opensource>",
+        # Trailing unmatched arg_key after valid arg
+        "<tool_calls:opensource><tool_call:opensource>get_weather"
+        "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris</arg_value:opensource>"
+        "<arg_key:opensource>days</arg_key:opensource></tool_call:opensource></tool_calls:opensource>",
+        # Missing </arg_value:opensource> causing tag spillover
+        "<tool_calls:opensource><tool_call:opensource>get_weather"
+        "<arg_key:opensource>city</arg_key:opensource><arg_value:opensource>Paris"
+        "<arg_key:opensource>days</arg_key:opensource><arg_value:opensource>3</arg_value:opensource>"
+        "</tool_call:opensource></tool_calls:opensource>",
+        # Stray arg_value with no arg_key
+        "<tool_calls:opensource><tool_call:opensource>get_weather"
+        "<arg_value:opensource>Paris</arg_value:opensource></tool_call:opensource></tool_calls:opensource>",
+        # Unclosed tool_call tag
+        "<tool_calls:opensource><tool_call:opensource>get_weather</tool_calls:opensource>",
+        # Valid call followed by unclosed second tool_call tag
+        "<tool_calls:opensource><tool_call:opensource>ok</tool_call:opensource>"
+        "<tool_call:opensource>broken</tool_calls:opensource>",
+    ]
+    for payload in malformed_cases:
+        res = process_tool_calls(payload, parser, None)
+        assert (
+            res.calls == []
+        ), f"Expected no valid calls for malformed payload: {payload!r}"
+        assert (
+            len(res.errors) >= 1
+        ), f"Expected parse error for malformed payload: {payload!r}"
+
+    # Non-JSON Python literals ({1, 2}, (1, 2), 1+2j, {1: 'a'}) must fall back cleanly to strings
+    non_json_payload = (
+        "<tool_calls:opensource><tool_call:opensource>inspect_literals"
+        "<arg_key:opensource>set_val</arg_key:opensource><arg_value:opensource>{1, 2}</arg_value:opensource>"
+        "<arg_key:opensource>tuple_val</arg_key:opensource><arg_value:opensource>(1, 2)</arg_value:opensource>"
+        "<arg_key:opensource>complex_val</arg_key:opensource><arg_value:opensource>1+2j</arg_value:opensource>"
+        "<arg_key:opensource>intkey_dict</arg_key:opensource><arg_value:opensource>{1: 'a'}</arg_value:opensource>"
+        "<arg_key:opensource>py_dict</arg_key:opensource><arg_value:opensource>{'k': [1, True, None]}</arg_value:opensource>"
+        "</tool_call:opensource></tool_calls:opensource>"
+    )
+    res = process_tool_calls(non_json_payload, parser, None)
+    assert res.errors == []
+    assert len(res.calls) == 1
+    parsed_args = json.loads(res.calls[0]["function"]["arguments"])
+    assert parsed_args == {
+        "set_val": "{1, 2}",
+        "tuple_val": "(1, 2)",
+        "complex_val": "1+2j",
+        "intkey_dict": "{1: 'a'}",
+        "py_dict": {"k": [1, True, None]},
+    }

@@ -2868,6 +2868,7 @@ def sample(name, length=0):
         "HyV4FlashSparseCache": lambda: HyV4FlashSparseCache(
             sample("HyV4KVCache", length),
             sample("CompressedIndexerCache", length),
+            engram_history=sample("EngramHistoryCache", length),
         ),
         "LatentCache": LatentCache,
         "PoolingCache": lambda: C.PoolingCache(2),

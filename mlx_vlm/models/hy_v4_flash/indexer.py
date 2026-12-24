@@ -1,7 +1,8 @@
-from typing import Optional, Tuple, Union
+from typing import Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from .cache import CompressedIndexerCache
 from .config import TextConfig
@@ -241,7 +242,14 @@ class HYV4FlashCompressedIndexer(nn.Module):
 
         return all_compressed, prev_offset
 
-    def __call__(
+    @staticmethod
+    def _contiguous_span(valid_row: np.ndarray) -> Tuple[int, int]:
+        nz = np.flatnonzero(valid_row)
+        if nz.size == 0:
+            return 0, 0
+        return int(nz[0]), int(nz[-1]) + 1
+
+    def _run_unpadded(
         self,
         hidden_states: mx.array,
         q_resid: mx.array,
@@ -249,13 +257,6 @@ class HYV4FlashCompressedIndexer(nn.Module):
         sin_half: mx.array,
         cache: Optional[CompressedIndexerCache] = None,
     ) -> Optional[Tuple[str, mx.array]]:
-        """Update compressed key cache and return sparse selection when `total_kv_len > index_topk`.
-
-        Returns:
-            - `None` when every query's causal history fits inside `index_topk`.
-            - `("indices", idx)` of shape `[B, 1, K_sel]` for single-token decode (`L == 1`).
-            - `("mask", sparse_mask)` of shape `[B, 1, L, total_kv_len]` (bool) for `L > 1`.
-        """
         batch_size, seq_len, _ = hidden_states.shape
         token_keys = self.token_key_norm(self.token_key_projection(hidden_states))
         k_groups, prev_offset = self._update_compressed_keys(
@@ -312,9 +313,9 @@ class HYV4FlashCompressedIndexer(nn.Module):
             k_sel = min(prior_group_budget, own_group_val)
             valid_scores = masked_scores[:, 0, :own_group_val]  # [B, own_group_val]
             if k_sel < own_group_val:
-                top_groups = mx.argpartition(
-                    -valid_scores, kth=k_sel - 1, axis=-1
-                )[:, :k_sel]
+                top_groups = mx.argpartition(-valid_scores, kth=k_sel - 1, axis=-1)[
+                    :, :k_sel
+                ]
             else:
                 top_groups = mx.broadcast_to(
                     mx.arange(own_group_val, dtype=mx.int32)[None, :],
@@ -333,9 +334,9 @@ class HYV4FlashCompressedIndexer(nn.Module):
         if prior_group_budget > 0 and num_groups > 0:
             k_sel = min(prior_group_budget, num_groups)
             if k_sel < num_groups:
-                top_groups = mx.argpartition(
-                    -masked_scores, kth=k_sel - 1, axis=-1
-                )[..., :k_sel]
+                top_groups = mx.argpartition(-masked_scores, kth=k_sel - 1, axis=-1)[
+                    ..., :k_sel
+                ]
             else:
                 top_groups = mx.broadcast_to(
                     mx.arange(num_groups, dtype=mx.int32)[None, None, :],
@@ -345,7 +346,8 @@ class HYV4FlashCompressedIndexer(nn.Module):
             top_scores = mx.take_along_axis(masked_scores, top_groups, axis=-1)
             valid_sel = top_scores > neg_inf
             prior_tokens = (
-                top_groups[..., None].astype(mx.int32) * g + offsets[None, None, None, :]
+                top_groups[..., None].astype(mx.int32) * g
+                + offsets[None, None, None, :]
             )
             valid_tok = mx.broadcast_to(valid_sel[..., None], prior_tokens.shape)
             safe_tokens = mx.where(
@@ -362,12 +364,128 @@ class HYV4FlashCompressedIndexer(nn.Module):
             )
             sparse_mask = sparse_mask[..., :total_kv_len] | own_mask
         else:
-            sparse_mask = mx.broadcast_to(
-                own_mask, (batch_size, seq_len, total_kv_len)
-            )
+            sparse_mask = mx.broadcast_to(own_mask, (batch_size, seq_len, total_kv_len))
 
         sparse_mask = sparse_mask & (kv_pos <= q_pos)
         return ("mask", sparse_mask[:, None, :, :])
+
+    def __call__(
+        self,
+        hidden_states: mx.array,
+        q_resid: mx.array,
+        cos_half: mx.array,
+        sin_half: mx.array,
+        cache: Optional[CompressedIndexerCache] = None,
+        attention_mask: Optional[mx.array] = None,
+    ) -> Optional[Tuple[str, mx.array]]:
+        """Update compressed key cache and return sparse selection when `total_kv_len > index_topk`.
+
+        Returns:
+            - `None` when every query's causal history fits inside `index_topk`.
+            - `("indices", idx)` of shape `[B, 1, K_sel]` for single-token decode (`L == 1`).
+            - `("mask", sparse_mask)` of shape `[B, 1, L, total_kv_len]` (bool) for `L > 1`.
+        """
+        batch_size, seq_len, _ = hidden_states.shape
+        if attention_mask is None and (cache is None or cache.left_pad == 0):
+            return self._run_unpadded(hidden_states, q_resid, cos_half, sin_half, cache)
+
+        if cache is None:
+            mask_np = np.asarray(attention_mask.astype(mx.bool_))
+            if bool(mask_np.all()):
+                return self._run_unpadded(
+                    hidden_states, q_resid, cos_half, sin_half, None
+                )
+            row_masks = []
+            for b in range(batch_size):
+                v_start, v_end = self._contiguous_span(mask_np[b])
+                v_len = v_end - v_start
+                if v_len == 0:
+                    row_masks.append(mx.zeros((1, 1, seq_len, seq_len), dtype=mx.bool_))
+                    continue
+                sub = self._run_unpadded(
+                    hidden_states[b : b + 1, v_start:v_end],
+                    q_resid[b : b + 1, v_start:v_end],
+                    cos_half[b : b + 1, v_start:v_end],
+                    sin_half[b : b + 1, v_start:v_end],
+                    None,
+                )
+                if sub is None:
+                    sub_mask = mx.tril(mx.ones((1, 1, v_len, v_len), dtype=mx.bool_))
+                else:
+                    _, sub_mask = sub
+                row_mask = mx.pad(
+                    sub_mask,
+                    [
+                        (0, 0),
+                        (0, 0),
+                        (v_start, seq_len - v_end),
+                        (v_start, seq_len - v_end),
+                    ],
+                    constant_values=False,
+                )
+                row_masks.append(row_mask)
+            return ("mask", mx.concatenate(row_masks, axis=0))
+
+        if attention_mask is not None:
+            raw_total_kv_len = int(attention_mask.shape[1])
+            cur_mask_np = np.asarray(attention_mask[:, -seq_len:].astype(mx.bool_))
+        else:
+            raw_total_kv_len = cache.left_pad + cache.offset + seq_len
+            cur_mask_np = np.ones((batch_size, seq_len), dtype=bool)
+
+        if batch_size > 1 and not bool(np.all(cur_mask_np == cur_mask_np[0:1])):
+            raise ValueError(
+                "Heterogeneous per-row padding is not supported with stateful CompressedIndexerCache."
+            )
+
+        v_start, v_end = self._contiguous_span(cur_mask_np[0])
+        v_len = v_end - v_start
+        if cache.offset == 0:
+            cache.left_pad = v_start
+            left_pad = v_start
+        else:
+            left_pad = cache.left_pad
+            if v_start > 0:
+                raise ValueError(
+                    "Padding tokens cannot appear after cached valid tokens."
+                )
+
+        if v_len == 0:
+            return None
+
+        sub = self._run_unpadded(
+            hidden_states[:, v_start:v_end],
+            q_resid[:, v_start:v_end],
+            cos_half[:, v_start:v_end],
+            sin_half[:, v_start:v_end],
+            cache,
+        )
+        if sub is None:
+            return None
+        kind, payload = sub
+        if kind == "indices" and seq_len == 1:
+            return ("indices", payload + left_pad)
+
+        if kind == "indices":
+            sub_mask = mx.zeros((batch_size, 1, 1, cache.offset), dtype=mx.bool_)
+            sub_mask = mx.put_along_axis(
+                sub_mask, payload[:, :, None, :], mx.array(True), axis=-1
+            )
+        else:
+            sub_mask = payload
+
+        right_key_pad = raw_total_kv_len - (left_pad + cache.offset)
+        full_mask = mx.pad(
+            sub_mask,
+            [
+                (0, 0),
+                (0, 0),
+                (v_start, seq_len - v_end),
+                (left_pad, max(0, right_key_pad)),
+            ],
+            constant_values=False,
+        )
+        return ("mask", full_mask)
 
 
 __all__ = [

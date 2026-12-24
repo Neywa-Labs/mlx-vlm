@@ -1,10 +1,11 @@
-from typing import Any, Dict, Optional
+from typing import Any, Dict, Optional, Tuple
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from ..base import LanguageModelOutput, scaled_dot_product_attention
-from ..cache import create_causal_mask
+from ..cache import CacheList, create_causal_mask
 from ..hy_v4.fused_switch_glu import FusedSwitchGLU
 from ..hy_v4.moe import weighted_expert_sum
 from ..mla import MultiLinear
@@ -105,9 +106,9 @@ class HyV4FlashTopkRouter(nn.Module):
             group_scores = mx.topk(grouped, 2, axis=-1).sum(axis=-1, keepdims=True)
             drop_groups = self.n_group - self.topk_group
             if drop_groups > 0:
-                drop_idx = mx.argpartition(
-                    group_scores, kth=drop_groups - 1, axis=-2
-                )[..., :drop_groups, :]
+                drop_idx = mx.argpartition(group_scores, kth=drop_groups - 1, axis=-2)[
+                    ..., :drop_groups, :
+                ]
                 grouped = mx.put_along_axis(
                     grouped,
                     mx.stop_gradient(drop_idx),
@@ -155,7 +156,8 @@ class HyV4FlashMoE(nn.Module):
         self.shared_experts = (
             HyV4FlashMLP(
                 config,
-                intermediate_size=config.moe_intermediate_size * config.n_shared_experts,
+                intermediate_size=config.moe_intermediate_size
+                * config.n_shared_experts,
             )
             if config.n_shared_experts
             else None
@@ -209,8 +211,11 @@ class HyV4FlashAttention(nn.Module):
         )
         self.kv_a_layernorm = nn.RMSNorm(self.kv_lora_rank, eps=config.rms_norm_eps)
 
+        # Keep kv_lora_rank as the trailing (quantization) dimension for both
+        # projections so quantized kv_b_proj splits along axis 0 without
+        # dequantization, transpose, or re-quantization.
         self.embed_q = MultiLinear(
-            self.qk_nope_head_dim, self.kv_lora_rank, self.num_heads
+            self.kv_lora_rank, self.qk_nope_head_dim, self.num_heads
         )
         self.unembed_out = MultiLinear(
             self.kv_lora_rank, self.v_head_dim, self.num_heads
@@ -242,6 +247,7 @@ class HyV4FlashAttention(nn.Module):
         sin_half: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[Any] = None,
+        kv_valid_mask: Optional[mx.array] = None,
     ) -> mx.array:
         batch_size, seq_len, _ = x.shape
 
@@ -251,46 +257,71 @@ class HyV4FlashAttention(nn.Module):
         gate = mx.sigmoid(gate).transpose(0, 2, 1, 3)
 
         qr = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(qr).reshape(
-            batch_size, seq_len, self.num_heads, self.qk_head_dim
-        ).transpose(0, 2, 1, 3)
+        q = (
+            self.q_b_proj(qr)
+            .reshape(batch_size, seq_len, self.num_heads, self.qk_head_dim)
+            .transpose(0, 2, 1, 3)
+        )
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
 
         compressed_kv = self.kv_a_proj_with_mqa(x)
         kv_pass, k_pe = mx.split(compressed_kv, [self.kv_lora_rank], axis=-1)
         kv_latent = mx.expand_dims(self.kv_a_layernorm(kv_pass), axis=1)
-        k_pe = k_pe.reshape(
-            batch_size, seq_len, 1, self.qk_rope_head_dim
-        ).transpose(0, 2, 1, 3)
+        k_pe = k_pe.reshape(batch_size, seq_len, 1, self.qk_rope_head_dim).transpose(
+            0, 2, 1, 3
+        )
 
         q_pe = apply_interleaved_mrope(q_pe, cos_half, sin_half, unsqueeze_dim=1)
         k_pe = apply_interleaved_mrope(k_pe, cos_half, sin_half, unsqueeze_dim=1)
 
         if self.is_sliding:
-            if cache is not None:
+            kv_cache = cache[0] if isinstance(cache, CacheList) else cache
+            if kv_cache is not None:
                 if seq_len > 1:
-                    mask = cache.make_mask(
+                    mask = kv_cache.make_mask(
                         seq_len, window_size=self.sliding_window, return_array=True
                     )
                 else:
                     mask = None
-                kv_latent, k_pe = cache.update_and_fetch(kv_latent, k_pe)
+                kv_latent, k_pe = kv_cache.update_and_fetch(kv_latent, k_pe)
             elif seq_len > 1:
                 mask = create_causal_mask(seq_len, 0, window_size=self.sliding_window)
-            kv_cache_for_sdpa = cache
+            if kv_valid_mask is not None:
+                kv_len = kv_latent.shape[2]
+                if (
+                    kv_cache is not None
+                    and seq_len == 1
+                    and kv_cache.offset >= kv_cache.max_size
+                    and kv_cache.keep == 0
+                ):
+                    aligned = mx.roll(
+                        kv_valid_mask[:, -kv_len:], shift=kv_cache._idx, axis=1
+                    )
+                else:
+                    aligned = kv_valid_mask[:, -kv_len:]
+                key_valid = aligned[:, None, None, :]
+                mask = key_valid if mask is None else (mask & key_valid)
+            kv_cache_for_sdpa = kv_cache
         else:
             kv_cache = cache[0] if cache is not None else None
             idx_cache = cache[1] if cache is not None else None
             if kv_cache is not None:
                 kv_latent, k_pe = kv_cache.update_and_fetch(kv_latent, k_pe)
 
+            used_indices = False
             if self.compressed_indexer is not None:
                 selection = self.compressed_indexer(
-                    x, qr, cos_half, sin_half, cache=idx_cache
+                    x,
+                    qr,
+                    cos_half,
+                    sin_half,
+                    cache=idx_cache,
+                    attention_mask=kv_valid_mask,
                 )
                 if selection is not None:
                     kind, payload = selection
                     if kind == "indices":
+                        used_indices = True
                         gather_idx = payload[:, :, :, None]
                         kv_latent = mx.take_along_axis(
                             kv_latent,
@@ -308,7 +339,12 @@ class HyV4FlashAttention(nn.Module):
                             ),
                             axis=2,
                         )
-                        mask = None
+                        if kv_valid_mask is not None:
+                            mask = mx.take_along_axis(
+                                kv_valid_mask[:, None, :], payload, axis=-1
+                            )[:, :, None, :]
+                        else:
+                            mask = None
                     else:
                         mask = payload if mask is None else (payload & mask)
 
@@ -320,6 +356,9 @@ class HyV4FlashAttention(nn.Module):
                     ]
                     if deps:
                         kv_cache.keys = mx.depends(kv_cache.keys, tuple(deps))
+            if kv_valid_mask is not None and not used_indices:
+                key_valid = kv_valid_mask[:, None, None, :]
+                mask = key_valid if mask is None else (mask & key_valid)
             kv_cache_for_sdpa = kv_cache
 
         pe_scores = (q_pe * self.scale) @ k_pe.swapaxes(-1, -2)
@@ -331,12 +370,12 @@ class HyV4FlashAttention(nn.Module):
             )
 
         if seq_len == 1:
-            q_attn = self.embed_q(q_nope)
+            q_attn = self.embed_q(q_nope, transpose=False)
             k = v = kv_latent
         else:
             q_attn = q_nope
-            k = self.embed_q(kv_latent, transpose=False)
-            v = self.unembed_out(kv_latent)
+            k = self.embed_q(kv_latent, transpose=True)
+            v = self.unembed_out(kv_latent, transpose=True)
 
         output = scaled_dot_product_attention(
             q_attn,
@@ -348,7 +387,7 @@ class HyV4FlashAttention(nn.Module):
             sinks=self.learnable_sink_param.astype(q_attn.dtype),
         )
         if seq_len == 1:
-            output = self.unembed_out(output)
+            output = self.unembed_out(output, transpose=True)
 
         output = output * gate
         output = output.transpose(0, 2, 1, 3).reshape(batch_size, seq_len, -1)
@@ -387,6 +426,7 @@ class HyV4FlashDecoderLayer(nn.Module):
         cache: Optional[Any] = None,
         ple_input_ids: Optional[mx.array] = None,
         ple_mask: Optional[mx.array] = None,
+        kv_valid_mask: Optional[mx.array] = None,
     ) -> mx.array:
         if self.engram_layer is not None and ple_input_ids is not None:
             h = h + self.engram_layer(h, ple_input_ids, ple_mask)
@@ -399,6 +439,7 @@ class HyV4FlashDecoderLayer(nn.Module):
             sin_half=sin_half,
             mask=mask,
             cache=cache,
+            kv_valid_mask=kv_valid_mask,
         )
         h = hc_expand(x, residual, post)
 
@@ -457,34 +498,173 @@ class HyV4FlashModel(nn.Module):
             return int(first.caches[0].offset)
         return int(first.offset)
 
+    def _find_engram_history(self, cache) -> Optional[EngramHistoryCache]:
+        if not cache or cache[0] is None:
+            return None
+        first = cache[0]
+        direct = getattr(first, "engram_history", None)
+        if isinstance(direct, EngramHistoryCache):
+            return direct
+        if isinstance(first, CacheList):
+            for child in first.caches:
+                if isinstance(child, EngramHistoryCache):
+                    return child
+        return None
+
     def _build_ple_inputs(
         self,
         input_ids: Optional[mx.array],
         cache: Optional[Any],
+        valid_mask: Optional[mx.array] = None,
     ):
         if not self.config.engram_layer_ids or input_ids is None:
             return None, None
-        engram_history = None
-        if cache and cache[0] is not None:
-            engram_history = getattr(cache[0], "engram_history", None)
-            if engram_history is None:
-                engram_history = EngramHistoryCache(
-                    ngram_size=self.config.engram_max_ngram_size,
-                    pad_id=self.config.engram_pad_id,
-                )
-                cache[0].engram_history = engram_history
+        engram_history = self._find_engram_history(cache)
         if engram_history is None:
             engram_history = EngramHistoryCache(
                 ngram_size=self.config.engram_max_ngram_size,
                 pad_id=self.config.engram_pad_id,
             )
-        ple_input_ids = engram_history.build_ngram_tokens(input_ids)
+            if cache and cache[0] is not None:
+                first = cache[0]
+                if isinstance(first, CacheList):
+                    first.caches = (*first.caches, engram_history)
+                else:
+                    first.engram_history = engram_history
+        ple_input_ids = engram_history.build_ngram_tokens(
+            input_ids, valid_mask=valid_mask
+        )
         ple_mask = (
             (input_ids != self.config.image_token_id)
             & (input_ids != self.config.video_token_id)
             & (input_ids != self.config.engram_pad_id)
         )
+        if valid_mask is not None:
+            ple_mask = ple_mask & valid_mask.astype(mx.bool_)
         return ple_input_ids, ple_mask
+
+    @staticmethod
+    def _validate_contiguous_mask(mask_np: np.ndarray) -> None:
+        for row in mask_np:
+            nz = np.flatnonzero(row)
+            if nz.size > 0 and (int(nz[-1]) - int(nz[0]) + 1) != int(nz.size):
+                raise ValueError(
+                    "Non-contiguous or interior-padded attention_mask is not supported."
+                )
+
+    def _validate_mask_and_positions(
+        self,
+        attention_mask: Optional[mx.array],
+        position_ids: Optional[mx.array],
+        batch_size: int,
+        seq_len: int,
+        offset: int,
+    ) -> Tuple[Optional[mx.array], Optional[mx.array], mx.array]:
+        kv_valid_mask: Optional[mx.array] = None
+        cur_valid_mask: Optional[mx.array] = None
+        cur_valid_np: Optional[np.ndarray] = None
+
+        if attention_mask is not None:
+            if not isinstance(attention_mask, mx.array):
+                attention_mask = mx.array(attention_mask)
+            if attention_mask.ndim != 2:
+                raise ValueError(
+                    "hy_v4_flash only supports 2D [B, T] binary attention_mask; "
+                    f"got shape {tuple(attention_mask.shape)}."
+                )
+            if attention_mask.shape[0] != batch_size:
+                raise ValueError(
+                    f"attention_mask batch size {attention_mask.shape[0]} does not "
+                    f"match input batch size {batch_size}."
+                )
+            mask_len = int(attention_mask.shape[1])
+            expected_total = offset + seq_len
+            if offset == 0:
+                if mask_len != seq_len:
+                    raise ValueError(
+                        f"attention_mask length {mask_len} does not match sequence length {seq_len}."
+                    )
+            elif mask_len not in (seq_len, expected_total):
+                raise ValueError(
+                    f"attention_mask length {mask_len} must match seq_len ({seq_len}) "
+                    f"or offset + seq_len ({expected_total})."
+                )
+            if attention_mask.dtype != mx.bool_:
+                is_binary = bool(
+                    mx.all((attention_mask == 0) | (attention_mask == 1)).item()
+                )
+                if not is_binary:
+                    raise ValueError(
+                        "Unsupported attention_mask values; expected binary 0/1 validity mask."
+                    )
+            mask_bool = attention_mask.astype(mx.bool_)
+            if mask_len == expected_total:
+                kv_valid_mask = mask_bool
+                cur_valid_mask = mask_bool[:, offset:]
+            else:
+                cur_valid_mask = mask_bool
+                kv_valid_mask = mx.concatenate(
+                    [mx.ones((batch_size, offset), dtype=mx.bool_), mask_bool], axis=1
+                )
+            kv_valid_np = np.asarray(kv_valid_mask)
+            self._validate_contiguous_mask(kv_valid_np)
+            cur_valid_np = kv_valid_np[:, offset:]
+
+        if position_ids is None:
+            if kv_valid_mask is not None:
+                pos_full = mx.maximum(
+                    mx.cumsum(kv_valid_mask.astype(mx.int32), axis=-1) - 1, 0
+                )
+                pos_cur = pos_full[:, offset:]
+                pos_3d = mx.broadcast_to(pos_cur[None, :, :], (3, batch_size, seq_len))
+            else:
+                pos = mx.arange(offset, offset + seq_len, dtype=mx.int32)
+                pos_3d = mx.broadcast_to(pos[None, None, :], (3, batch_size, seq_len))
+        else:
+            if position_ids.ndim == 2:
+                if position_ids.shape != (batch_size, seq_len):
+                    raise ValueError(
+                        f"Expected 2D position_ids shape {(batch_size, seq_len)}, "
+                        f"got {tuple(position_ids.shape)}."
+                    )
+                pos_text = position_ids
+                pos_3d = mx.broadcast_to(
+                    position_ids[None, :, :], (3, batch_size, seq_len)
+                )
+            elif position_ids.ndim == 3 and position_ids.shape[0] == 4:
+                if position_ids.shape[1:] != (batch_size, seq_len):
+                    raise ValueError(
+                        f"Expected 4-row position_ids shape {(4, batch_size, seq_len)}, "
+                        f"got {tuple(position_ids.shape)}."
+                    )
+                pos_text = position_ids[0]
+                pos_3d = position_ids[1:]
+            elif position_ids.ndim == 3 and position_ids.shape[0] == 3:
+                if position_ids.shape[1:] != (batch_size, seq_len):
+                    raise ValueError(
+                        f"Expected 3D position_ids shape {(3, batch_size, seq_len)}, "
+                        f"got {tuple(position_ids.shape)}."
+                    )
+                pos_text = position_ids[0]
+                pos_3d = position_ids
+            else:
+                raise ValueError(
+                    f"Unsupported position_ids shape {tuple(position_ids.shape)}."
+                )
+
+            pos_text_np = np.asarray(pos_text)
+            for b in range(batch_size):
+                valid_pos = (
+                    pos_text_np[b][cur_valid_np[b]]
+                    if cur_valid_np is not None
+                    else pos_text_np[b]
+                )
+                if valid_pos.size >= 2 and bool(np.any(np.diff(valid_pos) < 0)):
+                    raise ValueError(
+                        "Packed multi-document position_ids are not supported without a block-diagonal mask."
+                    )
+
+        return kv_valid_mask, cur_valid_mask, pos_3d
 
     def __call__(
         self,
@@ -494,7 +674,18 @@ class HyV4FlashModel(nn.Module):
         position_ids: Optional[mx.array] = None,
         ple_input_ids: Optional[mx.array] = None,
         ple_mask: Optional[mx.array] = None,
+        attention_mask: Optional[mx.array] = None,
     ) -> mx.array:
+        if inputs is None and inputs_embeds is None:
+            raise ValueError(
+                "Either `inputs` (`input_ids`) or `inputs_embeds` must be provided."
+            )
+        if self.config.engram_layer_ids and ple_input_ids is None and inputs is None:
+            raise ValueError(
+                "HY4.1-Flash Engram layers require `input_ids` (or explicit `ple_input_ids`) "
+                "when `inputs_embeds` is passed."
+            )
+
         if inputs_embeds is None:
             h_in = self.embed_tokens(inputs)
         else:
@@ -503,17 +694,9 @@ class HyV4FlashModel(nn.Module):
         batch_size, seq_len, hidden_size = h_in.shape
         offset = self._cache_offset(cache)
 
-        if position_ids is None:
-            pos = mx.arange(offset, offset + seq_len, dtype=mx.int32)
-            pos_3d = mx.broadcast_to(pos[None, None, :], (3, batch_size, seq_len))
-        elif position_ids.ndim == 2:
-            pos_3d = mx.broadcast_to(
-                position_ids[None, :, :], (3, batch_size, seq_len)
-            )
-        elif position_ids.shape[0] == 4:
-            pos_3d = position_ids[1:]
-        else:
-            pos_3d = position_ids
+        kv_valid_mask, cur_valid_mask, pos_3d = self._validate_mask_and_positions(
+            attention_mask, position_ids, batch_size, seq_len, offset
+        )
 
         cos_sparse, sin_sparse = compute_mrope_cos_sin(
             pos_3d, self._sparse_inv_freq, self._sparse_mrope_section
@@ -523,7 +706,9 @@ class HyV4FlashModel(nn.Module):
         )
 
         if ple_input_ids is None and self.config.engram_layer_ids:
-            ple_input_ids, ple_mask = self._build_ple_inputs(inputs, cache)
+            ple_input_ids, ple_mask = self._build_ple_inputs(
+                inputs, cache, valid_mask=cur_valid_mask
+            )
 
         h = mx.broadcast_to(
             h_in[:, :, None, :],
@@ -550,6 +735,7 @@ class HyV4FlashModel(nn.Module):
                     cache=cache[idx],
                     ple_input_ids=ple_input_ids,
                     ple_mask=ple_mask,
+                    kv_valid_mask=kv_valid_mask,
                 )
             else:
                 h = layer(
@@ -560,6 +746,7 @@ class HyV4FlashModel(nn.Module):
                     cache=cache[idx],
                     ple_input_ids=ple_input_ids,
                     ple_mask=ple_mask,
+                    kv_valid_mask=kv_valid_mask,
                 )
 
         return self.norm(self.hc_head(h))
@@ -592,6 +779,18 @@ class LanguageModel(nn.Module):
         position_ids = kwargs.get("position_ids")
         ple_input_ids = kwargs.get("ple_input_ids")
         ple_mask = kwargs.get("ple_mask")
+        mask = kwargs.get("mask")
+        attention_mask = kwargs.get("attention_mask")
+        if mask is not None and attention_mask is not None:
+            if mask.shape != attention_mask.shape or not bool(
+                mx.array_equal(
+                    mask.astype(mx.bool_), attention_mask.astype(mx.bool_)
+                ).item()
+            ):
+                raise ValueError(
+                    "Conflicting `mask` and `attention_mask` passed to hy_v4_flash.LanguageModel."
+                )
+        effective_mask = attention_mask if attention_mask is not None else mask
         return_hidden = kwargs.pop("return_hidden", False)
         skip_logits = kwargs.pop("skip_logits", False)
 
@@ -602,6 +801,7 @@ class LanguageModel(nn.Module):
             position_ids=position_ids,
             ple_input_ids=ple_input_ids,
             ple_mask=ple_mask,
+            attention_mask=effective_mask,
         )
         if skip_logits:
             logits = None
@@ -658,12 +858,11 @@ class LanguageModel(nn.Module):
                 else None
             )
             if layer.is_sliding:
-                caches.append(
-                    HyV4FlashRotatingKVCache(
-                        max_size=self.config.sliding_window,
-                        engram_history=engram_history,
-                    )
-                )
+                rot = HyV4FlashRotatingKVCache(max_size=self.config.sliding_window)
+                if engram_history is not None:
+                    caches.append(CacheList(rot, engram_history))
+                else:
+                    caches.append(rot)
             else:
                 caches.append(
                     HyV4FlashSparseCache(
@@ -704,6 +903,7 @@ class LanguageModel(nn.Module):
                 for proj in ("gate_up_proj", "down_proj"):
                     bare_key = f"{mlp_prefix}.experts.{proj}"
                     bare_scale_key = f"{mlp_prefix}.experts.{proj}_scale"
+                    dot_scale_key = f"{mlp_prefix}.experts.{proj}.scales"
                     if bare_key in weights:
                         w = weights.pop(bare_key)
                         if bare_scale_key in weights:
@@ -712,6 +912,10 @@ class LanguageModel(nn.Module):
                             )
                             weights[f"{switch_prefix}.{proj}.scales"] = weights.pop(
                                 bare_scale_key
+                            )
+                        elif dot_scale_key in weights:
+                            weights[f"{switch_prefix}.{proj}.weight"] = (
+                                _pack_mxfp8_if_raw_bytes(w)
                             )
                         else:
                             weights[f"{switch_prefix}.{proj}.weight"] = w
@@ -766,52 +970,36 @@ class LanguageModel(nn.Module):
                 biases = weights.pop(kv_b_key, None)
 
                 if scales is not None:
-                    packed_w = _pack_mxfp8_if_raw_bytes(kv_w)
-                    bits = 32 * packed_w.shape[-1] // kv_rank
-                    group_size = kv_rank // scales.shape[-1]
-                    mode = (
-                        f"mxfp{bits}"
-                        if (biases is None and scales.dtype == mx.uint8)
-                        else "affine"
+                    # Slice quantized kv_b_proj strictly along axis 0 (head/channel)
+                    # without touching the packed kv_lora_rank quantization axis.
+                    packed_w = _pack_mxfp8_if_raw_bytes(kv_w).reshape(
+                        num_heads, qk_nope + v_dim, -1
                     )
-                    kv_f = mx.dequantize(
-                        packed_w,
-                        scales,
-                        biases,
-                        group_size=group_size,
-                        bits=bits,
-                        mode=mode,
-                        dtype=mx.bfloat16,
+                    scales_r = scales.reshape(num_heads, qk_nope + v_dim, -1)
+                    weights[f"{attn_prefix}.embed_q.weight"] = mx.contiguous(
+                        packed_w[:, :qk_nope, :]
                     )
-                    kv_f = kv_f.reshape(num_heads, qk_nope + v_dim, kv_rank)
-                    embed_q_w = mx.contiguous(kv_f[:, :qk_nope, :].swapaxes(-1, -2))
-                    unembed_out_w = mx.contiguous(kv_f[:, qk_nope:, :])
-
-                    if qk_nope % group_size == 0:
-                        q_parts = mx.quantize(
-                            embed_q_w, group_size=group_size, bits=bits, mode=mode
+                    weights[f"{attn_prefix}.embed_q.scales"] = mx.contiguous(
+                        scales_r[:, :qk_nope, :]
+                    )
+                    weights[f"{attn_prefix}.unembed_out.weight"] = mx.contiguous(
+                        packed_w[:, qk_nope:, :]
+                    )
+                    weights[f"{attn_prefix}.unembed_out.scales"] = mx.contiguous(
+                        scales_r[:, qk_nope:, :]
+                    )
+                    if biases is not None:
+                        biases_r = biases.reshape(num_heads, qk_nope + v_dim, -1)
+                        weights[f"{attn_prefix}.embed_q.biases"] = mx.contiguous(
+                            biases_r[:, :qk_nope, :]
                         )
-                        weights[f"{attn_prefix}.embed_q.weight"] = q_parts[0]
-                        weights[f"{attn_prefix}.embed_q.scales"] = q_parts[1]
-                        if len(q_parts) > 2:
-                            weights[f"{attn_prefix}.embed_q.biases"] = q_parts[2]
-                    else:
-                        weights[f"{attn_prefix}.embed_q.weight"] = embed_q_w
-
-                    if kv_rank % group_size == 0:
-                        u_parts = mx.quantize(
-                            unembed_out_w, group_size=group_size, bits=bits, mode=mode
+                        weights[f"{attn_prefix}.unembed_out.biases"] = mx.contiguous(
+                            biases_r[:, qk_nope:, :]
                         )
-                        weights[f"{attn_prefix}.unembed_out.weight"] = u_parts[0]
-                        weights[f"{attn_prefix}.unembed_out.scales"] = u_parts[1]
-                        if len(u_parts) > 2:
-                            weights[f"{attn_prefix}.unembed_out.biases"] = u_parts[2]
-                    else:
-                        weights[f"{attn_prefix}.unembed_out.weight"] = unembed_out_w
                 else:
                     kv_f = kv_w.reshape(num_heads, qk_nope + v_dim, kv_rank)
                     weights[f"{attn_prefix}.embed_q.weight"] = mx.contiguous(
-                        kv_f[:, :qk_nope, :].swapaxes(-1, -2)
+                        kv_f[:, :qk_nope, :]
                     )
                     weights[f"{attn_prefix}.unembed_out.weight"] = mx.contiguous(
                         kv_f[:, qk_nope:, :]

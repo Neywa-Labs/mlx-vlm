@@ -13,7 +13,11 @@ _DEFAULT_MROPE_SECTION = [12, 10, 10]
 
 
 def _normalize_layer_type(layer_type: str) -> str:
-    if layer_type in ("indexed_attention", "deepseek_sparse_attention", "full_attention"):
+    if layer_type in (
+        "indexed_attention",
+        "deepseek_sparse_attention",
+        "full_attention",
+    ):
         return _SPARSE_LAYER_TYPE
     if layer_type == _SLIDING_LAYER_TYPE:
         return _SLIDING_LAYER_TYPE
@@ -260,7 +264,10 @@ class TextConfig(BaseModelConfig):
         return self.mlp_layer_types[layer_idx] == "sparse"
 
     def has_engram_layer(self, layer_idx: int) -> bool:
-        return self.engram_layer_ids is not None and (layer_idx + 1) in self.engram_layer_ids
+        return (
+            self.engram_layer_ids is not None
+            and (layer_idx + 1) in self.engram_layer_ids
+        )
 
     def layer_num_attention_heads(self, layer_idx: int) -> int:
         return (
@@ -285,9 +292,7 @@ class TextConfig(BaseModelConfig):
 
     def layer_v_head_dim(self, layer_idx: int) -> int:
         return (
-            self.swa_v_head_dim
-            if self.is_sliding_layer(layer_idx)
-            else self.v_head_dim
+            self.swa_v_head_dim if self.is_sliding_layer(layer_idx) else self.v_head_dim
         )
 
     def layer_rope_params(self, layer_idx: int) -> Dict[str, Any]:

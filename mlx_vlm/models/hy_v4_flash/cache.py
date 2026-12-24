@@ -1,4 +1,3 @@
-from dataclasses import replace
 from typing import Optional
 
 import mlx.core as mx
@@ -20,10 +19,17 @@ class EngramHistoryCache(_BaseCache):
         size = cache_nbytes(self.history)
         return CacheMemory(source_bytes=size, fixed_bytes=size)
 
-    def build_ngram_tokens(self, input_ids: mx.array) -> mx.array:
+    def build_ngram_tokens(
+        self,
+        input_ids: mx.array,
+        valid_mask: Optional[mx.array] = None,
+    ) -> mx.array:
         batch_size, seq_len = input_ids.shape
         prefix_len = self.ngram_size - 1
         ids = input_ids.astype(mx.int32)
+        valid = None if valid_mask is None else valid_mask.astype(mx.bool_)
+        if valid is not None:
+            ids = mx.where(valid, ids, self.pad_id)
         if prefix_len == 0:
             self.offset += seq_len
             return ids[..., None]
@@ -43,13 +49,42 @@ class EngramHistoryCache(_BaseCache):
                 prefix = hist[:, -prefix_len:]
 
         full = mx.concatenate([prefix, ids], axis=1)
-        shifted = [
-            full[:, (prefix_len - shift) : (prefix_len - shift + seq_len)]
-            for shift in range(self.ngram_size)
-        ]
-        self.history = full[:, -prefix_len:]
+        if valid is None:
+            shifted = [
+                full[:, (prefix_len - shift) : (prefix_len - shift + seq_len)]
+                for shift in range(self.ngram_size)
+            ]
+            self.history = full[:, -prefix_len:]
+        else:
+            prefix_valid = mx.ones((batch_size, prefix_len), dtype=mx.bool_)
+            full_valid = mx.concatenate([prefix_valid, valid], axis=1)
+            shifted = [full[:, prefix_len : prefix_len + seq_len]]
+            blocked = mx.zeros((batch_size, seq_len), dtype=mx.bool_)
+            for shift in range(1, self.ngram_size):
+                start = prefix_len - shift
+                prev_ids = full[:, start : start + seq_len]
+                prev_valid = full_valid[:, start : start + seq_len]
+                blocked = blocked | (~prev_valid)
+                shifted.append(mx.where(blocked, self.pad_id, prev_ids))
+
+            tail_ids = full[:, -prefix_len:]
+            tail_valid = full_valid[:, -prefix_len:]
+            seen_invalid = mx.zeros((batch_size,), dtype=mx.bool_)
+            cols = []
+            for j in range(prefix_len - 1, -1, -1):
+                seen_invalid = seen_invalid | (~tail_valid[:, j])
+                cols.append(mx.where(seen_invalid, self.pad_id, tail_ids[:, j]))
+            self.history = mx.stack(list(reversed(cols)), axis=1)
+
         self.offset += seq_len
         return mx.stack(shifted, axis=-1)
+
+    def extract(self, idx):
+        cache = EngramHistoryCache(self.ngram_size, self.pad_id)
+        cache.offset = self.offset
+        if self.history is not None:
+            cache.history = self.history[idx : idx + 1]
+        return cache
 
     def is_trimmable(self) -> bool:
         return False
@@ -91,6 +126,7 @@ class CompressedIndexerCache(_BaseCache):
         self.tail_cos: Optional[mx.array] = None
         self.tail_sin: Optional[mx.array] = None
         self.offset: int = 0
+        self.left_pad: int = 0
 
     def memory_profile(self, token_count):
         size = self.nbytes
@@ -142,15 +178,21 @@ class CompressedIndexerCache(_BaseCache):
 
     @property
     def meta_state(self):
-        return tuple(map(str, (self.compress_ratio, self.offset)))
+        return tuple(map(str, (self.compress_ratio, self.offset, self.left_pad)))
 
     @meta_state.setter
     def meta_state(self, v):
-        self.compress_ratio, self.offset = map(int, v)
+        vals = tuple(map(int, v))
+        if len(vals) == 2:
+            self.compress_ratio, self.offset = vals
+            self.left_pad = 0
+        else:
+            self.compress_ratio, self.offset, self.left_pad = vals
 
     def extract(self, idx):
         cache = CompressedIndexerCache(self.compress_ratio)
         cache.offset = self.offset
+        cache.left_pad = self.left_pad
         if self.compressed_keys is not None:
             cache.compressed_keys = self.compressed_keys[idx : idx + 1]
         if self.tail_keys is not None:
@@ -165,50 +207,11 @@ class CompressedIndexerCache(_BaseCache):
 class HyV4FlashRotatingKVCache(RotatingKVCache):
     """Rotating SWA cache whose `is_trimmable()` returns False for HY4.1-Flash."""
 
-    engram_history: Optional[EngramHistoryCache] = None
-
-    def __init__(
-        self,
-        max_size: int,
-        keep: int = 0,
-        engram_history: Optional[EngramHistoryCache] = None,
-    ):
+    def __init__(self, max_size: int, keep: int = 0):
         super().__init__(max_size=max_size, keep=keep)
-        self.engram_history = engram_history
-
-    def memory_profile(self, token_count):
-        profile = super().memory_profile(token_count)
-        extra = self.engram_history.nbytes if self.engram_history is not None else 0
-        if extra:
-            profile = replace(
-                profile,
-                source_bytes=profile.source_bytes + extra,
-                fixed_bytes=profile.fixed_bytes + extra,
-            )
-        return profile
 
     def is_trimmable(self) -> bool:
         return False
-
-    @property
-    def nbytes(self) -> int:
-        base = super().nbytes
-        extra = self.engram_history.nbytes if self.engram_history is not None else 0
-        return base + extra
-
-    def prefix_cache_snapshot(self):
-        snap = super().prefix_cache_snapshot()
-        if self.engram_history is not None:
-            snap["engram_history"] = self.engram_history.prefix_cache_snapshot()
-        return snap
-
-    def prefix_cache_restore(self, snapshot):
-        super().prefix_cache_restore(snapshot)
-        eh_snap = snapshot.get("engram_history")
-        if eh_snap is not None:
-            if self.engram_history is None:
-                self.engram_history = EngramHistoryCache()
-            self.engram_history.prefix_cache_restore(eh_snap)
 
     def prefix_cache_merge(self, rows, prefix_lens):
         return None
@@ -216,8 +219,6 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
 
 class HyV4FlashSparseCache(CacheList):
     """Sparse-layer CacheList holding HyV4KVCache, CompressedIndexerCache, and optional EngramHistoryCache."""
-
-    engram_history: Optional[EngramHistoryCache] = None
 
     def __init__(
         self,
@@ -227,15 +228,31 @@ class HyV4FlashSparseCache(CacheList):
         compress_ratio: int = 4,
         engram_history: Optional[EngramHistoryCache] = None,
     ):
-        super().__init__(
+        children = [
             kv_cache if kv_cache is not None else HyV4KVCache(),
             (
                 indexer_cache
                 if indexer_cache is not None
                 else CompressedIndexerCache(compress_ratio=compress_ratio)
             ),
-        )
-        self.engram_history = engram_history
+        ]
+        if engram_history is not None:
+            children.append(engram_history)
+        super().__init__(*children)
+
+    @property
+    def engram_history(self) -> Optional[EngramHistoryCache]:
+        for child in self.caches[2:]:
+            if isinstance(child, EngramHistoryCache):
+                return child
+        return None
+
+    @engram_history.setter
+    def engram_history(self, value: Optional[EngramHistoryCache]) -> None:
+        base = [c for c in self.caches if not isinstance(c, EngramHistoryCache)]
+        if value is not None:
+            base.append(value)
+        self.caches = tuple(base)
 
     @classmethod
     def from_state(cls, state, meta_state):
@@ -245,35 +262,13 @@ class HyV4FlashSparseCache(CacheList):
             "EngramHistoryCache": EngramHistoryCache,
         }
         obj = cls.__new__(cls)
-        obj.engram_history = None
         obj.caches = tuple(
-            registry[name].from_state(s, m)
-            for s, name, m in zip(state, *meta_state)
+            registry[name].from_state(s, m) for s, name, m in zip(state, *meta_state)
         )
         return obj
 
     def is_trimmable(self) -> bool:
         return False
-
-    @property
-    def nbytes(self) -> int:
-        base = super().nbytes
-        extra = self.engram_history.nbytes if self.engram_history is not None else 0
-        return base + extra
-
-    def prefix_cache_snapshot(self):
-        snap = super().prefix_cache_snapshot()
-        if self.engram_history is not None:
-            snap["engram_history"] = self.engram_history.prefix_cache_snapshot()
-        return snap
-
-    def prefix_cache_restore(self, snapshot):
-        super().prefix_cache_restore(snapshot)
-        eh_snap = snapshot.get("engram_history")
-        if eh_snap is not None:
-            if self.engram_history is None:
-                self.engram_history = EngramHistoryCache()
-            self.engram_history.prefix_cache_restore(eh_snap)
 
 
 __all__ = [
