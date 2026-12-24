@@ -4836,3 +4836,163 @@ def test_gemma4_masked_scatter_matches_flat_cycle(dtype):
             np.array(merged.astype(mx.float32)),
             np.array(mx.array(expected, dtype=dtype).astype(mx.float32)),
         )
+
+
+def test_load_model_weights_reconfigures_prequantized_switch_linear_overrides(tmp_path):
+    from mlx_vlm.utils import load_model_weights
+
+    class SubclassedSwitchLinear(QuantizedSwitchLinear):
+        pass
+
+    class DummyMoE(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.Linear(128, 32, bias=False)
+            self.expert_kept = SubclassedSwitchLinear(
+                128, 32, 4, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+            self.expert_same = SubclassedSwitchLinear(
+                128, 32, 4, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+            self.expert_repacked_affine = SubclassedSwitchLinear(
+                128, 32, 4, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+            self.expert_repacked_mxfp4 = SubclassedSwitchLinear(
+                128, 32, 4, bias=False, group_size=64, bits=4, mode="affine"
+            )
+
+    model = DummyMoE()
+    w_proj, s_proj, b_proj = mx.quantize(
+        mx.ones((32, 128), dtype=mx.bfloat16), group_size=64, bits=4, mode="affine"
+    )
+    w_aff, s_aff, b_aff = mx.quantize(
+        mx.ones((4, 32, 128), dtype=mx.bfloat16) * 0.25,
+        group_size=128,
+        bits=3,
+        mode="affine",
+    )
+    w_mx, s_mx = mx.quantize(
+        mx.ones((4, 32, 128), dtype=mx.bfloat16) * 0.5,
+        group_size=32,
+        bits=4,
+        mode="mxfp4",
+    )
+    weights = {
+        "proj.weight": w_proj,
+        "proj.scales": s_proj,
+        "proj.biases": b_proj,
+        "expert_kept.weight": model.expert_kept["weight"],
+        "expert_kept.scales": model.expert_kept["scales"],
+        "expert_same.weight": model.expert_same["weight"],
+        "expert_same.scales": model.expert_same["scales"],
+        "expert_repacked_affine.weight": w_aff,
+        "expert_repacked_affine.scales": s_aff,
+        "expert_repacked_affine.biases": b_aff,
+        "expert_repacked_mxfp4.weight": w_mx,
+        "expert_repacked_mxfp4.scales": s_mx,
+    }
+    config = {
+        "quantization": {
+            "group_size": 64,
+            "bits": 4,
+            "mode": "affine",
+            "expert_same": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+            "expert_repacked_affine": {"group_size": 128, "bits": 3},
+            "expert_repacked_mxfp4": {"group_size": 32, "bits": 4, "mode": "mxfp4"},
+        }
+    }
+
+    loaded = load_model_weights(model, config, weights, tmp_path, strict=True)
+
+    # Unlisted pre-quantized switch layer keeps native mxfp4@32 untouched.
+    assert type(loaded.expert_kept) is SubclassedSwitchLinear
+    assert (
+        loaded.expert_kept.group_size,
+        loaded.expert_kept.bits,
+        loaded.expert_kept.mode,
+    ) == (32, 4, "mxfp4")
+    assert loaded.expert_kept.get("biases") is None
+    assert (
+        loaded.expert_same.group_size,
+        loaded.expert_same.bits,
+        loaded.expert_same.mode,
+    ) == (32, 4, "mxfp4")
+    assert loaded.expert_same.get("biases") is None
+
+    # Explicit mxfp4 -> affine 3@128 override reconfigures in place, preserves subclass,
+    # installs checkpoint tensors strictly, and executes a forward pass.
+    assert type(loaded.expert_repacked_affine) is SubclassedSwitchLinear
+    assert (
+        loaded.expert_repacked_affine.group_size,
+        loaded.expert_repacked_affine.bits,
+        loaded.expert_repacked_affine.mode,
+    ) == (128, 3, "affine")
+    assert loaded.expert_repacked_affine.get("biases") is not None
+    assert mx.array_equal(loaded.expert_repacked_affine["weight"], w_aff).item()
+
+    # Explicit affine -> mxfp4 override drops biases and switches to uint8 scales.
+    assert type(loaded.expert_repacked_mxfp4) is SubclassedSwitchLinear
+    assert (
+        loaded.expert_repacked_mxfp4.group_size,
+        loaded.expert_repacked_mxfp4.bits,
+        loaded.expert_repacked_mxfp4.mode,
+    ) == (32, 4, "mxfp4")
+    assert loaded.expert_repacked_mxfp4.get("biases") is None
+    assert loaded.expert_repacked_mxfp4["scales"].dtype == mx.uint8
+    assert mx.array_equal(loaded.expert_repacked_mxfp4["weight"], w_mx).item()
+
+    # Forward passes succeed for both reconfigured modules.
+    x = mx.ones((2, 1, 1, 128), dtype=mx.bfloat16)
+    indices = mx.array([[0], [2]], dtype=mx.uint32)
+    y_aff = loaded.expert_repacked_affine(x, indices)
+    y_mx = loaded.expert_repacked_mxfp4(x, indices)
+    mx.eval(y_aff, y_mx)
+    assert y_aff.shape == (2, 1, 1, 32)
+    assert y_mx.shape == (2, 1, 1, 32)
+
+
+def test_load_model_weights_reconfigures_prequantized_linear_with_alias(tmp_path):
+    from mlx_vlm.utils import load_model_weights
+
+    class DummyLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.proj = nn.QuantizedLinear(
+                128, 32, bias=False, group_size=32, bits=4, mode="mxfp4"
+            )
+
+    class DummyVLM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.language_model = DummyLM()
+
+    model = DummyVLM()
+    w_q, s_q, b_q = mx.quantize(
+        mx.ones((32, 128), dtype=mx.float16) * 0.25,
+        group_size=64,
+        bits=6,
+        mode="affine",
+    )
+    weights = {
+        "language_model.proj.weight": w_q,
+        "language_model.proj.scales": s_q,
+        "language_model.proj.biases": b_q,
+    }
+    # Uses the language_model.-stripped alias supported by _quantization_for_module_path.
+    config = {
+        "quantization": {
+            "group_size": 64,
+            "bits": 4,
+            "mode": "affine",
+            "proj": {"group_size": 64, "bits": 6, "mode": "affine"},
+        }
+    }
+
+    loaded = load_model_weights(model, config, weights, tmp_path, strict=True)
+    proj = loaded.language_model.proj
+    assert (proj.group_size, proj.bits, proj.mode) == (64, 6, "affine")
+    assert proj["scales"].dtype == mx.float16
+    assert proj.get("biases") is not None
+    y = proj(mx.ones((1, 128), dtype=mx.float16))
+    mx.eval(y)
+    assert y.shape == (1, 32)
