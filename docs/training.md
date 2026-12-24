@@ -488,6 +488,37 @@ needed, and `dataset_config={"language": "de"}` sets the default language.
 A model of another family can define `training_objective`, `prepare_example`
 and `forward_logits` itself (see `mlx_vlm/trainer/asr/models.py`).
 
+## Speech synthesis (TTS)
+
+`--task tts` trains mlx-audio text-to-speech models on the same rows as ASR:
+each utterance's audio and text, from JSONL or an `Audio` column:
+
+```bash
+python -m mlx_vlm.train --task tts --model mlx-community/csm-1b \
+  --dataset Goekdeniz-Guelmez/mlx-omni-lora-stt-tts-demo
+```
+
+Each model encodes the audio with its own codec and builds the prompt the way
+its voice cloning does, so an example is exactly what the model generates.
+The model picks its objective:
+
+- `sft`: next-token cross-entropy on audio tokens only. This covers codec
+  language models (Orpheus, Spark, Chatterbox, rumik-oss, OuteTTS), depth
+  decoders that score each frame's codebooks (Sesame CSM, Qwen3-TTS, Fish
+  Speech and others), delay-pattern models (Dia, Higgs Audio, MOSS-TTS) and
+  masked prediction (OmniVoice).
+- `flow`: velocity regression on the codec's continuous latents, plus a
+  cross-entropy for stop or control tokens where the model has them
+  (LongCat-AudioDiT, VoxCPM, Ming, VibeVoice, Echo-TTS and others).
+
+Adapters go on the part that generates speech; codecs and text encoders stay
+frozen. Training uses the utterance's own text and voice, without a separate
+speaker reference. Models that cannot be trained from audio and text alone,
+such as Kokoro, which needs phoneme alignments, are rejected with the reason.
+A new family is one class in `mlx_vlm/trainer/tts/models.py`
+(`objective`, `prepare_example`, `forward_logits`); a model can also define
+`training_objective`, `prepare_example` and `forward_logits` itself.
+
 ## Saving and continuing training
 
 Checkpoints contain trainable weights and `adapter_config.json`, including
