@@ -39,7 +39,12 @@ from mlx.utils import tree_flatten, tree_map, tree_map_with_path
 from mlx_vlm import convert, embedding_loader
 from mlx_vlm.generate.ar import _make_cache
 from mlx_vlm.models.base import InputEmbeddingsFeatures, create_attention_mask
-from mlx_vlm.models.cache import KVCache, RotatingKVCache, make_prompt_cache
+from mlx_vlm.models.cache import (
+    ArraysCache,
+    KVCache,
+    RotatingKVCache,
+    make_prompt_cache,
+)
 from mlx_vlm.models.lfm2_encoder import Model as Lfm2Encoder
 from mlx_vlm.utils import (
     _drop_modules_without_weights,
@@ -9590,6 +9595,146 @@ def test_qwen3_5_attention_forwards_rope_parameters(omit_original_max):
         QWEN3_5_YARN_HF_ATTENTION_FACTOR, rel=1e-6
     )
     assert not rotary.fused_apply
+
+
+QWEN3_5_NON_PERIODIC_LAYER_TYPES = [
+    "linear_attention",
+    "full_attention",
+    "full_attention",
+    "linear_attention",
+    "linear_attention",
+]
+
+
+def _qwen3_5_tiny_text_config(module, **overrides):
+    params = dict(
+        model_type="qwen3_5_text",
+        hidden_size=32,
+        intermediate_size=64,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=8,
+        linear_value_head_dim=8,
+        linear_conv_kernel_dim=4,
+        num_hidden_layers=5,
+        num_attention_heads=2,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        num_key_value_heads=1,
+        max_position_embeddings=128,
+        head_dim=16,
+    )
+    if module.__name__.endswith("qwen3_5_moe"):
+        del params["intermediate_size"]
+        params.update(
+            num_experts=4,
+            num_experts_per_tok=2,
+            shared_expert_intermediate_size=16,
+            moe_intermediate_size=16,
+        )
+    params.update(overrides)
+    return module.TextConfig(**params)
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_moe"])
+def test_qwen3_5_layer_types_non_periodic(family):
+    module = importlib.import_module(f"mlx_vlm.models.{family}")
+    config = _qwen3_5_tiny_text_config(
+        module,
+        full_attention_interval=None,
+        layer_types=QWEN3_5_NON_PERIODIC_LAYER_TYPES,
+    )
+    model = module.LanguageModel(config)
+
+    assert [layer.is_linear for layer in model.model.layers] == [
+        layer_type == "linear_attention"
+        for layer_type in QWEN3_5_NON_PERIODIC_LAYER_TYPES
+    ]
+    assert model.model.fa_idx == 1
+    for layer in model.model.layers:
+        assert hasattr(layer, "linear_attn") != hasattr(layer, "self_attn")
+
+    cache = model.make_cache()
+    assert [isinstance(c, ArraysCache) for c in cache] == [
+        layer_type == "linear_attention"
+        for layer_type in QWEN3_5_NON_PERIODIC_LAYER_TYPES
+    ]
+
+    position_ids = mx.broadcast_to(mx.arange(4)[None, None, :], (3, 1, 4))
+    hidden = model.model(
+        mx.array([[1, 2, 3, 4]]), cache=cache, position_ids=position_ids
+    )
+    mx.eval(hidden)
+    assert hidden.shape == (1, 4, config.hidden_size)
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_moe"])
+def test_qwen3_5_layer_types_absent_keeps_periodic_layout(family):
+    module = importlib.import_module(f"mlx_vlm.models.{family}")
+    config = _qwen3_5_tiny_text_config(module, full_attention_interval=2)
+    assert config.layer_types is None
+    model = module.LanguageModel(config)
+
+    assert [layer.is_linear for layer in model.model.layers] == [
+        True,
+        False,
+        True,
+        False,
+        True,
+    ]
+    assert model.model.fa_idx == 1
+
+    explicit = module.LanguageModel(
+        _qwen3_5_tiny_text_config(
+            module,
+            full_attention_interval=2,
+            layer_types=[
+                "linear_attention" if (i + 1) % 2 else "full_attention"
+                for i in range(5)
+            ],
+        )
+    )
+    assert [layer.is_linear for layer in explicit.model.layers] == [
+        layer.is_linear for layer in model.model.layers
+    ]
+    assert explicit.model.fa_idx == model.model.fa_idx
+
+
+@pytest.mark.parametrize("family", ["qwen3_5", "qwen3_5_moe"])
+def test_qwen3_5_layer_types_length_mismatch_raises(family):
+    module = importlib.import_module(f"mlx_vlm.models.{family}")
+    with pytest.raises(ValueError, match="layer_types has 2 entries"):
+        _qwen3_5_tiny_text_config(
+            module,
+            full_attention_interval=None,
+            layer_types=["linear_attention", "full_attention"],
+        )
+
+
+def test_qwen3_5_layer_types_from_checkpoint_config_dict():
+    module = importlib.import_module("mlx_vlm.models.qwen3_5")
+    config = module.TextConfig.from_dict(
+        {
+            "model_type": "qwen3_5_text",
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "linear_num_value_heads": 4,
+            "linear_num_key_heads": 2,
+            "linear_key_head_dim": 8,
+            "linear_value_head_dim": 8,
+            "linear_conv_kernel_dim": 4,
+            "num_hidden_layers": 5,
+            "num_attention_heads": 2,
+            "rms_norm_eps": 1e-6,
+            "vocab_size": 64,
+            "num_key_value_heads": 1,
+            "max_position_embeddings": 128,
+            "full_attention_interval": None,
+            "layer_types": QWEN3_5_NON_PERIODIC_LAYER_TYPES,
+        }
+    )
+    assert config.full_attention_interval is None
+    assert config.layer_types == QWEN3_5_NON_PERIODIC_LAYER_TYPES
 
 
 class TestGemma4PerLayerConfig:
