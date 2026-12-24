@@ -34,6 +34,7 @@ from .mtp import (
     _mtp_shared_kv_from_prompt_cache,
     _mtp_verify_target,
     _MTPVerifyResult,
+    _select_mtp_inputs,
     _speculative_walk_batch_deferred_greedy,
     _speculative_walk_deferred_greedy,
 )
@@ -111,6 +112,7 @@ def make_speculative_batch(
     greedy_sampling: bool = False,
     shared_kv_states: Optional[dict] = None,
     prompt_tokens: Optional[mx.array] = None,
+    mtp_inputs=None,
     rope_deltas: Optional[mx.array] = None,
 ):
     """Build a decoder that owns per-request state and supports row changes."""
@@ -123,6 +125,7 @@ def make_speculative_batch(
             shared_kv_states=shared_kv_states,
             prompt_tokens=prompt_tokens,
             rope_deltas=rope_deltas,
+            mtp_inputs=mtp_inputs,
         )
     return batch_type(
         model=model,
@@ -164,9 +167,15 @@ class SpeculativePrefill:
     """Retain the target features needed by a drafter across prompt chunks."""
 
     def __init__(self, draft_kind, drafter):
+        self.capture_inputs = draft_kind == "mtp" and getattr(
+            drafter, "supports_mtp_prompt_inputs", False
+        )
+        self.prompt_tokens = None
+        self.mtp_inputs = None
         self.kwargs = (
             speculative_prefill_kwargs(draft_kind, drafter)
-            if drafter is not None and draft_kind in ("dflash", "eagle3")
+            if self.capture_inputs
+            or (drafter is not None and draft_kind in ("dflash", "eagle3"))
             else {}
         )
         self.chunks = []
@@ -189,6 +198,15 @@ class SpeculativePrefill:
                 break
             remaining -= length
 
+    def capture(self, tokens, embeds, kwargs):
+        if self.capture_inputs:
+            self.prompt_tokens = tokens
+            self.mtp_inputs = dict(
+                inputs_embeds=embeds,
+                position_ids=kwargs.get("position_ids"),
+                rope_deltas=kwargs.get("rope_deltas"),
+            )
+
     def append(self, output):
         if self.kwargs:
             hidden = output.hidden_states
@@ -198,7 +216,14 @@ class SpeculativePrefill:
     def filter(self, keep: List[int]):
         if not keep:
             self.chunks.clear()
-        elif self.chunks:
+            self.prompt_tokens = None
+            self.mtp_inputs = None
+            return
+        if self.mtp_inputs:
+            indices = mx.array(keep, dtype=mx.int32)
+            self.prompt_tokens = self.prompt_tokens[indices]
+            self.mtp_inputs = _select_mtp_inputs(self.mtp_inputs, indices)
+        if self.chunks:
             indices = mx.array(keep, dtype=mx.int32)
             self.chunks = [
                 [hidden[indices] for hidden in chunk] for chunk in self.chunks
@@ -248,6 +273,7 @@ def run_speculative_server_rounds(
     shared_kv_states: Optional[dict] = None,
     eos_token_ids: Optional[set] = None,
     prompt_tokens: Optional[mx.array] = None,
+    mtp_inputs=None,
     row_ids: Optional[List[int]] = None,
     thinking_budget_criteria: Optional[List[Any]] = None,
 ) -> Generator[Tuple[List[Optional[int]], None], None, None]:
@@ -301,6 +327,7 @@ def run_speculative_server_rounds(
             hidden,
             shared_kv_states,
             prompt_tokens=prompt_tokens,
+            mtp_inputs=mtp_inputs,
             thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=first_bonus,
             max_tokens=max_tokens,
@@ -365,6 +392,7 @@ def run_speculative_rounds(
     logprobs: mx.array,
     last_outputs: Any,
     *,
+    mtp_inputs=None,
     draft_kind: str,
     max_tokens: int,
     sampler: Callable[[mx.array], mx.array],
@@ -390,6 +418,7 @@ def run_speculative_rounds(
                 hidden,
                 shared_kv_states,
                 prompt_tokens=input_ids,
+                mtp_inputs=mtp_inputs,
                 thinking_budget_criteria=thinking_budget_criteria,
                 first_bonus=bonus,
                 max_tokens=max_tokens,
@@ -418,6 +447,7 @@ def run_speculative_rounds(
                 hidden,
                 shared_kv_states,
                 prompt_tokens=input_ids,
+                mtp_inputs=mtp_inputs,
                 thinking_budget_criteria=[
                     copy(thinking_budget_criteria) for _ in range(B)
                 ],

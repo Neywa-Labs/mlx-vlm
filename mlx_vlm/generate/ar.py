@@ -30,6 +30,7 @@ from ..sample_utils import (
     make_sampler,
     top_p_sampling,
 )
+from ..speculative.mtp import _select_mtp_inputs
 from ..speculative.utils import (
     SpeculativePrefill,
     make_speculative_batch,
@@ -478,6 +479,7 @@ def generate_step(
             }
         )
         kwargs.update(explicit_prompt_metadata)
+        speculative_prefill.capture(input_ids, inputs_embeds, kwargs)
         image_spans = _prepare_image_prefill(model.language_model, input_ids, kwargs)
         policy_kwargs = kwargs
         if speculative_prefill_capture_kwargs:
@@ -571,6 +573,8 @@ def generate_step(
     # Speculative decoding
     if draft_model is not None:
         last_outputs = speculative_prefill.finish(last_outputs)
+        if speculative_prefill.prompt_tokens is not None:
+            input_ids = speculative_prefill.prompt_tokens
         yield from run_speculative_rounds(
             model,
             draft_model,
@@ -579,6 +583,7 @@ def generate_step(
             y,
             logprobs,
             last_outputs,
+            mtp_inputs=speculative_prefill.mtp_inputs,
             draft_kind=draft_kind,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -1668,6 +1673,7 @@ class SpeculativeGenerationBatch:
         shared_kv_states: Optional[dict],
         prompt_tokens: mx.array,
         *,
+        mtp_inputs=None,
         draft_block_size: Optional[int] = None,
         token_dtype: mx.Dtype = mx.int32,
         greedy_sampling: bool = False,
@@ -1686,6 +1692,7 @@ class SpeculativeGenerationBatch:
         self.hidden = hidden
         self.shared_kv_states = shared_kv_states
         self.prompt_tokens = prompt_tokens
+        self.mtp_inputs = mtp_inputs
         self.draft_block_size = draft_block_size
         self.token_dtype = token_dtype
         self.greedy_sampling = greedy_sampling
@@ -1722,6 +1729,7 @@ class SpeculativeGenerationBatch:
         self.hidden = None
         self.shared_kv_states = None
         self.prompt_tokens = None
+        self.mtp_inputs = None
         self._batch_state = None
         self._batch_rows = []
         self._pending_first = []
@@ -1802,9 +1810,11 @@ class SpeculativeGenerationBatch:
             greedy_sampling=self.greedy_sampling,
             shared_kv_states=self.shared_kv_states,
             prompt_tokens=self.prompt_tokens,
+            mtp_inputs=self.mtp_inputs,
             rope_deltas=getattr(self, "_rope_deltas", None),
         )
         self.hidden = self.shared_kv_states = self.prompt_tokens = None
+        self.mtp_inputs = None
 
     def _prune_batch_state(self):
         keep = [i for i, row in enumerate(self._batch_rows) if not self._finished[row]]
@@ -1818,6 +1828,8 @@ class SpeculativeGenerationBatch:
                 self.hidden = self.hidden[indices]
                 if self.prompt_tokens is not None:
                     self.prompt_tokens = self.prompt_tokens[indices]
+                if self.mtp_inputs:
+                    self.mtp_inputs = _select_mtp_inputs(self.mtp_inputs, indices)
                 if self.shared_kv_states:
                     self.shared_kv_states = {
                         key: (keys[indices], values[indices])
@@ -1933,6 +1945,7 @@ class SpeculativeGenerationBatch:
             shared_kv_states=self.shared_kv_states,
             eos_token_ids=None,
             prompt_tokens=self.prompt_tokens,
+            mtp_inputs=self.mtp_inputs,
             row_ids=[0] * len(self._all_uids),
             thinking_budget_criteria=self.thinking_budget_criteria,
         )
@@ -2085,6 +2098,9 @@ class PromptProcessingBatch:
         )
         self._inputs_embeds = inputs_embeds
         self._prompt_kwargs = dict(prompt_kwargs or {})
+        self._speculative_prefill.capture(
+            self._input_ids, inputs_embeds, self._prompt_kwargs
+        )
         self._prompt_length_aware_keys: List[str] = []
         if self._prompt_kwargs and self._inputs_embeds is not None:
             prompt_batch = self._inputs_embeds.shape[0]
@@ -2631,7 +2647,12 @@ class PromptProcessingBatch:
                 shared_kv_states=(
                     output.shared_kv_states if self.draft_kind == "mtp" else None
                 ),
-                prompt_tokens=self._input_ids,
+                prompt_tokens=(
+                    self._speculative_prefill.prompt_tokens
+                    if self._speculative_prefill.prompt_tokens is not None
+                    else self._input_ids
+                ),
+                mtp_inputs=self._speculative_prefill.mtp_inputs,
                 draft_block_size=self.draft_block_size,
                 token_dtype=self._input_ids.dtype,
                 greedy_sampling=self.greedy_sampling,
