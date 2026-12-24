@@ -1,7 +1,7 @@
 """Online group-relative optimization settings."""
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import ClassVar
 
 from mlx_vlm.trainer.vlm.config import VLMTrainConfig
@@ -24,6 +24,19 @@ class GRPOTrainConfig(VLMTrainConfig):
     importance_sampling_level: str = "token"
     logit_chunk_size: int = 128
     end_answer_token: str = ""
+    max_tool_turns: int = field(
+        default=4,
+        metadata={
+            "help": "Tool-call rounds per completion when tool functions are given."
+        },
+    )
+    tool_parser: str | None = field(
+        default=None,
+        metadata={
+            "help": "Tool-call format (mlx_vlm.tools parser); inferred from the "
+            "chat template when None."
+        },
+    )
 
     def validate(self):
         super().validate()
@@ -52,6 +65,14 @@ class GRPOTrainConfig(VLMTrainConfig):
             raise ValueError("grpo_loss_type must be grpo, bnpo, or dr_grpo.")
         if self.importance_sampling_level not in {"token", "sequence"}:
             raise ValueError("importance_sampling_level must be token or sequence.")
+        if self.max_tool_turns < 0:
+            raise ValueError("max_tool_turns must be nonnegative.")
+        if self.tool_parser is not None:
+            from mlx_vlm.tools.registry import SPECS
+
+            names = sorted(spec.name for spec in SPECS)
+            if self.tool_parser not in names:
+                raise ValueError(f"tool_parser must be one of {names}.")
 
 
 # Backwards-compatible name.
