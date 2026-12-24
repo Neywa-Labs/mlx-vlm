@@ -54,7 +54,12 @@ from mlx_vlm.token_classification import (
     load_token_classification_model,
     load_token_classifier,
 )
-from mlx_vlm.utils import get_model_and_args, load_config, update_module_configs
+from mlx_vlm.utils import (
+    get_model_and_args,
+    get_model_type,
+    load_config,
+    update_module_configs,
+)
 
 EXTRACTION_DATA = json.loads(
     Path(__file__).with_name("extraction_cases.json").read_text()
@@ -317,12 +322,14 @@ def test_quantized_encoder_still_runs():
     assert bool(mx.all(mx.isfinite(encoded.astype(mx.float32))))
 
 
-def _write_checkpoint(root, *, sidecar=True, inline=False):
+def _write_checkpoint(
+    root, *, sidecar=True, inline=False, architecture="BoundaryExtractor"
+):
     encoder = {"vocab_size": 128, "hidden_size": 64, "num_attention_heads": 4}
     config = {
         "model_type": "extractor",
         "architecture": "boundary",
-        "architectures": ["BoundaryExtractor"],
+        "architectures": [architecture],
     }
     if inline:
         config["encoder_config"] = encoder
@@ -338,8 +345,13 @@ def _write_checkpoint(root, *, sidecar=True, inline=False):
     [(True, False), (False, True), (False, False)],
     ids=["sidecar", "inline", "missing"],
 )
-def test_gliner_encoder_config_loading(tmp_path, sidecar, inline):
-    root = _write_checkpoint(tmp_path, sidecar=sidecar, inline=inline)
+@pytest.mark.parametrize(
+    "architecture", ["BoundaryExtractor", "Gliner2ForSchemaExtraction"]
+)
+def test_gliner_encoder_config_loading(tmp_path, sidecar, inline, architecture):
+    root = _write_checkpoint(
+        tmp_path, sidecar=sidecar, inline=inline, architecture=architecture
+    )
     if sidecar or inline:
         assert load_config(root)["encoder_config"]["hidden_size"] == 64
     else:
@@ -347,16 +359,30 @@ def test_gliner_encoder_config_loading(tmp_path, sidecar, inline):
             load_config(root)
 
 
-def test_boundary_architecture_selects_the_gliner_module():
+@pytest.mark.parametrize(
+    "model_type,architecture",
+    [("extractor", "BoundaryExtractor"), ("gliner2", "Gliner2ForSchemaExtraction")],
+)
+def test_boundary_architecture_selects_the_gliner_module(model_type, architecture):
     _, model_type = get_model_and_args(
         {
-            "model_type": "extractor",
+            "model_type": model_type,
             "architecture": "boundary",
-            "architectures": ["BoundaryExtractor"],
+            "architectures": [architecture],
         }
     )
 
     assert model_type == "gliner2_5"
+
+
+def test_span_gliner2_checkpoint_is_not_routed_to_the_boundary_port():
+    config = {
+        "model_type": "gliner2",
+        "architecture": "span",
+        "architectures": ["Gliner2ForSchemaExtraction"],
+    }
+
+    assert get_model_type(config) != "gliner2_5"
 
 
 def _privacy_config(**overrides):

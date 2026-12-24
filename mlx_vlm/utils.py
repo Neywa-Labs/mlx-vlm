@@ -208,6 +208,14 @@ def _language_model_quantization_config(model):
     return getattr(module, "make_quantization_config", None)
 
 
+def _is_gliner2_5(config: dict) -> bool:
+    """GLiNER2.5 boundary checkpoints, under the old or current architecture name."""
+    architectures = set(config.get("architectures") or ())
+    return bool(
+        architectures & {"BoundaryExtractor", "Gliner2ForSchemaExtraction"}
+    ) and (config.get("architecture", "boundary") == "boundary")
+
+
 def get_model_type(config: dict) -> Optional[str]:
     """Normalize the architecture declared by a checkpoint without importing it."""
     raw_model_type = config.get("model_type") or config.get("speculators_model_type")
@@ -230,7 +238,7 @@ def get_model_type(config: dict) -> Optional[str]:
         model_type = "lfm2_encoder"
     elif "RadioMBartPrefixForCausalLM" in architectures:
         model_type = "nemotron_parse_v3_5"
-    elif "BoundaryExtractor" in architectures:
+    elif _is_gliner2_5(config):
         model_type = "gliner2_5"
     elif model_type in {"deepseek_vl_v2", "deepseekocr"} and (
         "UnlimitedSVGForCausalLM" in architectures
@@ -1105,7 +1113,7 @@ def load_config(model_path: Union[str, Path], **kwargs) -> dict:
     # GLiNER2.5 ships its encoder config in a sidecar directory instead of
     # inline, so fold it in alongside the other config files. Raised outside the
     # block above so the missing file is not reported as a missing config.json.
-    if "BoundaryExtractor" in (config.get("architectures") or ()):
+    if _is_gliner2_5(config):
         if "encoder_config" not in config:
             encoder_config_path = model_path / "encoder_config" / "config.json"
             if not encoder_config_path.is_file():
