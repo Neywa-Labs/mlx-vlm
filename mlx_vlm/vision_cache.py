@@ -67,6 +67,8 @@ class VisionFeatureCache:
         elif isinstance(image_source, list):
             return tuple(self._make_key(img) for img in image_source)
         elif isinstance(image_source, Image.Image):
+            # Lazy decoding can normalize the palette and transparency metadata.
+            pixels = image_source.tobytes()
             palette = image_source.palette
             metadata = (
                 image_source.mode,
@@ -75,7 +77,7 @@ class VisionFeatureCache:
                 image_source.info.get("transparency"),
             )
             digest = hashlib.sha256(repr(metadata).encode())
-            digest.update(image_source.tobytes())
+            digest.update(pixels)
             return f"pil:{digest.hexdigest()[:16]}"
         elif hasattr(image_source, "tobytes"):
             digest = hashlib.sha256(image_source.tobytes()).hexdigest()[:16]

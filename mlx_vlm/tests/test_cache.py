@@ -2006,6 +2006,23 @@ class TestVisionFeatureCache:
         assert cache.get(tall) is None
         assert cache.get(wide.copy()) is features
 
+    def test_lazy_palette_image_key_is_stable_after_loading(self):
+        from io import BytesIO
+
+        from PIL import Image
+
+        source = Image.new("P", (2, 2))
+        source.putpalette([255, 0, 0] + [0] * 765)
+        buffer = BytesIO()
+        source.save(buffer, format="BMP")
+        buffer.seek(0)
+        with Image.open(buffer) as image:
+            cache = VisionFeatureCache()
+            features = mx.ones((1, 2, 3))
+            cache.put(image, features)
+
+            assert cache.get(image) is features
+
     def test_pil_images_with_different_palettes_do_not_collide(self):
         from PIL import Image
 
