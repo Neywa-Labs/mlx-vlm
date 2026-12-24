@@ -7,13 +7,23 @@ from typing import Any
 import regex as re
 
 # Mistral emits two official tool-call shapes after the [TOOL_CALLS] marker:
-#   - v11/tekken tokenizer: ``name[ARGS]{json}`` (Mistral-Small-3.x, Devstral)
+#   - v11/tekken tokenizer: ``name[ARGS]{json}`` (Mistral-Small-3.x, Devstral),
+#     or ``name[CALL_ID]id[ARGS]{json}`` in some versions
 #   - classic v3 tokenizer: a JSON array ``[{"name": ..., "arguments": ...}]``
 #     (Mistral-7B-v0.3, Mixtral, Ministral-8B)
-_tool_header = re.compile(r"\s*([\w.-]+)\[ARGS\]\s*")
+_tool_header = re.compile(r"\s*([\w.-]+)(?:\[CALL_ID\][^\[\]]+)?\[ARGS\]\s*")
 
 tool_call_start = "[TOOL_CALLS]"
 tool_call_end = ""
+
+
+def _json_arguments(call: dict[str, Any]) -> dict[str, Any]:
+    arguments = call.get("arguments") or {}
+    if isinstance(arguments, str):
+        arguments = json.loads(arguments) or {}
+    if not isinstance(arguments, dict):
+        raise ValueError("Mistral tool arguments must be an object")
+    return arguments
 
 
 def parse_tool_call(text: str, tools: Any | None = None):
@@ -45,5 +55,5 @@ def parse_tool_call(text: str, tools: Any | None = None):
 
     calls = parsed if isinstance(parsed, list) else [parsed]
     if calls and all(isinstance(c, dict) and "name" in c for c in calls):
-        return [dict(name=c["name"], arguments=c.get("arguments", {})) for c in calls]
+        return [dict(name=c["name"], arguments=_json_arguments(c)) for c in calls]
     raise ValueError(f"Could not parse tool call from: {text}")

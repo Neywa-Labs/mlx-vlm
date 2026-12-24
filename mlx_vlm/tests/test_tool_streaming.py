@@ -444,3 +444,38 @@ def test_token_limit_preserves_incomplete_stream_status():
         '<tool_call>{"name":"write_file","arguments":{"content":"unfinished'
     )
     assert state.finish([], incomplete=True) == []
+
+
+@pytest.mark.parametrize(
+    "text, expected",
+    [
+        (
+            '[TOOL_CALLS]add[CALL_ID]123456789[ARGS]{"a": 1}'
+            "[TOOL_CALLS]get-time[CALL_ID]call-0002[ARGS]{}",
+            [("add", {"a": 1}), ("get-time", {})],
+        ),
+        (
+            r'[TOOL_CALLS] [{"name": "add", "arguments": "{\"a\": 1}"}]',
+            [("add", {"a": 1})],
+        ),
+        (
+            '[TOOL_CALLS] [{"name": "now", "arguments": null},'
+            ' {"name": "today", "arguments": ""}]',
+            [("now", {}), ("today", {})],
+        ),
+        ('[TOOL_CALLS] [{"name": "add", "arguments": [1]}]', []),
+        ('[TOOL_CALLS] [{"name": "add", "arguments": "{"}]', []),
+    ],
+    ids=[
+        "call-ids",
+        "string-arguments",
+        "empty-arguments",
+        "list-arguments",
+        "invalid-string",
+    ],
+)
+def test_mistral_call_ids_and_json_arguments(text, expected):
+    result = process_tool_calls(text, load_tool_module("mistral"), None)
+    calls = [call["function"] for call in result.calls]
+    assert [(c["name"], json.loads(c["arguments"])) for c in calls] == expected
+    assert bool(result.errors) == (not expected)
