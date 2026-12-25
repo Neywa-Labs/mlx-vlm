@@ -826,6 +826,7 @@ def _qwen_vl_video_kwargs(
 
 
 class Qwen3VLProcessor(ProcessorMixin):
+    batch_pixel_limit_processor = Qwen3VLImageProcessor
     attributes = ["image_processor", "tokenizer", "video_processor"]
     valid_kwargs = ["chat_template"]
     image_processor_class = "AutoImageProcessor"
