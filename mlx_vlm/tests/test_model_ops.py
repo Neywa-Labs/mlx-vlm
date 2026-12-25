@@ -49,6 +49,7 @@ from mlx_vlm.models.rope_utils import (
     mrope_position_selector,
 )
 from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwitchLinear
+from mlx_vlm.quant.awq import _fold_into_linear, _fold_into_norm
 from mlx_vlm.quant_utils import dequantize_model
 from mlx_vlm.quantization.checkpoint import (
     _transform_compressed_tensors_weights,
@@ -1751,6 +1752,40 @@ def test_block_fp8_checkpoint_sanitization(family):
     assert sanitized[output_key].dtype == mx.bfloat16
     assert mx.array_equal(sanitized[output_key], expected).item()
     assert mx.array_equal(model.sanitize(dict(sanitized))[output_key], expected).item()
+
+
+@pytest.mark.parametrize("source", ["rmsnorm", "linear", "linear_with_bias"])
+def test_awq_fold_preserves_outputs(source):
+    # Test the folding algebra independently of reduced-precision GPU matmuls.
+    with mx.stream(mx.cpu):
+        mx.random.seed(0)
+        if source == "rmsnorm":
+            width = 32
+            prev = nn.RMSNorm(width)
+            prev.weight = mx.random.uniform(0.5, 1.5, (width,))
+            x_dim, out_dim = width, 8
+            fold = _fold_into_norm
+        else:
+            width = 24
+            x_dim, out_dim = 16, 16
+            prev = nn.Linear(x_dim, width, bias=source == "linear_with_bias")
+            fold = _fold_into_linear
+
+        first = nn.Linear(width, out_dim, bias=False)
+        x = mx.random.normal((4, x_dim))
+        scale = mx.random.uniform(0.3, 3.0, (width,))
+        projections = [first, nn.Linear(width, 4, bias=False)]
+        hidden = prev(x)
+        expected = [layer(hidden) for layer in projections]
+        mx.eval(hidden, *expected)
+
+        fold(prev, projections, scale)
+
+        # An unchanged pair of layers would also preserve the final outputs.
+        folded = prev(x)
+        assert mx.allclose(folded, hidden / scale, atol=1e-6).item()
+        for layer, reference in zip(projections, expected):
+            assert mx.max(mx.abs(layer(folded) - reference)).item() < 1e-4
 
 
 def test_fp8_reconstruction_requantizes_to_native_mxfp8():
