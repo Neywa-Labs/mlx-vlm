@@ -9,6 +9,7 @@ import inspect
 import json
 import logging
 import math
+import mmap
 import os
 import secrets
 import signal
@@ -7605,6 +7606,143 @@ class TestDeepseekV41EndToEnd(unittest.TestCase):
                 exported = str(path / "export.safetensors")
                 lazy.save_weights(exported)
                 self.assertIn(prefix + "weight", mx.load(exported))
+
+    def test_engram_offloading_advises_random_and_prefetches_before_copying(self):
+        from mlx_vlm.models.deepseek_v41 import engram
+
+        events = []
+
+        class Table:
+            def __init__(self, data, name):
+                self._data = data
+                self.name = name
+
+            def __getitem__(self, rows):
+                events.append(
+                    (
+                        "copy",
+                        self.name,
+                        rows.tolist() if isinstance(rows, np.ndarray) else rows,
+                    )
+                )
+                return self._data[rows]
+
+        # Verify MADV_RANDOM is requested once per mapped array on open.
+        random_calls = []
+        fake_map = SimpleNamespace(madvise=lambda advice: random_calls.append(advice))
+        madv_random = getattr(mmap, "MADV_RANDOM", 1)
+        with patch.object(mmap, "MADV_RANDOM", madv_random, create=True):
+            engram._advise_random(SimpleNamespace(_mmap=fake_map))
+        self.assertEqual(random_calls, [madv_random])
+
+        # Verify _read_rows prefetches every array with deduplicated row ids
+        # before copying from the first array, and skips prefetch for slices.
+        embed = engram.OffloadedEngramEmbedding.__new__(engram.OffloadedEngramEmbedding)
+        embed._arrays = {
+            "weight": Table(np.arange(32, dtype=np.uint32).reshape(8, 4), "weight"),
+            "scales": Table(np.arange(16, dtype=np.uint8).reshape(8, 2), "scales"),
+            "biases": Table(np.arange(16, dtype=np.uint16).reshape(8, 2), "biases"),
+        }
+        embed._dtypes = {
+            "weight": mx.uint32,
+            "scales": mx.uint8,
+            "biases": mx.bfloat16,
+        }
+
+        with (
+            patch.object(
+                engram,
+                "_prefetch_rows",
+                side_effect=lambda table, rows: events.append(
+                    ("prefetch", table.name, rows.tolist())
+                ),
+            ),
+            mx.stream(mx.cpu),
+        ):
+            out = embed._read_rows(np.array([[5, 2, 5], [1, 2, 1]], dtype=np.int32))
+            self.assertEqual(out["weight"].shape, (2, 3, 4))
+
+        self.assertEqual(
+            events,
+            [
+                ("prefetch", "weight", [1, 2, 5]),
+                ("prefetch", "scales", [1, 2, 5]),
+                ("prefetch", "biases", [1, 2, 5]),
+                ("copy", "weight", [[5, 2, 5], [1, 2, 1]]),
+                ("copy", "scales", [[5, 2, 5], [1, 2, 1]]),
+                ("copy", "biases", [[5, 2, 5], [1, 2, 1]]),
+            ],
+        )
+
+        events.clear()
+        with (
+            patch.object(
+                engram,
+                "_prefetch_rows",
+                side_effect=lambda table, rows: events.append(
+                    ("prefetch", table.name, rows.tolist())
+                ),
+            ),
+            mx.stream(mx.cpu),
+        ):
+            embed._read_rows(slice(0, 4))
+        self.assertEqual(
+            events,
+            [
+                ("copy", "weight", slice(0, 4)),
+                ("copy", "scales", slice(0, 4)),
+                ("copy", "biases", slice(0, 4)),
+            ],
+        )
+
+    def test_engram_prefetch_covers_rows_over_2gib_and_ignores_oserror(self):
+        from mlx_vlm.models.deepseek_v41 import engram
+
+        page = mmap.PAGESIZE
+        calls = []
+        # 80-byte rows starting 40 bytes before the second page of the map.
+        table = SimpleNamespace(
+            shape=(40_000_000, 20),
+            itemsize=4,
+            offset=3 * mmap.ALLOCATIONGRANULARITY + page - 40,
+            _mmap=SimpleNamespace(madvise=lambda *args: calls.append(args)),
+        )
+        # Last row starts past 2 GiB, where int32 byte offsets would overflow.
+        rows = np.array([0, 1, 2, 1000, 30_000_000], dtype=np.int32)
+        madv_willneed = getattr(mmap, "MADV_WILLNEED", 3)
+        with patch.object(mmap, "MADV_WILLNEED", madv_willneed, create=True):
+            engram._prefetch_rows(table, rows)
+
+        self.assertTrue(all(advice == madv_willneed for advice, _, _ in calls))
+        self.assertTrue(all(start % page == 0 for _, start, _ in calls))
+        self.assertTrue(all(size <= page + 80 for _, _, size in calls))
+        for row in rows.tolist():
+            first = page - 40 + row * 80
+            self.assertTrue(
+                any(s <= first and first + 80 <= s + size for _, s, size in calls)
+            )
+
+        # Advice is optional: refused or unsupported madvise must not fail.
+        def refuse(*args):
+            raise OSError("refused")
+
+        table._mmap = SimpleNamespace(madvise=refuse)
+        with patch.object(mmap, "MADV_WILLNEED", madv_willneed, create=True):
+            engram._prefetch_rows(table, rows)
+        engram._advise_random(table)
+
+        calls.clear()
+        table._mmap = SimpleNamespace(madvise=lambda *args: calls.append(args))
+        had_willneed = hasattr(mmap, "MADV_WILLNEED")
+        orig_willneed = getattr(mmap, "MADV_WILLNEED", None)
+        try:
+            if had_willneed:
+                delattr(mmap, "MADV_WILLNEED")
+            engram._prefetch_rows(table, rows)
+        finally:
+            if had_willneed:
+                setattr(mmap, "MADV_WILLNEED", orig_willneed)
+        self.assertEqual(calls, [])
 
     def test_fp8_scale_layouts_decode_exactly(self):
         from mlx_vlm.models.deepseek_v41.deepseek_v41 import _pack_source_weight
