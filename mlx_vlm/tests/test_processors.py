@@ -5630,6 +5630,107 @@ class TestLoadVideo:
         assert metadata.timestamps[0] == pytest.approx(0.0)
         assert metadata.timestamps[-1] == pytest.approx(20.0, abs=0.05)
 
+    def test_requested_interval_keeps_only_those_source_frames(self, tmp_path):
+        cv2 = pytest.importorskip("cv2")
+        colors = (
+            (255, 0, 0),
+            (0, 255, 0),
+            (0, 0, 255),
+            (255, 255, 0),
+            (255, 0, 255),
+            (0, 255, 255),
+        )
+        path = tmp_path / "six.mp4"
+        writer = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*"mp4v"), 1.0, (32, 32)
+        )
+        for rgb in colors:
+            frame = np.full((32, 32, 3), rgb[::-1], np.uint8)
+            writer.write(frame)
+        writer.release()
+
+        clipped, metadata = load_video(
+            str(path),
+            fps=1.0,
+            nframes=3,
+            frame_factor=1,
+            start_time=2,
+            end_time=4,
+        )
+        assert metadata.frames_indices == [2, 3, 4]
+        assert metadata.duration == pytest.approx(6.0)
+        assert metadata.sampled_duration == pytest.approx(3.0)
+        assert metadata.sampled_fps == pytest.approx(1.0)
+        names = ("red", "green", "blue", "yellow", "magenta", "cyan")
+
+        def nearest(pixel):
+            return names[
+                min(
+                    range(len(colors)),
+                    key=lambda i: sum(
+                        (int(a) - b) ** 2 for a, b in zip(pixel, colors[i])
+                    ),
+                )
+            ]
+
+        assert [nearest(frame[:, 0, 0]) for frame in clipped] == [
+            "blue",
+            "yellow",
+            "magenta",
+        ]
+        assert metadata.timestamps == pytest.approx([2.0, 3.0, 4.0])
+
+        _, zero = load_video(
+            str(path), nframes=1, frame_factor=1, start_time=0, end_time=1
+        )
+        assert zero.frames_indices == [0]
+
+        _, whole = load_video(str(path), nframes=6, frame_factor=1)
+        assert whole.frames_indices == [0, 1, 2, 3, 4, 5]
+        assert whole.sampled_duration is None
+        assert whole.sampled_fps == pytest.approx(1.0)
+
+        with pytest.raises(ValueError, match="Empty video interval"):
+            load_video(str(path), nframes=1, frame_factor=1, start_time=5, end_time=1)
+
+    def test_frame_sampler_receives_interval_relative_metadata(self, tmp_path):
+        cv2 = pytest.importorskip("cv2")
+        path = tmp_path / "six.mp4"
+        writer = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*"mp4v"), 1.0, (8, 8)
+        )
+        for i in range(6):
+            writer.write(np.full((8, 8, 3), i, np.uint8))
+        writer.release()
+
+        seen = {}
+
+        def sampler(metadata, **kwargs):
+            seen["total_num_frames"] = metadata.total_num_frames
+            seen["duration"] = metadata.duration
+            return np.array([0, metadata.total_num_frames - 1])
+
+        _, metadata = load_video(
+            str(path), frame_sampler=sampler, start_time=2, end_time=4
+        )
+        assert seen == {"total_num_frames": 3, "duration": pytest.approx(3.0)}
+        assert metadata.frames_indices == [2, 4]
+
+        for invalid_index in (-1, 3):
+
+            def out_of_interval_sampler(
+                metadata, invalid_index=invalid_index, **kwargs
+            ):
+                return np.array([invalid_index])
+
+            with pytest.raises(ValueError, match="requested 3-frame interval"):
+                load_video(
+                    str(path),
+                    frame_sampler=out_of_interval_sampler,
+                    start_time=2,
+                    end_time=4,
+                )
+
 
 class TestResolveVideoSampling:
     def test_processor_beats_defaults(self):
