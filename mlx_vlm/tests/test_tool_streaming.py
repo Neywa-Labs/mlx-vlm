@@ -464,6 +464,8 @@ def test_token_limit_preserves_incomplete_stream_status():
             [("now", {}), ("today", {})],
         ),
         ('[TOOL_CALLS] [{"name": "add", "arguments": [1]}]', []),
+        ('[TOOL_CALLS] [{"name": "add", "arguments": []}]', []),
+        ('[TOOL_CALLS] [{"name": "add", "arguments": "[]"}]', []),
         ('[TOOL_CALLS] [{"name": "add", "arguments": "{"}]', []),
     ],
     ids=[
@@ -471,6 +473,8 @@ def test_token_limit_preserves_incomplete_stream_status():
         "string-arguments",
         "empty-arguments",
         "list-arguments",
+        "empty-list",
+        "empty-list-string",
         "invalid-string",
     ],
 )

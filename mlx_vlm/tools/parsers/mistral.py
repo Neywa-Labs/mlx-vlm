@@ -18,9 +18,11 @@ tool_call_end = ""
 
 
 def _json_arguments(call: dict[str, Any]) -> dict[str, Any]:
-    arguments = call.get("arguments") or {}
+    arguments = call.get("arguments")
+    if arguments is None or arguments == "":
+        return {}
     if isinstance(arguments, str):
-        arguments = json.loads(arguments) or {}
+        arguments = json.loads(arguments)
     if not isinstance(arguments, dict):
         raise ValueError("Mistral tool arguments must be an object")
     return arguments
