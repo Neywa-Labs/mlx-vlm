@@ -53,6 +53,7 @@ def _tiny_config_dict(*, skip_vision: bool = False, use_pread_nocache: bool = Fa
             "num_hidden_layers": 1,
             "num_attention_heads": 2,
             "out_hidden_size": 64,
+            "max_image_size": 128,
             "skip_vision": skip_vision,
         },
         "text_config": {
@@ -290,6 +291,60 @@ def _make_random_raw_weights(cfg: ModelConfig, seed: int = 1234):
                     (tc.hidden_size,), 0.05
                 )
             weights[f"{ep}.unified_pre_gamma"] = rand_norm(tc.hidden_size)
+
+    if not cfg.skip_vision and cfg.vision_config is not None:
+        vc = cfg.vision_config
+        pos_edge = vc.max_image_size // vc.patch_size
+        merge_hidden = vc.hidden_size * (vc.spatial_merge_size**2)
+        weights["vit.embeddings.patch_embedding.weight"] = randn(
+            (vc.hidden_size, vc.num_channels, vc.patch_size, vc.patch_size), 0.05
+        )
+        if vc.add_patchemb_bias:
+            weights["vit.embeddings.patch_embedding.bias"] = randn(
+                (vc.hidden_size,), 0.02
+            )
+        weights["vit.embeddings.position_embedding.weight"] = randn(
+            (pos_edge * pos_edge + 1, vc.hidden_size), 0.05
+        )
+        for v_idx in range(vc.num_hidden_layers):
+            vp = f"vit.layers.{v_idx}"
+            weights[f"{vp}.input_layernorm.weight"] = rand_norm(vc.hidden_size)
+            weights[f"{vp}.input_layernorm.bias"] = randn((vc.hidden_size,), 0.02)
+            weights[f"{vp}.post_attention_layernorm.weight"] = rand_norm(vc.hidden_size)
+            weights[f"{vp}.post_attention_layernorm.bias"] = randn(
+                (vc.hidden_size,), 0.02
+            )
+            for proj in ("q_proj", "k_proj", "v_proj", "o_proj"):
+                weights[f"{vp}.self_attn.{proj}.weight"] = randn(
+                    (vc.hidden_size, vc.hidden_size), 0.08
+                )
+                weights[f"{vp}.self_attn.{proj}.bias"] = randn((vc.hidden_size,), 0.02)
+            weights[f"{vp}.mlp.dense_h_to_4h.weight"] = randn(
+                (vc.intermediate_size, vc.hidden_size), 0.08
+            )
+            weights[f"{vp}.mlp.dense_h_to_4h.bias"] = randn(
+                (vc.intermediate_size,), 0.02
+            )
+            weights[f"{vp}.mlp.dense_4h_to_h.weight"] = randn(
+                (vc.hidden_size, vc.intermediate_size), 0.08
+            )
+            weights[f"{vp}.mlp.dense_4h_to_h.bias"] = randn((vc.hidden_size,), 0.02)
+        weights["vit.perceive.norm.weight"] = rand_norm(vc.hidden_size)
+        weights["vit.perceive.proj.0.weight"] = randn(
+            (
+                merge_hidden,
+                vc.hidden_size,
+                vc.spatial_merge_size,
+                vc.spatial_merge_size,
+            ),
+            0.05,
+        )
+        weights["vit.perceive.proj.0.bias"] = randn((merge_hidden,), 0.02)
+        weights["vit.perceive.proj.2.weight"] = randn(
+            (vc.out_hidden_size, merge_hidden, 1, 1), 0.05
+        )
+        weights["vit.perceive.proj.2.bias"] = randn((vc.out_hidden_size,), 0.02)
+        weights["vit.perceive.image_newline"] = randn((vc.out_hidden_size,), 0.05)
 
     return weights
 
@@ -717,6 +772,7 @@ def test_config_and_cache_contract():
     assert cfg.text_config.routed_expert_hidden_size == 32
 
     model = Model(cfg)
+    assert model.vision_tower is not None
     caches = model.make_cache()
     assert len(caches) == 4
     assert isinstance(caches[0], HyV4FlashSparseCache)
@@ -731,11 +787,13 @@ def test_config_and_cache_contract():
     for c in caches:
         assert c.is_trimmable() is False
 
-    # Vision input rejection in text-only mode.
+    # Vision input rejection in text-only mode (skip_vision=True or vision_config=None).
+    text_only_model = Model(ModelConfig.from_dict(_tiny_config_dict(skip_vision=True)))
+    assert text_only_model.vision_tower is None
     with pytest.raises(NotImplementedError, match="text-only"):
-        model(mx.array([[1, 2, 3]]), pixel_values=mx.zeros((1, 3, 16, 16)))
+        text_only_model(mx.array([[1, 2, 3]]), pixel_values=mx.zeros((1, 3, 16, 16)))
     with pytest.raises(NotImplementedError, match="text-only"):
-        model.get_input_embeddings(
+        text_only_model.get_input_embeddings(
             mx.array([[1, 2, 3]]), pixel_values_videos=mx.zeros((1, 3, 16, 16))
         )
 
@@ -938,7 +996,7 @@ def test_verbatim_manaestras_transformers_parity():
     ]
     sd = {}
     for k, v in raw_weights.items():
-        if k == "lm_head.weight":
+        if k == "lm_head.weight" or k.startswith("vit."):
             continue
         nk = k.removeprefix("model.")
         for src, dst in renames:

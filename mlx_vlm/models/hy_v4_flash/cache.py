@@ -16,6 +16,9 @@ class EngramHistoryCache(_BaseCache):
         self.offset: int = 0
         self.left_pad: int = 0
         self.right_pad: int = 0
+        self.rope_delta: int = 0
+        self.has_mrope: bool = False
+        self.last_t_pos: int = -1
 
     def memory_profile(self, token_count):
         size = cache_nbytes(self.history)
@@ -86,6 +89,9 @@ class EngramHistoryCache(_BaseCache):
         cache.offset = self.offset
         cache.left_pad = self.left_pad
         cache.right_pad = self.right_pad
+        cache.rope_delta = self.rope_delta
+        cache.has_mrope = self.has_mrope
+        cache.last_t_pos = self.last_t_pos
         if self.history is not None:
             cache.history = self.history[idx : idx + 1]
         return cache
@@ -127,6 +133,9 @@ class EngramHistoryCache(_BaseCache):
                     self.offset,
                     self.left_pad,
                     self.right_pad,
+                    self.rope_delta,
+                    int(self.has_mrope),
+                    self.last_t_pos,
                 ),
             )
         )
@@ -134,6 +143,9 @@ class EngramHistoryCache(_BaseCache):
     @meta_state.setter
     def meta_state(self, v):
         vals = tuple(map(int, v))
+        self.rope_delta = 0
+        self.has_mrope = False
+        self.last_t_pos = -1
         if len(vals) == 3:
             self.ngram_size, self.pad_id, self.offset = vals
             self.left_pad = 0
@@ -141,7 +153,7 @@ class EngramHistoryCache(_BaseCache):
         elif len(vals) == 4:
             self.ngram_size, self.pad_id, self.offset, self.left_pad = vals
             self.right_pad = 0
-        else:
+        elif len(vals) == 5:
             (
                 self.ngram_size,
                 self.pad_id,
@@ -149,6 +161,18 @@ class EngramHistoryCache(_BaseCache):
                 self.left_pad,
                 self.right_pad,
             ) = vals
+        else:
+            (
+                self.ngram_size,
+                self.pad_id,
+                self.offset,
+                self.left_pad,
+                self.right_pad,
+                self.rope_delta,
+                has_mrope,
+                self.last_t_pos,
+            ) = vals[:8]
+            self.has_mrope = bool(has_mrope)
 
 
 class CompressedIndexerCache(_BaseCache):
@@ -263,6 +287,9 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
         super().__init__(max_size=max_size, keep=keep)
         self.left_pad: int = 0
         self.right_pad: int = 0
+        self.rope_delta: int = 0
+        self.has_mrope: bool = False
+        self.last_t_pos: int = -1
 
     @property
     def meta_state(self):
@@ -276,6 +303,9 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
                     self._idx,
                     self.left_pad,
                     self.right_pad,
+                    self.rope_delta,
+                    int(self.has_mrope),
+                    self.last_t_pos,
                 ),
             )
         )
@@ -283,6 +313,9 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
     @meta_state.setter
     def meta_state(self, v):
         vals = tuple(map(int, v))
+        self.rope_delta = 0
+        self.has_mrope = False
+        self.last_t_pos = -1
         if len(vals) == 4:
             self.keep, self.max_size, self.offset, self._idx = vals
             self.left_pad = 0
@@ -290,7 +323,7 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
         elif len(vals) == 5:
             self.keep, self.max_size, self.offset, self._idx, self.left_pad = vals
             self.right_pad = 0
-        else:
+        elif len(vals) == 6:
             (
                 self.keep,
                 self.max_size,
@@ -299,6 +332,19 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
                 self.left_pad,
                 self.right_pad,
             ) = vals
+        else:
+            (
+                self.keep,
+                self.max_size,
+                self.offset,
+                self._idx,
+                self.left_pad,
+                self.right_pad,
+                self.rope_delta,
+                has_mrope,
+                self.last_t_pos,
+            ) = vals[:9]
+            self.has_mrope = bool(has_mrope)
 
     def is_trimmable(self) -> bool:
         return False

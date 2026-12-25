@@ -317,8 +317,47 @@ class VisionConfig(BaseModelConfig):
     text_hidden_size: int = 3072
     patch_size: int = 16
     spatial_merge_size: int = 2
+    temporal_patch_size: int = 1
+    max_image_size: int = 2048
+    interpolate_mode: str = "bilinear"
+    hidden_act: str = "gelu"
     rms_norm_eps: float = 1e-5
+    add_patchemb_bias: bool = True
+    attention_dropout: float = 0.0
     skip_vision: bool = False
+
+    @classmethod
+    def from_dict(cls, params):
+        if not params:
+            return cls()
+        normalized = dict(params)
+        aliases = {
+            "attention_heads": "num_attention_heads",
+            "layer_norm_eps": "rms_norm_eps",
+        }
+        for src, dst in aliases.items():
+            if src in normalized and dst not in normalized:
+                normalized[dst] = normalized[src]
+        if "out_hidden_size" not in normalized and "text_hidden_size" in normalized:
+            normalized["out_hidden_size"] = normalized["text_hidden_size"]
+        return super().from_dict(normalized)
+
+    def __post_init__(self):
+        if not self.num_key_value_heads:
+            self.num_key_value_heads = self.num_attention_heads
+        if self.patch_size <= 0:
+            raise ValueError(f"`patch_size` must be positive, got {self.patch_size}.")
+        if self.spatial_merge_size <= 0:
+            raise ValueError(
+                f"`spatial_merge_size` must be positive, got {self.spatial_merge_size}."
+            )
+        if self.max_image_size < self.patch_size or (
+            self.max_image_size % self.patch_size != 0
+        ):
+            raise ValueError(
+                f"`max_image_size` ({self.max_image_size}) must be a positive multiple of "
+                f"`patch_size` ({self.patch_size})."
+            )
 
 
 @dataclass

@@ -1,3 +1,4 @@
+import itertools
 from typing import Any, Dict, Optional, Tuple
 
 import mlx.core as mx
@@ -563,6 +564,59 @@ class HyV4FlashModel(nn.Module):
                 entry.left_pad = left_pad
                 entry.right_pad = right_pad
 
+    def _cache_rope_state(self, cache) -> Tuple[int, bool, int]:
+        if not cache:
+            return 0, False, -1
+        engram_history = self._find_engram_history(cache)
+        if engram_history is not None:
+            return (
+                int(engram_history.rope_delta),
+                bool(engram_history.has_mrope),
+                int(engram_history.last_t_pos),
+            )
+        for entry in cache:
+            if entry is None:
+                continue
+            if isinstance(entry, CacheList):
+                for child in entry.caches:
+                    if hasattr(child, "rope_delta") and hasattr(child, "has_mrope"):
+                        return (
+                            int(child.rope_delta),
+                            bool(child.has_mrope),
+                            int(getattr(child, "last_t_pos", -1)),
+                        )
+            elif hasattr(entry, "rope_delta") and hasattr(entry, "has_mrope"):
+                return (
+                    int(entry.rope_delta),
+                    bool(entry.has_mrope),
+                    int(getattr(entry, "last_t_pos", -1)),
+                )
+        return 0, False, -1
+
+    def _update_cache_rope_state(
+        self, cache, rope_delta: int, has_mrope: bool, last_t_pos: int
+    ) -> None:
+        if not cache:
+            return
+        engram_history = self._find_engram_history(cache)
+        if engram_history is not None:
+            engram_history.rope_delta = rope_delta
+            engram_history.has_mrope = has_mrope
+            engram_history.last_t_pos = last_t_pos
+        for entry in cache:
+            if entry is None:
+                continue
+            if isinstance(entry, CacheList):
+                for child in entry.caches:
+                    if isinstance(child, HyV4FlashRotatingKVCache):
+                        child.rope_delta = rope_delta
+                        child.has_mrope = has_mrope
+                        child.last_t_pos = last_t_pos
+            elif isinstance(entry, HyV4FlashRotatingKVCache):
+                entry.rope_delta = rope_delta
+                entry.has_mrope = has_mrope
+                entry.last_t_pos = last_t_pos
+
     def _build_ple_inputs(
         self,
         input_ids: Optional[mx.array],
@@ -593,6 +647,28 @@ class HyV4FlashModel(nn.Module):
                     "Non-contiguous or interior-padded attention_mask is not supported."
                 )
 
+    @staticmethod
+    def _normalize_rope_deltas(
+        rope_deltas: Optional[mx.array], batch_size: int
+    ) -> Optional[mx.array]:
+        if rope_deltas is None:
+            return None
+        if not isinstance(rope_deltas, mx.array):
+            rope_deltas = mx.array(rope_deltas)
+        delta = rope_deltas.astype(mx.int32)
+        if delta.ndim == 0:
+            delta = delta.reshape(1, 1)
+        elif delta.ndim == 1:
+            delta = delta[:, None]
+        if delta.shape[0] == 1 and batch_size > 1:
+            delta = mx.broadcast_to(delta, (batch_size, 1))
+        elif delta.shape[0] != batch_size:
+            raise ValueError(
+                f"rope_deltas batch size {delta.shape[0]} does not match "
+                f"input batch size {batch_size}."
+            )
+        return delta
+
     def _validate_mask_and_positions(
         self,
         attention_mask: Optional[mx.array],
@@ -604,7 +680,13 @@ class HyV4FlashModel(nn.Module):
         cached_left_pad: int = 0,
         cached_right_pad: int = 0,
         has_cache: bool = False,
-    ) -> Tuple[Optional[mx.array], Optional[mx.array], mx.array, int, int]:
+        rope_deltas: Optional[mx.array] = None,
+        cached_rope_delta: int = 0,
+        cached_has_mrope: bool = False,
+        cached_last_t_pos: int = -1,
+    ) -> Tuple[
+        Optional[mx.array], Optional[mx.array], mx.array, int, int, int, bool, int
+    ]:
         prev_valid_offset = offset - cached_left_pad - cached_right_pad
         if prev_valid_offset < 0:
             raise ValueError(
@@ -708,20 +790,52 @@ class HyV4FlashModel(nn.Module):
             new_left_pad = cached_left_pad
             new_right_pad = 0
 
+        delta_arr = self._normalize_rope_deltas(rope_deltas, batch_size)
+        if delta_arr is None and has_cache and offset > 0 and cached_rope_delta != 0:
+            delta_arr = mx.full((batch_size, 1), cached_rope_delta, dtype=mx.int32)
+        new_rope_delta = (
+            int(delta_arr[0, 0].item()) if delta_arr is not None else cached_rope_delta
+        )
+        new_has_mrope = (
+            cached_has_mrope
+            or (delta_arr is not None and new_rope_delta != 0)
+            or (
+                position_ids is not None
+                and isinstance(position_ids, (mx.array, np.ndarray))
+                and position_ids.ndim == 3
+            )
+        )
+        new_last_t_pos = cached_last_t_pos
+
         if position_ids is None:
             if kv_valid_mask is not None:
                 pos_full = mx.maximum(
                     mx.cumsum(kv_valid_mask.astype(mx.int32), axis=-1) - 1, 0
                 )
                 pos_cur = pos_full[:, offset:]
+                if delta_arr is not None:
+                    pos_cur = mx.where(
+                        kv_valid_mask[:, offset:], pos_cur + delta_arr, pos_cur
+                    )
                 pos_3d = mx.broadcast_to(pos_cur[None, :, :], (3, batch_size, seq_len))
             else:
-                pos = mx.arange(offset, offset + seq_len, dtype=mx.int32)
-                pos_3d = mx.broadcast_to(pos[None, None, :], (3, batch_size, seq_len))
+                pos = mx.broadcast_to(
+                    mx.arange(offset, offset + seq_len, dtype=mx.int32)[None, :],
+                    (batch_size, seq_len),
+                )
+                if delta_arr is not None:
+                    pos = pos + delta_arr
+                pos_3d = mx.broadcast_to(pos[None, :, :], (3, batch_size, seq_len))
+            if has_cache:
+                t_row = np.asarray(pos_3d[0, 0])
+                valid_t = t_row[cur_valid_np[0]] if cur_valid_np is not None else t_row
+                if valid_t.size > 0:
+                    new_last_t_pos = int(valid_t[-1])
         else:
             if not isinstance(position_ids, mx.array):
                 position_ids = mx.array(position_ids)
             is_strict_1d_text = False
+            is_4row_pos = False
             if position_ids.ndim == 2:
                 if position_ids.shape != (batch_size, seq_len):
                     raise ValueError(
@@ -742,6 +856,8 @@ class HyV4FlashModel(nn.Module):
                 pos_text = position_ids[0]
                 pos_3d = position_ids[1:]
                 is_strict_1d_text = True
+                is_4row_pos = True
+                new_has_mrope = True
             elif position_ids.ndim == 3 and position_ids.shape[0] == 3:
                 if position_ids.shape[1:] != (batch_size, seq_len):
                     raise ValueError(
@@ -750,12 +866,14 @@ class HyV4FlashModel(nn.Module):
                     )
                 pos_text = position_ids[0]
                 pos_3d = position_ids
+                new_has_mrope = True
             else:
                 raise ValueError(
                     f"Unsupported position_ids shape {tuple(position_ids.shape)}."
                 )
 
             pos_text_np = np.asarray(pos_text)
+            delta_np = np.asarray(delta_arr) if delta_arr is not None else None
             for b in range(batch_size):
                 valid_pos = (
                     pos_text_np[b][cur_valid_np[b]]
@@ -769,24 +887,64 @@ class HyV4FlashModel(nn.Module):
                         "Packed multi-document position_ids are not supported without a block-diagonal mask."
                     )
                 if has_cache:
-                    if int(valid_pos[0]) != prev_valid_offset:
-                        raise ValueError(
-                            f"Cross-call position_ids start ({int(valid_pos[0])}) does not "
-                            f"match expected next logical position ({prev_valid_offset}); "
-                            "document resets or position jumps are not supported on a stateful cache."
-                        )
                     if is_strict_1d_text:
+                        row_delta = (
+                            0
+                            if (is_4row_pos or delta_np is None)
+                            else int(delta_np[b, 0])
+                        )
+                        expected_start = prev_valid_offset + row_delta
+                        if int(valid_pos[0]) != expected_start:
+                            raise ValueError(
+                                f"Cross-call position_ids start ({int(valid_pos[0])}) does not "
+                                f"match expected next logical position ({expected_start}); "
+                                "document resets or position jumps are not supported on a stateful cache."
+                            )
                         expected_seq = np.arange(
-                            prev_valid_offset,
-                            prev_valid_offset + valid_pos.size,
+                            expected_start,
+                            expected_start + valid_pos.size,
                             dtype=valid_pos.dtype,
                         )
                         if not bool(np.array_equal(valid_pos, expected_seq)):
                             raise ValueError(
                                 "Non-sequential position_ids are not supported on a stateful cache."
                             )
+                    elif prev_valid_offset > 0:
+                        if (
+                            cached_has_mrope
+                            or cached_rope_delta != 0
+                            or delta_np is not None
+                        ):
+                            if (
+                                cached_last_t_pos >= 0
+                                and int(valid_pos[0]) < cached_last_t_pos
+                            ):
+                                raise ValueError(
+                                    f"Cross-call 3D position_ids start ({int(valid_pos[0])}) regressed "
+                                    f"before previous temporal position ({cached_last_t_pos})."
+                                )
+                        elif int(valid_pos[0]) != prev_valid_offset:
+                            raise ValueError(
+                                f"Cross-call position_ids start ({int(valid_pos[0])}) does not "
+                                f"match expected next logical position ({prev_valid_offset}); "
+                                "document resets or position jumps are not supported on a stateful cache."
+                            )
+            if has_cache:
+                t_row = np.asarray(pos_3d[0, 0])
+                valid_t = t_row[cur_valid_np[0]] if cur_valid_np is not None else t_row
+                if valid_t.size > 0:
+                    new_last_t_pos = int(valid_t[-1])
 
-        return kv_valid_mask, cur_valid_mask, pos_3d, new_left_pad, new_right_pad
+        return (
+            kv_valid_mask,
+            cur_valid_mask,
+            pos_3d,
+            new_left_pad,
+            new_right_pad,
+            new_rope_delta,
+            new_has_mrope,
+            new_last_t_pos,
+        )
 
     def __call__(
         self,
@@ -797,6 +955,7 @@ class HyV4FlashModel(nn.Module):
         ple_input_ids: Optional[mx.array] = None,
         ple_mask: Optional[mx.array] = None,
         attention_mask: Optional[mx.array] = None,
+        rope_deltas: Optional[mx.array] = None,
     ) -> mx.array:
         if inputs is None and inputs_embeds is None:
             raise ValueError(
@@ -843,6 +1002,9 @@ class HyV4FlashModel(nn.Module):
         has_cache = self._has_active_cache(cache)
         offset = self._cache_offset(cache)
         cached_left_pad, cached_right_pad = self._cache_padding_state(cache)
+        cached_rope_delta, cached_has_mrope, cached_last_t_pos = self._cache_rope_state(
+            cache
+        )
 
         (
             kv_valid_mask,
@@ -850,6 +1012,9 @@ class HyV4FlashModel(nn.Module):
             pos_3d,
             new_left_pad,
             new_right_pad,
+            new_rope_delta,
+            new_has_mrope,
+            new_last_t_pos,
         ) = self._validate_mask_and_positions(
             attention_mask,
             position_ids,
@@ -859,6 +1024,10 @@ class HyV4FlashModel(nn.Module):
             cached_left_pad=cached_left_pad,
             cached_right_pad=cached_right_pad,
             has_cache=has_cache,
+            rope_deltas=rope_deltas,
+            cached_rope_delta=cached_rope_delta,
+            cached_has_mrope=cached_has_mrope,
+            cached_last_t_pos=cached_last_t_pos,
         )
 
         cos_sparse, sin_sparse = compute_mrope_cos_sin(
@@ -931,6 +1100,9 @@ class HyV4FlashModel(nn.Module):
 
         if has_cache:
             self._update_cache_padding_state(cache, new_left_pad, new_right_pad)
+            self._update_cache_rope_state(
+                cache, new_rope_delta, new_has_mrope, new_last_t_pos
+            )
 
         return self.norm(self.hc_head(h))
 
@@ -942,13 +1114,194 @@ def _pack_mxfp8_if_raw_bytes(weight: mx.array) -> mx.array:
 
 
 class LanguageModel(nn.Module):
-    def __init__(self, config: TextConfig):
+    def __init__(self, config: TextConfig, full_config: Optional[Any] = None):
         super().__init__()
+        if full_config is not None:
+            if getattr(full_config, "image_token_id", None) is not None:
+                config.image_token_id = int(full_config.image_token_id)
+            if getattr(full_config, "video_token_id", None) is not None:
+                config.video_token_id = int(full_config.video_token_id)
         self.args = config
         self.config = config
+        self._full_config = full_config
         self.model_type = config.model_type
         self.model = HyV4FlashModel(config)
         self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self._rope_deltas: Optional[mx.array] = None
+        self._position_ids: Optional[mx.array] = None
+
+    def _spatial_merge_size(self) -> int:
+        if self._full_config is not None:
+            vc = getattr(self._full_config, "vision_config", None)
+            if vc is not None and getattr(vc, "spatial_merge_size", None):
+                return int(vc.spatial_merge_size)
+            if getattr(self._full_config, "spatial_merge_size", None):
+                return int(self._full_config.spatial_merge_size)
+        return 2
+
+    @staticmethod
+    def get_vision_position_ids(
+        start_position: int,
+        grid_thw,
+        temp_merge_size: int = 1,
+        spatial_merge_size: int = 2,
+    ) -> np.ndarray:
+        """Compute 3D M-RoPE positions `(3, T * H_m * (W_m + 1))` for one image or video.
+
+        Matches upstream `HYV4FlashModel.get_vision_position_ids`: every merged row
+        appends one newline token (`W_m + 1` columns) and each frame advances all
+        three axes by `max(H_m, W_m + 1)`.
+        """
+        llm_grid_t = int(grid_thw[0]) // int(temp_merge_size)
+        llm_grid_h = int(grid_thw[1]) // int(spatial_merge_size)
+        llm_grid_w = int(grid_thw[2]) // int(spatial_merge_size)
+
+        block_stride = max(llm_grid_h, llm_grid_w + 1)
+        pos_t = np.arange(llm_grid_t, dtype=np.int32) * block_stride
+        pos_h = np.arange(llm_grid_h, dtype=np.int32)
+        pos_w = np.arange(llm_grid_w + 1, dtype=np.int32)
+
+        t_grid, h_grid, w_grid = np.meshgrid(pos_t, pos_h, pos_w, indexing="ij")
+        vision_pos = np.stack(
+            [t_grid, h_grid + t_grid, w_grid + t_grid], axis=0
+        ).reshape(3, -1)
+        return vision_pos + int(start_position)
+
+    def get_rope_index(
+        self,
+        input_ids: mx.array,
+        image_grid_thw: Optional[mx.array] = None,
+        video_grid_thw: Optional[mx.array] = None,
+        attention_mask: Optional[mx.array] = None,
+        mm_token_type_ids: Optional[mx.array] = None,
+    ) -> Tuple[mx.array, mx.array]:
+        """Compute 3D M-RoPE `position_ids` `(3, B, L)` and `rope_deltas` `(B, 1)`."""
+        batch_size, seq_len = input_ids.shape
+        if image_grid_thw is None and video_grid_thw is None:
+            if attention_mask is not None:
+                mask_arr = (
+                    attention_mask
+                    if isinstance(attention_mask, mx.array)
+                    else mx.array(attention_mask)
+                )
+                pos = mx.cumsum(mask_arr.astype(mx.int32), axis=-1) - 1
+                pos = mx.where(mask_arr == 0, mx.zeros_like(pos), pos)
+                pos_3d = mx.broadcast_to(pos[None, :, :], (3, batch_size, seq_len))
+            else:
+                pos = mx.arange(seq_len, dtype=mx.int32)[None, None, :]
+                pos_3d = mx.broadcast_to(pos, (3, batch_size, seq_len))
+            return pos_3d, mx.zeros((batch_size, 1), dtype=mx.int32)
+
+        spatial_merge_size = self._spatial_merge_size()
+        ids_np = np.asarray(input_ids, dtype=np.int64)
+        mask_np = (
+            np.asarray(attention_mask, dtype=bool)
+            if attention_mask is not None
+            else None
+        )
+        if mm_token_type_ids is None:
+            mm_np = np.zeros_like(ids_np, dtype=np.int32)
+            mm_np[ids_np == self.config.image_token_id] = 1
+            mm_np[ids_np == self.config.video_token_id] = 2
+        else:
+            mm_np = np.asarray(mm_token_type_ids, dtype=np.int32)
+            if mm_np.shape != ids_np.shape:
+                raise ValueError(
+                    f"mm_token_type_ids shape {mm_np.shape} does not match "
+                    f"input_ids shape {ids_np.shape}."
+                )
+
+        img_grids = (
+            np.asarray(image_grid_thw, dtype=np.int64).reshape(-1, 3).tolist()
+            if image_grid_thw is not None
+            else []
+        )
+        vid_grids = (
+            np.asarray(video_grid_thw, dtype=np.int64).reshape(-1, 3).tolist()
+            if video_grid_thw is not None
+            else []
+        )
+        grid_iters = {1: iter(img_grids), 2: iter(vid_grids)}
+
+        position_ids = np.zeros((3, batch_size, seq_len), dtype=np.int32)
+        mrope_position_deltas = []
+
+        for batch_idx in range(batch_size):
+            token_types = mm_np[batch_idx]
+            if mask_np is not None:
+                valid_cols = mask_np[batch_idx]
+                token_types = token_types[valid_cols]
+            else:
+                valid_cols = None
+
+            if token_types.size == 0:
+                mrope_position_deltas.append(0)
+                continue
+
+            groups = []
+            for key, grp in itertools.groupby(
+                enumerate(token_types.tolist()), lambda x: x[1]
+            ):
+                items = list(grp)
+                groups.append((int(key), items[0][0], items[-1][0] + 1))
+
+            current_pos = 0
+            pos_parts = []
+            for modality_type, start_idx, end_idx in groups:
+                run_len = end_idx - start_idx
+                if modality_type == 0:
+                    text_pos = np.arange(run_len, dtype=np.int32) + current_pos
+                    pos_parts.append(np.broadcast_to(text_pos[None, :], (3, run_len)))
+                    current_pos += run_len
+                elif modality_type in (1, 2):
+                    consumed = 0
+                    while consumed < run_len:
+                        try:
+                            grid = next(grid_iters[modality_type])
+                        except StopIteration as exc:
+                            kind = "image" if modality_type == 1 else "video"
+                            raise ValueError(
+                                f"More {kind} token spans in input_ids than {kind}_grid_thw entries."
+                            ) from exc
+                        vis_pos = self.get_vision_position_ids(
+                            current_pos,
+                            grid,
+                            temp_merge_size=1,
+                            spatial_merge_size=spatial_merge_size,
+                        )
+                        pos_parts.append(vis_pos)
+                        consumed += vis_pos.shape[1]
+                        current_pos = int(vis_pos.max()) + 1
+                    if consumed != run_len:
+                        kind = "image" if modality_type == 1 else "video"
+                        raise ValueError(
+                            f"{kind.capitalize()} placeholder span length ({run_len}) does not match "
+                            f"vision grid token count ({consumed})."
+                        )
+                else:
+                    raise ValueError(
+                        f"Unsupported mm_token_type_ids value: {modality_type!r}."
+                    )
+
+            llm_positions = np.concatenate(pos_parts, axis=1)
+            if valid_cols is not None:
+                position_ids[:, batch_idx, valid_cols] = llm_positions
+            else:
+                position_ids[:, batch_idx, :] = llm_positions
+            mrope_position_deltas.append(
+                int(llm_positions.max()) + 1 - int(token_types.size)
+            )
+
+        for modality_type, label in ((1, "image"), (2, "video")):
+            if next(grid_iters[modality_type], None) is not None:
+                raise ValueError(
+                    f"Unused {label}_grid_thw entries remaining after indexing input_ids."
+                )
+
+        return (
+            mx.array(position_ids, dtype=mx.int32),
+            mx.array(mrope_position_deltas, dtype=mx.int32).reshape(batch_size, 1),
+        )
 
     def __call__(
         self,
@@ -960,6 +1313,7 @@ class LanguageModel(nn.Module):
         if inputs is None:
             inputs = kwargs.get("input_ids")
         position_ids = kwargs.get("position_ids")
+        rope_deltas = kwargs.get("rope_deltas")
         ple_input_ids = kwargs.get("ple_input_ids")
         ple_mask = kwargs.get("ple_mask")
         mask = kwargs.get("mask")
@@ -976,6 +1330,24 @@ class LanguageModel(nn.Module):
         effective_mask = attention_mask if attention_mask is not None else mask
         return_hidden = kwargs.pop("return_hidden", False)
         skip_logits = kwargs.pop("skip_logits", False)
+        logits_to_keep = kwargs.pop("logits_to_keep", None)
+
+        offset = self.model._cache_offset(cache)
+        seq_len = (
+            inputs_embeds.shape[1]
+            if inputs_embeds is not None
+            else (inputs.shape[1] if inputs is not None else 0)
+        )
+        if position_ids is not None and offset == 0:
+            self._position_ids = position_ids
+        if rope_deltas is not None:
+            self._rope_deltas = rope_deltas
+        if (
+            position_ids is not None
+            and seq_len > 0
+            and position_ids.shape[-1] > seq_len
+        ):
+            position_ids = position_ids[..., offset : offset + seq_len]
 
         hidden = self.model(
             inputs=inputs,
@@ -985,15 +1357,25 @@ class LanguageModel(nn.Module):
             ple_input_ids=ple_input_ids,
             ple_mask=ple_mask,
             attention_mask=effective_mask,
+            rope_deltas=rope_deltas,
         )
         if skip_logits:
             logits = None
-        elif isinstance(self.lm_head, nn.QuantizedLinear):
-            logits = self.lm_head(hidden)
-        elif self.config.enable_lm_head_fp32:
-            logits = self.lm_head(hidden.astype(self.lm_head.weight.dtype))
         else:
-            logits = self.lm_head(hidden)
+            if logits_to_keep:
+                if logits_to_keep < 0:
+                    raise ValueError("logits_to_keep must be nonnegative")
+                hidden_for_logits = hidden[:, -logits_to_keep:, :]
+            else:
+                hidden_for_logits = hidden
+            if isinstance(self.lm_head, nn.QuantizedLinear):
+                logits = self.lm_head(hidden_for_logits)
+            elif self.config.enable_lm_head_fp32:
+                logits = self.lm_head(
+                    hidden_for_logits.astype(self.lm_head.weight.dtype)
+                )
+            else:
+                logits = self.lm_head(hidden_for_logits)
 
         return LanguageModelOutput(
             logits=logits,
