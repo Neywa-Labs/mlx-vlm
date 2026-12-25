@@ -499,8 +499,8 @@ async def images_generations_endpoint(request: Request):
         stream=False,
     )
     try:
-        model, _, _ = get_cached_model(
-            image_request.model, model_kind="image_generation"
+        model, _, _ = await asyncio.to_thread(
+            get_cached_model, image_request.model, model_kind="image_generation"
         )
         generation_lock = _runtime_cache_get("generation_lock", kind="image_generation")
 
@@ -554,7 +554,7 @@ async def images_generations_endpoint(request: Request):
                     results.append(result)
             return results
 
-        results = _generate_all()
+        results = await asyncio.to_thread(_generate_all)
         data = []
         for result in results:
             item = ImageGenerationResponseData(
@@ -635,7 +635,9 @@ async def images_edits_endpoint(request: Request):
         stream=False,
     )
     try:
-        model, _, _ = get_cached_model(image_request.model, model_kind="image_edit")
+        model, _, _ = await asyncio.to_thread(
+            get_cached_model, image_request.model, model_kind="image_edit"
+        )
         generation_lock = _runtime_cache_get("generation_lock", kind="image_edit")
 
         def _generate_all():
@@ -690,7 +692,7 @@ async def images_edits_endpoint(request: Request):
                     results.append(result)
             return results
 
-        results = _generate_all()
+        results = await asyncio.to_thread(_generate_all)
         data = []
         for result in results:
             item = ImageEditResponseData(
