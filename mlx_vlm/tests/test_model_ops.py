@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import importlib
 import json
+import mmap
 import shutil
 import stat
 import unittest
@@ -29,6 +30,7 @@ from mlx_vlm.models.mla import max_absorbed_queries
 from mlx_vlm.models.paddleocr_vl.config import VisionConfig
 from mlx_vlm.models.paddleocr_vl.vision import Attention, VisionModel
 from mlx_vlm.models.qwen3_5 import language as lang
+from mlx_vlm.models.qwen4_exp import ple_storage
 from mlx_vlm.models.qwen4_exp.ple_storage import (
     QuantizedMMapNGramEmbedding,
     build_quantized_ple_manifest,
@@ -2058,6 +2060,89 @@ def test_qwen4_exp_external_ple_matches_resident_dequantization(
         np.testing.assert_array_equal(np.asarray(actual.astype(mx.float32)), expected)
     assert store.stats.cache_misses == 6
     assert store.stats.bytes_read == 6 * row_bytes
+
+
+@pytest.mark.parametrize("layout", ["safetensors_ranges", "interleaved_q4"])
+def test_qwen4_exp_external_ple_requests_rows_before_copying(
+    tmp_path, monkeypatch, layout
+):
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    _write_ple_checkpoint(tmp_path / "source", (5, 11), quantization)
+    prepare = {
+        "safetensors_ranges": build_quantized_ple_manifest,
+        "interleaved_q4": materialize_interleaved_ple_store,
+    }[layout]
+    manifest_path = tmp_path / "store" / "ple-store.json"
+    prepare(tmp_path / "source", manifest_path)
+    store = QuantizedMMapNGramEmbedding(manifest_path)
+
+    events = []
+
+    class Table:
+        def __init__(self, table, name):
+            self.table, self.name = table, name
+
+        def __getitem__(self, rows):
+            events.append(("copy", self.name, rows.tolist()))
+            return self.table[rows]
+
+    if layout == "interleaved_q4":
+        store._interleaved = Table(store._interleaved, "rows")
+        expected = [("rows", [4, 5, 15])]
+    else:
+        store._shards = [
+            (start, end, {name: Table(a, (start, name)) for name, a in arrays.items()})
+            for start, end, arrays in store._shards
+        ]
+        names = ("weight", "scales", "biases")
+        expected = [((0, name), [4]) for name in names]
+        expected += [((5, name), [0, 10]) for name in names]
+    monkeypatch.setattr(
+        ple_storage,
+        "_prefetch_rows",
+        lambda table, rows: events.append(("prefetch", table.name, rows.tolist())),
+    )
+
+    mx.eval(store(np.array([15, 4, 5, 4])))
+
+    assert events == [("prefetch", *e) for e in expected] + [
+        ("copy", *e) for e in expected
+    ]
+
+
+def test_qwen4_exp_ple_prefetch_covers_each_row(monkeypatch):
+    page = mmap.PAGESIZE
+    calls = []
+    # 80-byte rows starting 40 bytes before the second page of the map.
+    table = SimpleNamespace(
+        shape=(40_000_000, 20),
+        itemsize=4,
+        offset=3 * mmap.ALLOCATIONGRANULARITY + page - 40,
+        base=SimpleNamespace(madvise=lambda *args: calls.append(args)),
+    )
+    # The last row starts beyond 2 GiB, where int32 byte offsets would wrap.
+    rows = np.array([0, 1, 2, 1000, 30_000_000], dtype=np.int32)
+    if not hasattr(mmap, "MADV_WILLNEED"):
+        monkeypatch.setattr(mmap, "MADV_WILLNEED", 3, raising=False)
+    ple_storage._prefetch_rows(table, rows)
+
+    assert all(advice == mmap.MADV_WILLNEED for advice, _, _ in calls)
+    assert all(start % page == 0 for _, start, _ in calls)
+    assert all(size <= page + 80 for _, _, size in calls)
+    for row in rows.tolist():
+        first = page - 40 + row * 80
+        assert any(s <= first and first + 80 <= s + size for _, s, size in calls)
+
+    # The advice is optional: systems without it, or refusing it, still read.
+    def refuse(*args):
+        raise OSError("refused")
+
+    table.base.madvise = refuse
+    ple_storage._prefetch_rows(table, rows)
+    calls.clear()
+    monkeypatch.delattr(mmap, "MADV_WILLNEED")
+    ple_storage._prefetch_rows(table, rows)
+    assert calls == []
 
 
 @pytest.mark.parametrize(

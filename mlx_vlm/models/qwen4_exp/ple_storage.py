@@ -6,12 +6,14 @@ ranges and materialize only the rows selected for the current token.
 
 import json
 import math
+import mmap
 import os
 import shutil
 import struct
 import tempfile
 import time
 from collections import OrderedDict
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -33,6 +35,27 @@ _QUANTIZATION_LAYOUTS = {
     },
     (4, 16, "nvfp4"): (("weight", "U32"), ("scales", "U8")),
 }
+
+
+def _prefetch_rows(table, rows):
+    """Ask the OS to read the pages holding ``rows`` of a memory-mapped table.
+
+    PLE rows are hashed, so nearly every row is on a page of its own. Copying
+    them from the map alone faults the pages in one by one, waiting for the
+    disk each time. Requesting all of them first lets the disk overlap the
+    reads. This is only a hint: the copy that follows returns the same bytes.
+    """
+    if not hasattr(mmap, "MADV_WILLNEED"):
+        return
+    # np.memmap maps from the allocation boundary at or below its offset.
+    row_bytes = table.shape[1] * table.itemsize
+    starts = rows.astype(np.int64) * row_bytes
+    starts += table.offset % mmap.ALLOCATIONGRANULARITY
+    first = starts // mmap.PAGESIZE * mmap.PAGESIZE
+    sizes = starts + row_bytes - first
+    with suppress(OSError):
+        for start, size in set(zip(first.tolist(), sizes.tolist())):
+            table.base.madvise(mmap.MADV_WILLNEED, start, size)
 
 
 class OffloadedNGramEmbedding(nn.Embedding):
@@ -382,7 +405,9 @@ class QuantizedMMapNGramEmbedding:
             rows[position] = cached
 
         if missing_ids and self._interleaved is not None:
-            raw = np.array(self._interleaved[np.asarray(missing_ids)], copy=True)
+            missing_array = np.asarray(missing_ids)
+            _prefetch_rows(self._interleaved, missing_array)
+            raw = np.array(self._interleaved[missing_array], copy=True)
             packed_bytes = self._packed_bytes
             columns = []
             offset = 0
@@ -405,13 +430,19 @@ class QuantizedMMapNGramEmbedding:
         elif missing_ids:
             loaded = [None] * len(missing_ids)
             missing_array = np.asarray(missing_ids)
+            selections = []
             for start, end, arrays in self._shards:
                 selected = np.flatnonzero(
                     (missing_array >= start) & (missing_array < end)
                 )
-                if not selected.size:
-                    continue
-                local = missing_array[selected] - start
+                if selected.size:
+                    local = missing_array[selected] - start
+                    selections.append((selected, local, arrays))
+            # Request every shard's pages before copying from the first one.
+            for _, local, arrays in selections:
+                for name in self._tensor_names:
+                    _prefetch_rows(arrays[name], local)
+            for selected, local, arrays in selections:
                 columns = [
                     np.array(arrays[name][local], copy=True)
                     for name in self._tensor_names
