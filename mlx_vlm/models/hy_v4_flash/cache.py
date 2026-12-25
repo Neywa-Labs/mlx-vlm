@@ -1,9 +1,27 @@
-from typing import Optional
+from typing import Optional, Tuple
 
 import mlx.core as mx
 
 from ..cache import CacheList, CacheMemory, RotatingKVCache, _BaseCache, cache_nbytes
 from ..hy_v4.cache import HyV4KVCache
+
+
+def _encode_int_tuple(values: Tuple[int, ...]) -> str:
+    return ",".join(str(int(v)) for v in values)
+
+
+def _decode_int_tuple(raw: str) -> Tuple[int, ...]:
+    if not raw:
+        return ()
+    return tuple(int(part) for part in raw.split(",") if part)
+
+
+def _slice_row_tuple(values: Tuple[int, ...], idx: int) -> Tuple[int, ...]:
+    if not values:
+        return ()
+    if len(values) == 1:
+        return values
+    return (values[idx],)
 
 
 class EngramHistoryCache(_BaseCache):
@@ -16,9 +34,25 @@ class EngramHistoryCache(_BaseCache):
         self.offset: int = 0
         self.left_pad: int = 0
         self.right_pad: int = 0
-        self.rope_delta: int = 0
+        self.rope_deltas: Tuple[int, ...] = ()
         self.has_mrope: bool = False
-        self.last_t_pos: int = -1
+        self.last_t_positions: Tuple[int, ...] = ()
+
+    @property
+    def rope_delta(self) -> int:
+        return self.rope_deltas[0] if self.rope_deltas else 0
+
+    @rope_delta.setter
+    def rope_delta(self, value: int) -> None:
+        self.rope_deltas = (int(value),)
+
+    @property
+    def last_t_pos(self) -> int:
+        return self.last_t_positions[0] if self.last_t_positions else -1
+
+    @last_t_pos.setter
+    def last_t_pos(self, value: int) -> None:
+        self.last_t_positions = (int(value),)
 
     def memory_profile(self, token_count):
         size = cache_nbytes(self.history)
@@ -89,11 +123,19 @@ class EngramHistoryCache(_BaseCache):
         cache.offset = self.offset
         cache.left_pad = self.left_pad
         cache.right_pad = self.right_pad
-        cache.rope_delta = self.rope_delta
-        cache.has_mrope = self.has_mrope
-        cache.last_t_pos = self.last_t_pos
         if self.history is not None:
-            cache.history = self.history[idx : idx + 1]
+            batch_size = int(self.history.shape[0])
+            row = idx + batch_size if idx < 0 else idx
+            if row < 0 or row >= batch_size:
+                raise IndexError(
+                    f"EngramHistoryCache row index {idx} out of range for batch size {batch_size}"
+                )
+            cache.history = self.history[row : row + 1]
+        else:
+            row = idx
+        cache.rope_deltas = _slice_row_tuple(self.rope_deltas, row)
+        cache.has_mrope = self.has_mrope
+        cache.last_t_positions = _slice_row_tuple(self.last_t_positions, row)
         return cache
 
     def is_trimmable(self) -> bool:
@@ -124,43 +166,38 @@ class EngramHistoryCache(_BaseCache):
 
     @property
     def meta_state(self):
-        return tuple(
-            map(
-                str,
-                (
-                    self.ngram_size,
-                    self.pad_id,
-                    self.offset,
-                    self.left_pad,
-                    self.right_pad,
-                    self.rope_delta,
-                    int(self.has_mrope),
-                    self.last_t_pos,
-                ),
-            )
+        return (
+            str(self.ngram_size),
+            str(self.pad_id),
+            str(self.offset),
+            str(self.left_pad),
+            str(self.right_pad),
+            _encode_int_tuple(self.rope_deltas),
+            str(int(self.has_mrope)),
+            _encode_int_tuple(self.last_t_positions),
         )
 
     @meta_state.setter
     def meta_state(self, v):
-        vals = tuple(map(int, v))
-        self.rope_delta = 0
+        raw = tuple(v)
+        self.rope_deltas = ()
         self.has_mrope = False
-        self.last_t_pos = -1
-        if len(vals) == 3:
-            self.ngram_size, self.pad_id, self.offset = vals
+        self.last_t_positions = ()
+        if len(raw) == 3:
+            self.ngram_size, self.pad_id, self.offset = map(int, raw)
             self.left_pad = 0
             self.right_pad = 0
-        elif len(vals) == 4:
-            self.ngram_size, self.pad_id, self.offset, self.left_pad = vals
+        elif len(raw) == 4:
+            self.ngram_size, self.pad_id, self.offset, self.left_pad = map(int, raw)
             self.right_pad = 0
-        elif len(vals) == 5:
+        elif len(raw) == 5:
             (
                 self.ngram_size,
                 self.pad_id,
                 self.offset,
                 self.left_pad,
                 self.right_pad,
-            ) = vals
+            ) = map(int, raw)
         else:
             (
                 self.ngram_size,
@@ -168,11 +205,10 @@ class EngramHistoryCache(_BaseCache):
                 self.offset,
                 self.left_pad,
                 self.right_pad,
-                self.rope_delta,
-                has_mrope,
-                self.last_t_pos,
-            ) = vals[:8]
-            self.has_mrope = bool(has_mrope)
+            ) = map(int, raw[:5])
+            self.rope_deltas = _decode_int_tuple(str(raw[5]))
+            self.has_mrope = bool(int(raw[6]))
+            self.last_t_positions = _decode_int_tuple(str(raw[7]))
 
 
 class CompressedIndexerCache(_BaseCache):
@@ -287,43 +323,80 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
         super().__init__(max_size=max_size, keep=keep)
         self.left_pad: int = 0
         self.right_pad: int = 0
-        self.rope_delta: int = 0
+        self.rope_deltas: Tuple[int, ...] = ()
         self.has_mrope: bool = False
-        self.last_t_pos: int = -1
+        self.last_t_positions: Tuple[int, ...] = ()
+
+    @property
+    def rope_delta(self) -> int:
+        return self.rope_deltas[0] if self.rope_deltas else 0
+
+    @rope_delta.setter
+    def rope_delta(self, value: int) -> None:
+        self.rope_deltas = (int(value),)
+
+    @property
+    def last_t_pos(self) -> int:
+        return self.last_t_positions[0] if self.last_t_positions else -1
+
+    @last_t_pos.setter
+    def last_t_pos(self, value: int) -> None:
+        self.last_t_positions = (int(value),)
+
+    def extract(self, idx):
+        cache = HyV4FlashRotatingKVCache(max_size=self.max_size, keep=self.keep)
+        cache.offset = self.offset
+        cache._idx = self._idx
+        cache.left_pad = self.left_pad
+        cache.right_pad = self.right_pad
+        if self.keys is not None:
+            batch_size = int(self.keys.shape[0])
+            row = idx + batch_size if idx < 0 else idx
+            if row < 0 or row >= batch_size:
+                raise IndexError(
+                    f"HyV4FlashRotatingKVCache row index {idx} out of range for batch size {batch_size}"
+                )
+            cache.keys = mx.contiguous(self.keys[row : row + 1])
+            cache.values = mx.contiguous(self.values[row : row + 1])
+        else:
+            if idx not in (0, -1):
+                raise IndexError("HyV4FlashRotatingKVCache row index out of range")
+            row = 0
+        cache.rope_deltas = _slice_row_tuple(self.rope_deltas, row)
+        cache.has_mrope = self.has_mrope
+        cache.last_t_positions = _slice_row_tuple(self.last_t_positions, row)
+        return cache
 
     @property
     def meta_state(self):
-        return tuple(
-            map(
-                str,
-                (
-                    self.keep,
-                    self.max_size,
-                    self.offset,
-                    self._idx,
-                    self.left_pad,
-                    self.right_pad,
-                    self.rope_delta,
-                    int(self.has_mrope),
-                    self.last_t_pos,
-                ),
-            )
+        return (
+            str(self.keep),
+            str(self.max_size),
+            str(self.offset),
+            str(self._idx),
+            str(self.left_pad),
+            str(self.right_pad),
+            _encode_int_tuple(self.rope_deltas),
+            str(int(self.has_mrope)),
+            _encode_int_tuple(self.last_t_positions),
         )
 
     @meta_state.setter
     def meta_state(self, v):
-        vals = tuple(map(int, v))
-        self.rope_delta = 0
+        raw = tuple(v)
+        self.rope_deltas = ()
         self.has_mrope = False
-        self.last_t_pos = -1
-        if len(vals) == 4:
-            self.keep, self.max_size, self.offset, self._idx = vals
+        self.last_t_positions = ()
+        if len(raw) == 4:
+            self.keep, self.max_size, self.offset, self._idx = map(int, raw)
             self.left_pad = 0
             self.right_pad = 0
-        elif len(vals) == 5:
-            self.keep, self.max_size, self.offset, self._idx, self.left_pad = vals
+        elif len(raw) == 5:
+            self.keep, self.max_size, self.offset, self._idx, self.left_pad = map(
+                int, raw
+            )
             self.right_pad = 0
-        elif len(vals) == 6:
+        elif len(raw) == 6:
             (
                 self.keep,
                 self.max_size,
@@ -331,7 +404,7 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
                 self._idx,
                 self.left_pad,
                 self.right_pad,
-            ) = vals
+            ) = map(int, raw)
         else:
             (
                 self.keep,
@@ -340,11 +413,10 @@ class HyV4FlashRotatingKVCache(RotatingKVCache):
                 self._idx,
                 self.left_pad,
                 self.right_pad,
-                self.rope_delta,
-                has_mrope,
-                self.last_t_pos,
-            ) = vals[:9]
-            self.has_mrope = bool(has_mrope)
+            ) = map(int, raw[:6])
+            self.rope_deltas = _decode_int_tuple(str(raw[6]))
+            self.has_mrope = bool(int(raw[7]))
+            self.last_t_positions = _decode_int_tuple(str(raw[8]))
 
     def is_trimmable(self) -> bool:
         return False
@@ -401,6 +473,12 @@ class HyV4FlashSparseCache(CacheList):
         obj.caches = tuple(
             registry[name].from_state(s, m) for s, name, m in zip(state, *meta_state)
         )
+        return obj
+
+    def extract(self, idx):
+        extracted = [c.extract(idx) for c in self.caches]
+        obj = type(self).__new__(type(self))
+        obj.caches = tuple(extracted)
         return obj
 
     def is_trimmable(self) -> bool:

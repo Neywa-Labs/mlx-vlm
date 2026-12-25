@@ -88,17 +88,19 @@ class Model(nn.Module):
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         has_vision = any(
-            x is not None
-            for x in (
-                pixel_values,
-                pixel_values_videos,
-                cached,
-                image_grid_thw,
-                video_grid_thw,
-            )
+            x is not None for x in (pixel_values, pixel_values_videos, cached)
         )
         if not has_vision:
-            return InputEmbeddingsFeatures(inputs_embeds=inputs_embeds)
+            # On an APC/prefix-cache hit, dispatch.py primes full-prompt
+            # position_ids/rope_deltas and trims input_ids to the text suffix
+            # while leaving image_grid_thw/video_grid_thw/mm_token_type_ids in
+            # kwargs. Preserve caller position metadata for offset slicing
+            # instead of recomputing against the trimmed suffix.
+            return InputEmbeddingsFeatures(
+                inputs_embeds=inputs_embeds,
+                position_ids=kwargs.get("position_ids"),
+                rope_deltas=kwargs.get("rope_deltas"),
+            )
 
         if cached is not None:
             visual_mask = (input_ids == self.config.image_token_id) | (
@@ -182,8 +184,6 @@ class Model(nn.Module):
                 pixel_values,
                 pixel_values_videos,
                 cached_image_features,
-                image_grid_thw,
-                video_grid_thw,
             )
         )
         if has_vision:

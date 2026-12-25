@@ -14,7 +14,8 @@ from tokenizers.pre_tokenizers import Whitespace
 from transformers import AutoProcessor, PreTrainedTokenizerFast
 
 from mlx_vlm import apc
-from mlx_vlm.generate import generate
+from mlx_vlm.apc import APCManager
+from mlx_vlm.generate import generate, generate_step
 from mlx_vlm.generate.common import _resident_model_bytes
 from mlx_vlm.generate.video import processor_handles_video
 from mlx_vlm.models.hy_v4_flash import (
@@ -1409,3 +1410,376 @@ def test_generate_multimodal_smoke_chunked_engram_and_apc_roundtrip(tmp_path):
     )
     assert clone_diff == 0.0, f"Multimodal APC clone drift={clone_diff}"
     assert disk_diff == 0.0, f"Multimodal APC disk round-trip drift={disk_diff}"
+
+
+def test_apc_manager_repeated_multimodal_generate_hit_parity_and_pixel_change_miss(
+    tmp_path,
+):
+    """Repeated image/video generate() with APCManager(prefill_step_size=5) must hit, match cold output, and miss on pixel change."""
+    model_dir = tmp_path / "hy41_apc_gen"
+    model_dir.mkdir()
+    cfg_dict = _tiny_multimodal_config_dict(patch_size=8, max_image_size=64)
+    (model_dir / "config.json").write_text(json.dumps(cfg_dict))
+    _build_synthetic_tokenizer(model_dir)
+
+    cfg = ModelConfig.from_dict(cfg_dict)
+    raw = _make_random_raw_weights(cfg, seed=404)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    proc = HYV4FlashProcessor.from_pretrained(str(model_dir))
+    proc.image_processor.min_pixels = 256
+    proc.image_processor.max_pixels = 64 * 64
+    from mlx_vlm.tokenizer_utils import NaiveStreamingDetokenizer
+    from mlx_vlm.utils import StoppingCriteria
+
+    proc.detokenizer = NaiveStreamingDetokenizer(proc.tokenizer)
+    proc.tokenizer.stopping_criteria = StoppingCriteria([2], proc.tokenizer)
+
+    # 1. Image APC hit + cold/warm parity + pixel-change miss
+    img_prompt = apply_chat_template(
+        proc, cfg_dict, "describe this image", num_images=1
+    )
+    img_a = Image.fromarray(
+        np.arange(32 * 48 * 3, dtype=np.uint8).reshape(32, 48, 3) % 251
+    )
+    img_b = Image.fromarray(
+        (np.arange(32 * 48 * 3, dtype=np.uint8).reshape(32, 48, 3) * 3 + 17) % 251
+    )
+
+    img_apc = APCManager(num_blocks=16, block_size=4)
+    cold_img = generate(
+        model,
+        proc,
+        img_prompt,
+        image=[img_a],
+        max_tokens=5,
+        temperature=0.0,
+        prefill_step_size=5,
+        apc_manager=img_apc,
+        verbose=False,
+    )
+    warm_img = generate(
+        model,
+        proc,
+        img_prompt,
+        image=[img_a],
+        max_tokens=5,
+        temperature=0.0,
+        prefill_step_size=5,
+        apc_manager=img_apc,
+        verbose=False,
+    )
+    miss_img = generate(
+        model,
+        proc,
+        img_prompt,
+        image=[img_b],
+        max_tokens=5,
+        temperature=0.0,
+        prefill_step_size=5,
+        apc_manager=img_apc,
+        verbose=False,
+    )
+    assert cold_img.cached_tokens == 0
+    assert warm_img.cached_tokens > 0
+    assert warm_img.text == cold_img.text
+    assert miss_img.cached_tokens == 0
+
+    # 2. Video APC hit + cold/warm parity + pixel-change miss
+    vid_prompt = apply_chat_template(
+        proc, cfg_dict, "describe this video", video="dummy.mp4"
+    )
+    vid_a = np.full((2, 3, 32, 32), 40, dtype=np.uint8)
+    vid_b = np.full((2, 3, 32, 32), 190, dtype=np.uint8)
+
+    vid_apc = APCManager(num_blocks=16, block_size=4)
+    cold_vid = generate(
+        model,
+        proc,
+        vid_prompt,
+        video=[vid_a],
+        max_tokens=5,
+        temperature=0.0,
+        prefill_step_size=5,
+        apc_manager=vid_apc,
+        verbose=False,
+    )
+    warm_vid = generate(
+        model,
+        proc,
+        vid_prompt,
+        video=[vid_a],
+        max_tokens=5,
+        temperature=0.0,
+        prefill_step_size=5,
+        apc_manager=vid_apc,
+        verbose=False,
+    )
+    miss_vid = generate(
+        model,
+        proc,
+        vid_prompt,
+        video=[vid_b],
+        max_tokens=5,
+        temperature=0.0,
+        prefill_step_size=5,
+        apc_manager=vid_apc,
+        verbose=False,
+    )
+    assert cold_vid.cached_tokens == 0
+    assert warm_vid.cached_tokens > 0
+    assert warm_vid.text == cold_vid.text
+    assert miss_vid.cached_tokens == 0
+
+
+@pytest.mark.parametrize(
+    "grids,expected_deltas",
+    [
+        ([[1, 4, 4], [1, 2, 10]], (-3, 0)),
+        ([[1, 2, 10], [1, 4, 4]], (0, -3)),
+    ],
+)
+def test_batched_mrope_heterogeneous_deltas_decode_extract_clone_and_disk_roundtrip(
+    tmp_path, grids, expected_deltas
+):
+    """Batched decode, extract, APC clone, and disk round-trip must preserve per-row rope_deltas & last_t_positions."""
+    cfg = ModelConfig.from_dict(
+        _tiny_multimodal_config_dict(patch_size=8, max_image_size=128)
+    )
+    raw = _make_random_raw_weights(cfg, seed=505)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    rng = np.random.default_rng(29)
+    patch_dim = 3 * 8 * 8
+    total_patches = sum(t * h * w for t, h, w in grids)
+    pv = mx.array(
+        rng.standard_normal((total_patches, patch_dim)).astype(np.float32) * 0.3
+    )
+    grid_arr = mx.array(grids, dtype=mx.int32)
+
+    # Both rows have 6 image placeholder tokens (2*(2+1)=6 for 4x4, 1*(5+1)=6 for 2x10).
+    base_row = [1, 54] + [58] * 6 + [55, 7, 8]
+    full_ids = mx.array([base_row + [9, 11], base_row + [9, 11]], dtype=mx.int32)
+    prefill_ids = full_ids[:, :11]
+    step1_ids = full_ids[:, 11:12]
+    step2_ids = full_ids[:, 12:13]
+
+    # Full single-pass multimodal reference
+    ref_logits = model(full_ids, pixel_values=pv, image_grid_thw=grid_arr).logits
+    mx.eval(ref_logits)
+
+    # Batched prefill -> cached decode without explicit rope_deltas
+    cache = model.make_cache()
+    pre_logits = model(
+        prefill_ids, pixel_values=pv, image_grid_thw=grid_arr, cache=cache
+    ).logits
+    assert cache[0].engram_history.rope_deltas == expected_deltas
+    assert len(cache[0].engram_history.last_t_positions) == 2
+
+    # Clone and disk round-trip before decode to verify per-row metadata survives both
+    cloned = apc._clone_prompt_cache_for_apc(cache)
+    assert cloned is not None
+    cloned_engram = model.language_model.model._find_engram_history(cloned)
+    assert cloned_engram is not None
+    assert cloned_engram.rope_deltas == expected_deltas
+    assert cloned_engram.last_t_positions == cache[0].engram_history.last_t_positions
+
+    store = apc.DiskBlockStore(
+        tmp_path / f"batch_apc_{expected_deltas[0]}_{expected_deltas[1]}",
+        namespace="hy41_batch",
+    )
+    try:
+        assert store.save_exact_cache(
+            999, prefill_ids[0].tolist(), 0, cache, synchronous=True
+        )
+        loaded = store.load_exact_cache(999)
+        assert loaded is not None
+        _, _, disk_cache = loaded
+    finally:
+        store.close()
+    disk_engram = model.language_model.model._find_engram_history(disk_cache)
+    assert disk_engram is not None
+    assert disk_engram.rope_deltas == expected_deltas
+    assert disk_engram.last_t_positions == cache[0].engram_history.last_t_positions
+
+    # Extract each individual row before advancing the batch cache
+    extracted_caches = [[c.extract(row_idx) for c in cache] for row_idx in range(2)]
+    for row_idx in range(2):
+        assert extracted_caches[row_idx][0].engram_history.rope_deltas == (
+            expected_deltas[row_idx],
+        )
+        assert extracted_caches[row_idx][0].engram_history.last_t_positions == (
+            cache[0].engram_history.last_t_positions[row_idx],
+        )
+        assert extracted_caches[row_idx][1].rope_deltas == (expected_deltas[row_idx],)
+
+    # Advance original, cloned, and disk caches by 2 decode steps
+    dec1 = model(step1_ids, cache=cache).logits
+    dec2 = model(step2_ids, cache=cache).logits
+    got_batched = mx.concatenate([pre_logits, dec1, dec2], axis=1)
+
+    c_dec1 = model(step1_ids, cache=cloned).logits
+    c_dec2 = model(step2_ids, cache=cloned).logits
+    d_dec1 = model(step1_ids, cache=disk_cache).logits
+    d_dec2 = model(step2_ids, cache=disk_cache).logits
+    mx.eval(got_batched, c_dec1, c_dec2, d_dec1, d_dec2)
+
+    for row_idx in range(2):
+        row_diff = float(
+            mx.max(
+                mx.abs(
+                    got_batched[row_idx].astype(mx.float32)
+                    - ref_logits[row_idx].astype(mx.float32)
+                )
+            ).item()
+        )
+        assert (
+            row_diff < 1e-5
+        ), f"Batched decode row {row_idx} drift={row_diff} for grids={grids}"
+
+    assert (
+        float(mx.max(mx.abs(c_dec1 - dec1)).item()) == 0.0
+        and float(mx.max(mx.abs(c_dec2 - dec2)).item()) == 0.0
+    )
+    assert (
+        float(mx.max(mx.abs(d_dec1 - dec1)).item()) == 0.0
+        and float(mx.max(mx.abs(d_dec2 - dec2)).item()) == 0.0
+    )
+
+    # Each extracted single-row cache must also match full forward on its own row
+    for row_idx in range(2):
+        ec = extracted_caches[row_idx]
+        e_dec1 = model(step1_ids[row_idx : row_idx + 1], cache=ec).logits
+        e_dec2 = model(step2_ids[row_idx : row_idx + 1], cache=ec).logits
+        mx.eval(e_dec1, e_dec2)
+        e_diff = float(
+            mx.max(
+                mx.abs(
+                    mx.concatenate([e_dec1, e_dec2], axis=1).astype(mx.float32)
+                    - ref_logits[row_idx : row_idx + 1, 11:, :].astype(mx.float32)
+                )
+            ).item()
+        )
+        assert e_diff < 1e-5, f"Extracted row {row_idx} decode drift={e_diff}"
+
+
+@pytest.mark.parametrize("prefill_step_size", [None, 5])
+def test_left_padded_multimodal_generation_parity_and_engram_left_pad(
+    prefill_step_size,
+):
+    """Left-padded multimodal generate_step() must match unpadded tokens/logprobs and record engram_history.left_pad == 2."""
+    cfg = ModelConfig.from_dict(
+        _tiny_multimodal_config_dict(patch_size=8, max_image_size=64)
+    )
+    raw = _make_random_raw_weights(cfg, seed=606)
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+    assert model.language_model.uses_token_padding_mask is True
+
+    rng = np.random.default_rng(41)
+    pv = mx.array(rng.standard_normal((24, 3 * 8 * 8)).astype(np.float32) * 0.35)
+    grid = mx.array([[1, 4, 6]], dtype=mx.int32)
+    pad = cfg.text_config.engram_pad_id
+
+    unpadded_ids = mx.array([[1, 4, 54] + [58] * 8 + [55, 7, 8, 9, 11]], dtype=mx.int32)
+    padded_ids = mx.concatenate(
+        [mx.full((1, 2), pad, dtype=mx.int32), unpadded_ids], axis=1
+    )
+    padded_mask = mx.concatenate(
+        [mx.zeros((1, 2), dtype=mx.int32), mx.ones_like(unpadded_ids)], axis=1
+    )
+
+    unpadded_cache = model.make_cache()
+    unpadded_out = list(
+        generate_step(
+            unpadded_ids,
+            model,
+            pixel_values=pv,
+            mask=None,
+            image_grid_thw=grid,
+            max_tokens=4,
+            temperature=0.0,
+            prefill_step_size=prefill_step_size,
+            prompt_cache=unpadded_cache,
+        )
+    )
+
+    padded_cache = model.make_cache()
+    padded_out = list(
+        generate_step(
+            padded_ids,
+            model,
+            pixel_values=pv,
+            mask=padded_mask,
+            image_grid_thw=grid,
+            max_tokens=4,
+            temperature=0.0,
+            prefill_step_size=prefill_step_size,
+            prompt_cache=padded_cache,
+        )
+    )
+
+    assert padded_cache[0].engram_history.left_pad == 2
+    assert [tok for tok, _ in padded_out] == [tok for tok, _ in unpadded_out]
+    max_lp_diff = max(
+        float(mx.max(mx.abs(p_lp.astype(mx.float32) - u_lp.astype(mx.float32))).item())
+        for (_, u_lp), (_, p_lp) in zip(unpadded_out, padded_out)
+    )
+    assert (
+        max_lp_diff < 1e-5
+    ), f"Left-padded multimodal generate_step logprob diff={max_lp_diff} (step={prefill_step_size})"
+
+
+def test_narrow_image_smart_resize_matches_upstream_grids():
+    """Narrow images at half a factor must match upstream HYV4VLImageProcessorPil grids."""
+    ip = HYV4FlashImageProcessor(
+        min_pixels=4096,
+        max_pixels=4194304,
+        patch_size=16,
+        merge_size=2,
+        image_mean=(0.5, 0.5, 0.5),
+        image_std=(0.5, 0.5, 0.5),
+    )
+
+    assert smart_resize(16, 160, factor=32, min_pixels=4096, max_pixels=4194304) == (
+        32,
+        224,
+    )
+    assert smart_resize(128, 16, factor=32, min_pixels=4096, max_pixels=4194304) == (
+        192,
+        32,
+    )
+
+    img_wide = Image.fromarray(np.full((16, 160, 3), 100, dtype=np.uint8))
+    img_tall = Image.fromarray(np.full((128, 16, 3), 100, dtype=np.uint8))
+    out_wide = ip(images=[img_wide], return_tensors="np")
+    out_tall = ip(images=[img_tall], return_tensors="np")
+    assert out_wide["image_grid_thw"].tolist() == [[1, 2, 14]]
+    assert out_tall["image_grid_thw"].tolist() == [[1, 12, 2]]
+
+    try:
+        from transformers.models.hy_v4_vl.image_processing_pil_hy_v4_vl import (
+            HYV4VLImageProcessorPil,
+        )
+    except ImportError:
+        return
+
+    hf_ip = HYV4VLImageProcessorPil(
+        min_pixels=4096,
+        max_pixels=4194304,
+        patch_size=16,
+        merge_size=2,
+        image_mean=[0.5, 0.5, 0.5],
+        image_std=[0.5, 0.5, 0.5],
+    )
+    for img, got in ((img_wide, out_wide), (img_tall, out_tall)):
+        hf_out = hf_ip(images=[img], return_tensors="np")
+        assert np.array_equal(got["image_grid_thw"], hf_out["image_grid_thw"])
+        assert (
+            float(np.max(np.abs(got["pixel_values"] - hf_out["pixel_values"]))) < 1e-6
+        )

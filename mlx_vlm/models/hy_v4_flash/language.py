@@ -564,58 +564,62 @@ class HyV4FlashModel(nn.Module):
                 entry.left_pad = left_pad
                 entry.right_pad = right_pad
 
-    def _cache_rope_state(self, cache) -> Tuple[int, bool, int]:
+    def _cache_rope_state(self, cache) -> Tuple[Tuple[int, ...], bool, Tuple[int, ...]]:
         if not cache:
-            return 0, False, -1
+            return (), False, ()
         engram_history = self._find_engram_history(cache)
         if engram_history is not None:
             return (
-                int(engram_history.rope_delta),
+                tuple(engram_history.rope_deltas),
                 bool(engram_history.has_mrope),
-                int(engram_history.last_t_pos),
+                tuple(engram_history.last_t_positions),
             )
         for entry in cache:
             if entry is None:
                 continue
             if isinstance(entry, CacheList):
                 for child in entry.caches:
-                    if hasattr(child, "rope_delta") and hasattr(child, "has_mrope"):
+                    if hasattr(child, "rope_deltas") and hasattr(child, "has_mrope"):
                         return (
-                            int(child.rope_delta),
+                            tuple(child.rope_deltas),
                             bool(child.has_mrope),
-                            int(getattr(child, "last_t_pos", -1)),
+                            tuple(getattr(child, "last_t_positions", ())),
                         )
-            elif hasattr(entry, "rope_delta") and hasattr(entry, "has_mrope"):
+            elif hasattr(entry, "rope_deltas") and hasattr(entry, "has_mrope"):
                 return (
-                    int(entry.rope_delta),
+                    tuple(entry.rope_deltas),
                     bool(entry.has_mrope),
-                    int(getattr(entry, "last_t_pos", -1)),
+                    tuple(getattr(entry, "last_t_positions", ())),
                 )
-        return 0, False, -1
+        return (), False, ()
 
     def _update_cache_rope_state(
-        self, cache, rope_delta: int, has_mrope: bool, last_t_pos: int
+        self,
+        cache,
+        rope_deltas: Tuple[int, ...],
+        has_mrope: bool,
+        last_t_positions: Tuple[int, ...],
     ) -> None:
         if not cache:
             return
         engram_history = self._find_engram_history(cache)
         if engram_history is not None:
-            engram_history.rope_delta = rope_delta
+            engram_history.rope_deltas = tuple(rope_deltas)
             engram_history.has_mrope = has_mrope
-            engram_history.last_t_pos = last_t_pos
+            engram_history.last_t_positions = tuple(last_t_positions)
         for entry in cache:
             if entry is None:
                 continue
             if isinstance(entry, CacheList):
                 for child in entry.caches:
                     if isinstance(child, HyV4FlashRotatingKVCache):
-                        child.rope_delta = rope_delta
+                        child.rope_deltas = tuple(rope_deltas)
                         child.has_mrope = has_mrope
-                        child.last_t_pos = last_t_pos
+                        child.last_t_positions = tuple(last_t_positions)
             elif isinstance(entry, HyV4FlashRotatingKVCache):
-                entry.rope_delta = rope_delta
+                entry.rope_deltas = tuple(rope_deltas)
                 entry.has_mrope = has_mrope
-                entry.last_t_pos = last_t_pos
+                entry.last_t_positions = tuple(last_t_positions)
 
     def _build_ple_inputs(
         self,
@@ -681,11 +685,18 @@ class HyV4FlashModel(nn.Module):
         cached_right_pad: int = 0,
         has_cache: bool = False,
         rope_deltas: Optional[mx.array] = None,
-        cached_rope_delta: int = 0,
+        cached_rope_deltas: Tuple[int, ...] = (),
         cached_has_mrope: bool = False,
-        cached_last_t_pos: int = -1,
+        cached_last_t_positions: Tuple[int, ...] = (),
     ) -> Tuple[
-        Optional[mx.array], Optional[mx.array], mx.array, int, int, int, bool, int
+        Optional[mx.array],
+        Optional[mx.array],
+        mx.array,
+        int,
+        int,
+        Tuple[int, ...],
+        bool,
+        Tuple[int, ...],
     ]:
         prev_valid_offset = offset - cached_left_pad - cached_right_pad
         if prev_valid_offset < 0:
@@ -791,21 +802,41 @@ class HyV4FlashModel(nn.Module):
             new_right_pad = 0
 
         delta_arr = self._normalize_rope_deltas(rope_deltas, batch_size)
-        if delta_arr is None and has_cache and offset > 0 and cached_rope_delta != 0:
-            delta_arr = mx.full((batch_size, 1), cached_rope_delta, dtype=mx.int32)
-        new_rope_delta = (
-            int(delta_arr[0, 0].item()) if delta_arr is not None else cached_rope_delta
-        )
+        if delta_arr is None and has_cache and offset > 0 and cached_rope_deltas:
+            if len(cached_rope_deltas) == 1 and batch_size > 1:
+                resolved_cached = cached_rope_deltas * batch_size
+            elif len(cached_rope_deltas) == batch_size:
+                resolved_cached = cached_rope_deltas
+            else:
+                raise ValueError(
+                    f"Cached rope_deltas batch size {len(cached_rope_deltas)} does not match "
+                    f"input batch size {batch_size}."
+                )
+            if any(d != 0 for d in resolved_cached):
+                delta_arr = mx.array(resolved_cached, dtype=mx.int32).reshape(
+                    batch_size, 1
+                )
+
+        if delta_arr is not None:
+            new_rope_deltas: Tuple[int, ...] = tuple(
+                int(x) for x in np.asarray(delta_arr).reshape(-1).tolist()
+            )
+        elif cached_rope_deltas:
+            new_rope_deltas = cached_rope_deltas
+        else:
+            new_rope_deltas = ()
+
+        has_nonzero_delta = any(d != 0 for d in new_rope_deltas)
         new_has_mrope = (
             cached_has_mrope
-            or (delta_arr is not None and new_rope_delta != 0)
+            or has_nonzero_delta
             or (
                 position_ids is not None
                 and isinstance(position_ids, (mx.array, np.ndarray))
                 and position_ids.ndim == 3
             )
         )
-        new_last_t_pos = cached_last_t_pos
+        new_last_t_positions: Tuple[int, ...] = cached_last_t_positions
 
         if position_ids is None:
             if kv_valid_mask is not None:
@@ -827,10 +858,25 @@ class HyV4FlashModel(nn.Module):
                     pos = pos + delta_arr
                 pos_3d = mx.broadcast_to(pos[None, :, :], (3, batch_size, seq_len))
             if has_cache:
-                t_row = np.asarray(pos_3d[0, 0])
-                valid_t = t_row[cur_valid_np[0]] if cur_valid_np is not None else t_row
-                if valid_t.size > 0:
-                    new_last_t_pos = int(valid_t[-1])
+                t_rows = np.asarray(pos_3d[0])
+                updated_t = []
+                for b in range(batch_size):
+                    prev_t_b = (
+                        cached_last_t_positions[b]
+                        if b < len(cached_last_t_positions)
+                        else (
+                            cached_last_t_positions[0]
+                            if len(cached_last_t_positions) == 1
+                            else -1
+                        )
+                    )
+                    valid_t = (
+                        t_rows[b][cur_valid_np[b]]
+                        if cur_valid_np is not None
+                        else t_rows[b]
+                    )
+                    updated_t.append(int(valid_t[-1]) if valid_t.size > 0 else prev_t_b)
+                new_last_t_positions = tuple(updated_t)
         else:
             if not isinstance(position_ids, mx.array):
                 position_ids = mx.array(position_ids)
@@ -910,18 +956,24 @@ class HyV4FlashModel(nn.Module):
                                 "Non-sequential position_ids are not supported on a stateful cache."
                             )
                     elif prev_valid_offset > 0:
+                        prev_t_b = (
+                            cached_last_t_positions[b]
+                            if b < len(cached_last_t_positions)
+                            else (
+                                cached_last_t_positions[0]
+                                if len(cached_last_t_positions) == 1
+                                else -1
+                            )
+                        )
                         if (
                             cached_has_mrope
-                            or cached_rope_delta != 0
+                            or has_nonzero_delta
                             or delta_np is not None
                         ):
-                            if (
-                                cached_last_t_pos >= 0
-                                and int(valid_pos[0]) < cached_last_t_pos
-                            ):
+                            if prev_t_b >= 0 and int(valid_pos[0]) < prev_t_b:
                                 raise ValueError(
                                     f"Cross-call 3D position_ids start ({int(valid_pos[0])}) regressed "
-                                    f"before previous temporal position ({cached_last_t_pos})."
+                                    f"before previous temporal position ({prev_t_b})."
                                 )
                         elif int(valid_pos[0]) != prev_valid_offset:
                             raise ValueError(
@@ -930,10 +982,25 @@ class HyV4FlashModel(nn.Module):
                                 "document resets or position jumps are not supported on a stateful cache."
                             )
             if has_cache:
-                t_row = np.asarray(pos_3d[0, 0])
-                valid_t = t_row[cur_valid_np[0]] if cur_valid_np is not None else t_row
-                if valid_t.size > 0:
-                    new_last_t_pos = int(valid_t[-1])
+                t_rows = np.asarray(pos_3d[0])
+                updated_t = []
+                for b in range(batch_size):
+                    prev_t_b = (
+                        cached_last_t_positions[b]
+                        if b < len(cached_last_t_positions)
+                        else (
+                            cached_last_t_positions[0]
+                            if len(cached_last_t_positions) == 1
+                            else -1
+                        )
+                    )
+                    valid_t = (
+                        t_rows[b][cur_valid_np[b]]
+                        if cur_valid_np is not None
+                        else t_rows[b]
+                    )
+                    updated_t.append(int(valid_t[-1]) if valid_t.size > 0 else prev_t_b)
+                new_last_t_positions = tuple(updated_t)
 
         return (
             kv_valid_mask,
@@ -941,9 +1008,9 @@ class HyV4FlashModel(nn.Module):
             pos_3d,
             new_left_pad,
             new_right_pad,
-            new_rope_delta,
+            new_rope_deltas,
             new_has_mrope,
-            new_last_t_pos,
+            new_last_t_positions,
         )
 
     def __call__(
@@ -1002,8 +1069,8 @@ class HyV4FlashModel(nn.Module):
         has_cache = self._has_active_cache(cache)
         offset = self._cache_offset(cache)
         cached_left_pad, cached_right_pad = self._cache_padding_state(cache)
-        cached_rope_delta, cached_has_mrope, cached_last_t_pos = self._cache_rope_state(
-            cache
+        cached_rope_deltas, cached_has_mrope, cached_last_t_positions = (
+            self._cache_rope_state(cache)
         )
 
         (
@@ -1012,9 +1079,9 @@ class HyV4FlashModel(nn.Module):
             pos_3d,
             new_left_pad,
             new_right_pad,
-            new_rope_delta,
+            new_rope_deltas,
             new_has_mrope,
-            new_last_t_pos,
+            new_last_t_positions,
         ) = self._validate_mask_and_positions(
             attention_mask,
             position_ids,
@@ -1025,9 +1092,9 @@ class HyV4FlashModel(nn.Module):
             cached_right_pad=cached_right_pad,
             has_cache=has_cache,
             rope_deltas=rope_deltas,
-            cached_rope_delta=cached_rope_delta,
+            cached_rope_deltas=cached_rope_deltas,
             cached_has_mrope=cached_has_mrope,
-            cached_last_t_pos=cached_last_t_pos,
+            cached_last_t_positions=cached_last_t_positions,
         )
 
         cos_sparse, sin_sparse = compute_mrope_cos_sin(
@@ -1101,7 +1168,7 @@ class HyV4FlashModel(nn.Module):
         if has_cache:
             self._update_cache_padding_state(cache, new_left_pad, new_right_pad)
             self._update_cache_rope_state(
-                cache, new_rope_delta, new_has_mrope, new_last_t_pos
+                cache, new_rope_deltas, new_has_mrope, new_last_t_positions
             )
 
         return self.norm(self.hc_head(h))
@@ -1114,6 +1181,8 @@ def _pack_mxfp8_if_raw_bytes(weight: mx.array) -> mx.array:
 
 
 class LanguageModel(nn.Module):
+    uses_token_padding_mask = True
+
     def __init__(self, config: TextConfig, full_config: Optional[Any] = None):
         super().__init__()
         if full_config is not None:

@@ -70,8 +70,8 @@ def smart_resize(
             f"{max(height, width) / min(height, width)}"
         )
 
-    h_bar = max(factor, round(height / factor) * factor)
-    w_bar = max(factor, round(width / factor) * factor)
+    h_bar = round(height / factor) * factor
+    w_bar = round(width / factor) * factor
 
     if h_bar * w_bar > max_pixels:
         beta = math.sqrt((height * width) / max_pixels)
@@ -82,7 +82,7 @@ def smart_resize(
         h_bar = math.ceil(height * beta / factor) * factor
         w_bar = math.ceil(width * beta / factor) * factor
 
-    return int(h_bar), int(w_bar)
+    return max(factor, int(h_bar)), max(factor, int(w_bar))
 
 
 def smart_resize_video(
