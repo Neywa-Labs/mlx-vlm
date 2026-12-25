@@ -427,7 +427,7 @@ result = generate(
 2. For Unlimited-OCR-2, keep the default tiled mode for multi-page accuracy. Use `cropping=False` to trade small-text quality for lower prefill cost. The v1 PDF examples above use `cropping=False, image_size=1024` to match upstream.
 3. Render PDFs to images before calling MLX-VLM, and keep filenames zero-padded so shell glob order matches page order.
 4. Use a high `max_tokens` value for dense documents or long PDFs; lower it for quick smoke tests.
-5. Use `temperature=0.0` for deterministic OCR output.
+5. Use `temperature=0.0` for greedy OCR decoding. For repeatability across runs, keep inference settings and batch size fixed.
 6. For 4-bit language-model quantization, keep the vision encoder in `float32`; lowering vision precision can hurt OCR quality or make repetition loops much more likely, while a 4-bit LLM can still work with FP32 vision features.
 
 ## Limitations
