@@ -28,7 +28,7 @@ def completion_logps(model, batch, start, chunk_size=128, *, sampling_logits=Non
             selected = mx.take_along_axis(filtered, tokens[..., None], axis=-1)
             sampled.append(selected[..., 0] - mx.logsumexp(filtered, axis=-1))
 
-    if _model_type(model) == "qwen3_5":
+    if _model_type(model) in {"qwen3_5", "qwen3_5_moe"}:
         media = {
             k: v for k, v in batch.items() if k not in {"input_ids", "attention_mask"}
         }
