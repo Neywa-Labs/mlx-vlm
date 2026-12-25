@@ -113,7 +113,8 @@ class SparseConv(nn.Module):
     def __call__(self, x, grid):
         w, bias = self.conv.weight, self.conv.bias
         if w.shape[1] == 1:
-            return mx.addmm(bias, x, w[:, 0, 0, 0].T)
+            # spconv reads size-1 kernels as (in, out), whatever their stored shape.
+            return mx.addmm(bias, x, w.reshape(w.shape[-1], w.shape[0]))
         indices = grid.neighbors()
         padded = mx.concatenate([x, mx.zeros((1, x.shape[-1]), x.dtype)])
         # Limit temporary im2col storage to 16 MiB per matrix product.
@@ -128,7 +129,7 @@ class SparseConv(nn.Module):
     def from_parents(self, x, parent, grid):
         w, bias = self.conv.weight, self.conv.bias
         if w.shape[1] == 1:
-            return mx.addmm(bias, x, w[:, 0, 0, 0].T)[parent]
+            return mx.addmm(bias, x, w.reshape(w.shape[-1], w.shape[0]))[parent]
         co, taps = w.shape[0], w.shape[1] * w.shape[2] * w.shape[3]
         weight = w.reshape(co, taps, -1).transpose(2, 1, 0).astype(mx.float32)
         x = x.astype(mx.float32)

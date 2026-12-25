@@ -1627,6 +1627,22 @@ class TestSAM3DObjects(unittest.TestCase):
         self.assertEqual((child.coords.shape, parent.tolist()), ((1, 4), [0] * 8))
         self.assertAlmostEqual(values.item(), 8 * 7 / 9, places=5)
 
+    def test_size_one_sparse_conv_uses_spconv_weight_order(self):
+        """spconv applies a size-1 kernel as ``x @ weight.view(in, out)``, so the
+        stored weights fill one input channel's row after the other."""
+        from mlx_vlm.models.sam3d_objects.sparse import Grid, SparseConv
+
+        conv = SparseConv(2, 3, kernel=1)
+        conv.conv.weight = mx.arange(6, dtype=mx.float32).reshape(3, 1, 1, 1, 2)
+        conv.conv.bias = mx.array([1.0, 2.0, 3.0])
+        x = mx.array([[1.0, 2.0], [3.0, 4.0]])
+        expected = mx.array([[7.0, 11.0, 15.0], [13.0, 21.0, 29.0]])
+        grid = Grid(mx.array([[0, 0, 0, 0], [0, 1, 1, 1]]), 2)
+        self.assertTrue(mx.array_equal(conv(x, grid), expected).item())
+        parent = mx.repeat(mx.arange(2), 8)
+        got = conv.from_parents(x, parent, grid.subdivide())
+        self.assertTrue(mx.array_equal(got, expected[parent]).item())
+
     def test_window_attention_matches_masked_dense_attention(self):
         """Shifted window attention over sparse voxels equals dense attention
         masked to voxels sharing a window."""
