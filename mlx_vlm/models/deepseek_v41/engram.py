@@ -1,5 +1,7 @@
 import json
+import mmap
 import struct
+from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -359,6 +361,48 @@ class QuantizedEngramEmbedding(nn.Module):
         )
 
 
+def _advise_random(table) -> None:
+    """Tell the OS that lookups into a memory-mapped table are random."""
+    if not hasattr(mmap, "MADV_RANDOM"):
+        return
+    mapping = getattr(table, "_mmap", None) or getattr(table, "base", None)
+    if mapping is not None and hasattr(mapping, "madvise"):
+        with suppress(OSError):
+            mapping.madvise(mmap.MADV_RANDOM)
+
+
+def _prefetch_rows(table, rows: np.ndarray) -> None:
+    """Ask the OS to read the pages holding ``rows`` of a memory-mapped table.
+
+    Engram lookups are hashed across a multi-gigabyte table, so nearly every
+    row lands on its own page. Copying directly faults pages in one by one,
+    waiting for the disk each time. Advising all pages first lets the OS
+    overlap those reads without changing the returned bytes.
+    """
+    if not hasattr(mmap, "MADV_WILLNEED") or rows.size == 0:
+        return
+    mapping = getattr(table, "_mmap", None) or getattr(table, "base", None)
+    if mapping is None or not hasattr(mapping, "madvise"):
+        return
+    num_rows = table.shape[0]
+    flat = np.unique(rows.reshape(-1)).astype(np.int64, copy=False)
+    flat = np.where(flat < 0, flat + num_rows, flat)
+    flat = flat[(flat >= 0) & (flat < num_rows)]
+    if flat.size == 0:
+        return
+    # np.memmap maps from the allocation boundary at or below its offset.
+    row_bytes = int(np.prod(table.shape[1:])) * table.itemsize
+    if row_bytes <= 0:
+        return
+    starts = flat * row_bytes
+    starts += table.offset % mmap.ALLOCATIONGRANULARITY
+    first = starts // mmap.PAGESIZE * mmap.PAGESIZE
+    sizes = starts + row_bytes - first
+    with suppress(OSError):
+        for start, size in set(zip(first.tolist(), sizes.tolist())):
+            mapping.madvise(mmap.MADV_WILLNEED, start, size)
+
+
 class OffloadedEngramEmbedding(nn.Module):
     """Read checkpoint rows on the CPU without making the full table resident."""
 
@@ -420,9 +464,11 @@ class OffloadedEngramEmbedding(nn.Module):
                 shape = (shape[0], shape[1] // 4)
             if shape != value.shape or end - start != value.nbytes:
                 raise ValueError(f"Engram checkpoint tensor does not match {key}")
-            self._arrays[name] = np.memmap(
+            mapped = np.memmap(
                 shard, mode="r", dtype=dtype, offset=offset + start, shape=value.shape
             )
+            _advise_random(mapped)
+            self._arrays[name] = mapped
             self._dtypes[name] = value.dtype
 
     def restore_parameters(self):
@@ -465,6 +511,11 @@ class OffloadedEngramEmbedding(nn.Module):
         return self
 
     def _read_rows(self, indices):
+        if isinstance(indices, np.ndarray):
+            unique = np.unique(indices.reshape(-1))
+            if unique.size:
+                for rows in self._arrays.values():
+                    _prefetch_rows(rows, unique)
         return {
             name: mx.array(rows[indices]).view(self._dtypes[name], stream=mx.cpu)
             for name, rows in self._arrays.items()
