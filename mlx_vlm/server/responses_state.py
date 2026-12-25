@@ -624,7 +624,9 @@ def parse_assistant_tool_calls(
         .feed(text, last=True)
         .content
     )
-    result = process_tool_calls(content or "", tool_module, tools)
+    result = process_tool_calls(
+        content or "", tool_module, tools, finish_reason=finish_reason
+    )
     result.raise_if_failed(finish_reason)
     return result
 
