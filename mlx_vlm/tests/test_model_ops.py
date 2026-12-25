@@ -1251,6 +1251,32 @@ def test_mistral_large4_compiled_local_experts_match_decode(
     )
 
 
+def test_mistral_large4_indexer_can_start_with_a_mask_per_head(monkeypatch):
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.mistral_large4 import language
+
+    # The first call after a load builds the trace, so start from a fresh one.
+    compiled = mx.compile(language._indexer_scores, shapeless=True)
+    monkeypatch.setattr(language, "_compiled_indexer_scores", compiled)
+    args = SimpleNamespace(
+        index_n_heads=2,
+        index_head_dim=16,
+        qk_rope_head_dim=8,
+        no_rope_layers=[False],
+        index_topk=4,
+        hidden_size=32,
+    )
+    indexer = language.Indexer(args, 0)
+    for length in (6, 7, 8):
+        keys = mx.random.normal((1, length, 16), key=mx.random.key(length))
+        cache = SimpleNamespace(size=lambda: length - 1, update_index=lambda *_: keys)
+        mask = mx.ones((1, 2, 1, length), mx.bool_)
+        x = mx.random.normal((1, 1, 32), key=mx.random.key(0))
+        chosen = indexer(x, mx.array([[length - 1]]), None, None, cache, mask)
+        assert chosen.shape == (1, 1, 4)
+
+
 def test_mistral_large4_compiled_indexer_growing_cache_and_head_dimensions():
     from mlx_vlm.models.mistral_large4.language import _compiled_indexer_scores
 
@@ -1263,7 +1289,7 @@ def test_mistral_large4_compiled_indexer_growing_cache_and_head_dimensions():
             mx.arange(length)[None, None, None, :] < length - 7,
             (batch, 1, 1, length),
         )
-        actual = _compiled_indexer_scores(q, k, weights, mask, dim**-0.5)
+        actual = _compiled_indexer_scores(q, k, weights, mask[:, 0], dim**-0.5)
         scores = np.maximum(
             np.array(q.astype(mx.float32))
             @ np.array(k.astype(mx.float32))[:, None].swapaxes(-1, -2)

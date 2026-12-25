@@ -439,11 +439,13 @@ def _indexer_scores(q, k, weights, mask, scale):
         0,
     )
     scores = (scores * weights[..., None]).sum(axis=1)
-    return mx.where(mask[:, 0], scores, -float("inf"))
+    return mx.where(mask, scores, -float("inf"))
 
 
 # Cache length changes during decode. Keep the head-dependent scale explicit
 # so a shapeless trace can also be reused safely across model configurations.
+# Callers slice the mask: a slice inside the trace keeps the length of its first
+# call and fails once the cache grows.
 _compiled_indexer_scores = mx.compile(_indexer_scores, shapeless=True)
 
 
@@ -500,7 +502,7 @@ class Indexer(nn.Module):
             )
         weights = weights.transpose(0, 2, 1).astype(mx.float32) * self.heads**-0.5
         score_fn = _compiled_indexer_scores if t == 1 else _indexer_scores
-        scores = score_fn(q, k, weights, causal, self.dim**-0.5)
+        scores = score_fn(q, k, weights, causal[:, 0], self.dim**-0.5)
         return mx.argpartition(-scores, kth=self.topk - 1, axis=-1)[..., : self.topk]
 
 
