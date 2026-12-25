@@ -7724,3 +7724,26 @@ def test_mistral5_adjacent_tool_calls(mistral5_processor):
     assert not result.remaining_text
     truncated = process_tool_calls(text[:-1], parser, [])
     assert truncated.errors and not truncated.calls
+
+
+def test_nemotron_omni_video_mode_does_not_reach_other_threads():
+    from concurrent.futures import ThreadPoolExecutor
+
+    from mlx_vlm.models.nemotron_h_nano_omni import (
+        image_processing_nemotron_h_nano_omni as image_processing,
+    )
+
+    processor = image_processing.NemotronHNanoOmniImageProcessor(
+        norm_mean=[0.5] * 3, norm_std=[0.5] * 3
+    )
+    image = Image.new("RGB", (2000, 1500), "red")
+
+    def size():
+        return processor(images=[image])["pixel_values"].shape
+
+    expected = size()
+    with ThreadPoolExecutor(1) as other, processor.video_mode():
+        assert processor._is_video_mode
+        assert size() != expected
+        assert other.submit(size).result() == expected
+    assert not processor._is_video_mode
