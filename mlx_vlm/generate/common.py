@@ -352,12 +352,23 @@ class PromptCacheState:
         self.cache: Optional[List[Any]] = None
         self.token_ids: Optional[List[int]] = None
         self.video_timing: tuple[float, ...] = ()
+        self.media_hash: Optional[int] = None
 
     def find_prefix_length(
-        self, new_ids: list, *, video_timing: tuple[float, ...] = ()
+        self,
+        new_ids: list,
+        *,
+        video_timing: tuple[float, ...] = (),
+        media_hash: Optional[int] = None,
     ) -> int:
-        """Return the matching token prefix when video timing also agrees."""
+        """Return the matching token prefix when the media also agree.
+
+        ``media_hash`` is None for a request without media, which can continue a
+        conversation that has some.
+        """
         if self.token_ids is None or self.video_timing != video_timing:
+            return 0
+        if media_hash is not None and media_hash != self.media_hash:
             return 0
         max_len = min(len(self.token_ids), len(new_ids))
         for i in range(max_len):
@@ -366,9 +377,15 @@ class PromptCacheState:
         return max_len
 
     def update(
-        self, token_ids: list, kv_cache: list, *, video_timing: tuple[float, ...] = ()
+        self,
+        token_ids: list,
+        kv_cache: list,
+        *,
+        video_timing: tuple[float, ...] = (),
+        media_hash: Optional[int] = None,
     ):
         """Store the full token sequence and corresponding KV cache."""
         self.token_ids = list(token_ids)
         self.cache = kv_cache
         self.video_timing = video_timing
+        self.media_hash = media_hash

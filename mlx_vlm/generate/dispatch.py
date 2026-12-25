@@ -726,6 +726,48 @@ def _prepare_generation_inputs(model, processor, prompt, image, audio, video, kw
     )
 
 
+def _media_hash(pixel_values, inputs, references) -> Optional[int]:
+    """The content of a request's images, audio and video, or None without any."""
+    # Placeholder ids do not tell two images of one size apart. With media in the
+    # request every array counts, whatever its name, except those that describe the
+    # text and grow with every turn: an unknown name can then only cost reuse.
+    text = {
+        "input_ids",
+        "attention_mask",
+        "attention_mask_4d",
+        "cross_attention_mask",
+        "images_seq_mask",
+        "inputs_embeds",
+        "mm_token_type_ids",
+        "position_ids",
+        "rope_deltas",
+        "second_per_grid_ts",
+        "token_type_ids",
+    }
+    arrays = {
+        name: value
+        for name, value in inputs.items()
+        if name not in text and _apc.is_array_payload(value)
+    }
+    if pixel_values is not None:
+        arrays["pixel_values"] = pixel_values
+    references = {
+        name: value
+        for name, value in references.items()
+        if value is not None and not (isinstance(value, (list, tuple)) and not value)
+    }
+    # Sizes, positions and masks alone describe a cached prefix; no new media.
+    kinds = ("image", "audio", "video", "pixel", "feature", "input_values", "sound")
+    metadata = ("_thw", "_hw", "_hws", "_sizes", "_position_ids", "_idx")
+    metadata += ("_mask", "_masks")
+    if not references and not any(
+        any(kind in name for kind in kinds) and not name.endswith(metadata)
+        for name in arrays
+    ):
+        return None
+    return _apc.semantic_extra_hash(media=arrays or references)
+
+
 def _prime_cached_prefix_rope_state(
     model: nn.Module,
     full_input_ids: mx.array,
@@ -920,6 +962,7 @@ def stream_generate(
         return
 
     vision_time = 0.0
+    supplied_features = kwargs.get("cached_image_features")
     if pixel_values is not None:
         vision_start = time.perf_counter()
         # Vision feature caching: reuse cached image features across turns
@@ -1004,9 +1047,21 @@ def stream_generate(
             processor=processor,
         )
 
+    media_hash = None
+    if prompt_cache_state is not None:
+        media_inputs = dict(kwargs)
+        if kwargs.get("cached_image_features") is not supplied_features:
+            # The vision cache made these from the pixels, and on some turns only.
+            media_inputs.pop("cached_image_features", None)
+        media_hash = _media_hash(
+            pixel_values,
+            media_inputs,
+            {"image": image, "audio": audio, "video": video},
+        )
+
     if prompt_cache_state is not None and prompt_cache_state.cache is not None:
         prefix_len = prompt_cache_state.find_prefix_length(
-            full_input_ids_list, video_timing=video_timing
+            full_input_ids_list, video_timing=video_timing, media_hash=media_hash
         )
         kv_cache = prompt_cache_state.cache
         # None => a cache can't be trimmed back to the shared prefix (wrapped
@@ -1023,6 +1078,9 @@ def stream_generate(
                 if n_drop:
                     c.trim(n_drop)
             reused_prefix_len = prefix_len
+            if media_hash is None:
+                # A follow-up without media continues the media of its prefix.
+                media_hash = prompt_cache_state.media_hash
             # Trim to only new tokens
             input_ids = input_ids[:, prefix_len:]
             pixel_values = None
@@ -1227,7 +1285,12 @@ def stream_generate(
             all_ids = full_input_ids_list + [
                 t.item() if hasattr(t, "item") else t for t in generated_tokens
             ]
-            prompt_cache_state.update(all_ids, tracked_cache, video_timing=video_timing)
+            prompt_cache_state.update(
+                all_ids,
+                tracked_cache,
+                video_timing=video_timing,
+                media_hash=media_hash,
+            )
 
         # APC: harvest new blocks from the post-generation KV state.
         if apc_coordinator is not None and not apc_coordinator.is_checkpoint:
