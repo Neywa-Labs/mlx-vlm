@@ -121,6 +121,25 @@ def test_mmmu_eval_extracts_choice_labels(tmp_path, prediction, answer, expected
     assert data[0]["score"] == expected
 
 
+@pytest.mark.parametrize(
+    "prediction, answer, expected",
+    [
+        ("B. It is a red car.", "B", True),
+        ("B. It is a red car.", "A", False),
+        ("The answer is B because it is a red car.", "B", True),
+        ("The correct answer is D, since it would be a waste.", "D", True),
+        ("Answer: C. It is a bird.", "C", True),
+        ("The answer is A because it is a dog.", "A", True),
+        ("It is A.", "A", True),
+        ("answer: a", "A", True),
+    ],
+)
+def test_mmstar_article_a_is_not_option_a(prediction, answer, expected):
+    from mlx_vlm.evals.mmstar import extract_answer
+
+    assert extract_answer(prediction, answer) is expected
+
+
 def test_ocrbench_hme100k_ignores_latex_token_spacing():
     from mlx_vlm.evals.ocrbench import evaluate_answer
 
