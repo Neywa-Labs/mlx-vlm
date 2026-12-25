@@ -859,6 +859,30 @@ def test_grid_sample_half_precision_matches_float32(dtype, grid_dtype):
     )
 
 
+@pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
+def test_grid_sample_border_and_oob_coords_match_reference(dtype):
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels are unavailable on this host")
+
+    from mlx_vlm.models.kernels import _grid_sample_mlx
+
+    mx.random.seed(1)
+    x = mx.random.normal((2, 4, 4, 4)).astype(dtype)
+    coords = mx.array(
+        [[[-1.0, -1.0], [1.0, 1.0], [-1.0, 1.0], [100.0, -100.0]]], dtype=dtype
+    )
+    grid = mx.broadcast_to(coords, (2, 1, 4, 2))
+    actual = grid_sample(x, grid)
+    expected = _grid_sample_mlx(x, grid)
+    mx.eval(actual, expected)
+    np.testing.assert_allclose(
+        np.array(actual.astype(mx.float32)),
+        np.array(expected.astype(mx.float32)),
+        rtol=1e-3,
+        atol=1e-3,
+    )
+
+
 @pytest.mark.skipif(not mx.metal.is_available(), reason="Requires Metal")
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
 @pytest.mark.parametrize("latent,rope", [(16, 0), (16, 4), (512, 0), (512, 64)])
