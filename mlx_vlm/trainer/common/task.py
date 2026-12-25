@@ -16,6 +16,8 @@ class TrainingTask:
     reported/evaluated mean, not gradient scaling. Scalar ``num_*`` metrics
     are summed; other scalar metrics use weighted means. Metric dictionaries
     must have the same keys across distributed ranks for each batch.
+    ``save_state()`` / ``load_state(state)`` optionally expose resumable batch
+    state (such as an online rollout replay buffer) alongside trainer weights.
     Auxiliary models belong in ``state`` when compilation is enabled.
     ``value_and_grad_factory(model, compile)`` optionally builds an objective's
     gradient function, returning ``((loss, metrics), gradients)``. It owns its
@@ -35,6 +37,8 @@ class TrainingTask:
     value_and_grad_factory: Callable | None = None
     # An online task may need to update before the next replay of a short buffer.
     flush_gradients: Callable | None = None
+    save_state: Callable[[], Any] | None = None
+    load_state: Callable[[Any], None] | None = None
 
     def objective(self, model, batch):
         extra = self.loss_args(batch) if self.loss_args is not None else ()

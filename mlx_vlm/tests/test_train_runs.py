@@ -185,6 +185,7 @@ def test_run_saves_weights_when_a_cap_stops_training(tmp_path):
     import mlx.core as mx
 
     trainer = MagicMock()
+    trainer.task = SimpleNamespace(save_state=None, load_state=None)
     trainer.args.iters = settings.iters
     trainer.args.adapter_file = str(tmp_path / "adapters.safetensors")
     trainer.optimizer.state = {"step": mx.array(10), "weight": {"m": mx.zeros(2)}}
@@ -432,6 +433,46 @@ def test_legacy_accumulation_state_and_incompatible_windows(tmp_path):
     )
     with pytest.raises(ValueError, match="original gradient_accumulation_steps"):
         train_cli.restore_trainer_state(trainer, path)
+
+
+def test_restore_seeks_training_batches_instead_of_replaying_them(tmp_path):
+    import mlx.core as mx
+
+    path = tmp_path / "trainer_state.safetensors"
+    mx.save_safetensors(
+        str(path),
+        {
+            "optimizer.m": mx.zeros((1,), dtype=mx.float32),
+            "random.key": mx.zeros((2,), dtype=mx.uint32),
+        },
+        metadata={
+            "iteration": "3",
+            "optimizer_step": "1",
+            "pending_microsteps": "0",
+        },
+    )
+    calls = []
+
+    def batches(dataset, train=False, seed=None, start=0):
+        calls.append((train, start))
+        for index in range(start, start + 3):
+            yield {"index": index}
+
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(
+            iters=6,
+            gradient_accumulation_steps=2,
+            adapter_file=str(tmp_path / "adapters.safetensors"),
+        ),
+        optimizer=SimpleNamespace(state={}, init=lambda parameters: None),
+        task=SimpleNamespace(batches=batches),
+    )
+    assert train_cli.restore_trainer_state(trainer, path) == (3, 6)
+    iterator = trainer.task.batches("dataset", train=True, seed=0)
+    assert next(iterator)["index"] == 3
+    validation = trainer.task.batches("dataset", train=False, seed=0)
+    assert next(validation)["index"] == 0
+    assert calls == [(True, 3), (False, 0)]
 
 
 def test_stop_and_caps_exit_all_ranks_at_the_same_report(tmp_path):
