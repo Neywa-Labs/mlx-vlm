@@ -26,11 +26,16 @@ from mlx_vlm.trainer.vlm.grpo.rewards import (
     calculate_rewards_and_advantages,
 )
 
+_QWEN3_5_VISION_MODEL_TYPES = frozenset({"qwen3_5", "qwen3_5_moe"})
+
 
 def _cache_frozen_vision(model, rows):
     """Reuse Qwen image features across a group, without caching trainable vision."""
-    if _model_type(model) != "qwen3_5" or tree_flatten(
-        model.vision_tower.trainable_parameters()
+    vision_tower = getattr(model, "vision_tower", None)
+    if (
+        _model_type(model) not in _QWEN3_5_VISION_MODEL_TYPES
+        or vision_tower is None
+        or tree_flatten(vision_tower.trainable_parameters())
     ):
         return rows
     result = []
