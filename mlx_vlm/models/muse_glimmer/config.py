@@ -117,6 +117,7 @@ class ModelConfig(BaseModelConfig):
     vocab_size: int = 202048
     thinking_start_token: str = "to=self<|message|>"
     thinking_end_token: str = "<|eom|>"
+    skip_vision: bool = False
 
     def __post_init__(self):
         if self.eos_token_id is None:

@@ -22,6 +22,7 @@ from ..speculative.utils import format_speculative_stats
 from ..tokenizer_utils import make_streaming_detokenizer
 from ..utils import (
     StoppingCriteria,
+    check_vision_enabled,
     ThinkingBudgetCriteria,
     load,
     prepare_inputs,
@@ -236,6 +237,15 @@ def parse_arguments():
         nargs="+",
         default=DEFAULT_VIDEO,
         help="URL or path of the video to process.",
+    )
+    parser.add_argument(
+        "--no-vision",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip loading vision encoder/projector weights (text-only mode). "
+            "Saves memory when image/video inputs are not needed."
+        ),
     )
     parser.add_argument(
         "--fps",
@@ -692,6 +702,18 @@ from .types import GenerateKwargs, ProcessorLike, Unpack
 
 def _prepare_generation_inputs(model, processor, prompt, image, audio, video, kwargs):
     """Prepare multimodal inputs once, or consume caller-prepared tensors."""
+    check_vision_enabled(
+        model,
+        images=image,
+        videos=video,
+        pixel_values=kwargs.get("pixel_values"),
+        pixel_values_videos=(
+            kwargs.get("pixel_values_videos")
+            if kwargs.get("pixel_values_videos") is not None
+            else kwargs.get("video_pixel_values")
+        ),
+        cached_image_features=kwargs.get("cached_image_features"),
+    )
     resize_shape = normalize_resize_shape(kwargs.pop("resize_shape", None))
     if kwargs.get("input_ids") is not None:
         input_ids = kwargs.pop("input_ids")
@@ -1432,6 +1454,11 @@ def main():
     if isinstance(args.video, str):
         args.video = [args.video]
 
+    if args.no_vision and (args.image or args.video):
+        raise ValueError(
+            "Cannot use --image or --video when --no-vision (text-only mode) is set."
+        )
+
     model, processor = load(
         args.model,
         args.adapter_path,
@@ -1440,6 +1467,7 @@ def main():
         quantize_activations=args.quantize_activations,
         expert_cache_gb=args.expert_cache_gb,
         max_kv_size=args.max_kv_size,
+        no_vision=args.no_vision,
     )
     config = model.config
     args.temperature, args.top_p, args.top_k = resolve_sampling_defaults(

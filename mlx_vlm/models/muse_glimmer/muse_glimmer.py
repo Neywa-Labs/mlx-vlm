@@ -46,18 +46,29 @@ class Model(nn.Module):
         self.config = config
         self.model_type = config.model_type
         self.language_model = LanguageModel(config.text_config)
-        self.vision_tower = VisionModel(config.vision_config)
-        self.vision_adapter = VisionAdapter(config)
-        self.vision_projection = nn.Linear(
-            config.projector_hidden_size,
-            config.text_config.hidden_size,
-            bias=False,
-        )
-        self.perception_emb_norm = RMSNormNoScale(config.text_config.rms_norm_eps)
+        if config.skip_vision:
+            self.vision_tower = None
+            self.vision_adapter = None
+            self.vision_projection = None
+            self.perception_emb_norm = None
+        else:
+            self.vision_tower = VisionModel(config.vision_config)
+            self.vision_adapter = VisionAdapter(config)
+            self.vision_projection = nn.Linear(
+                config.projector_hidden_size,
+                config.text_config.hidden_size,
+                bias=False,
+            )
+            self.perception_emb_norm = RMSNormNoScale(config.text_config.rms_norm_eps)
 
     def _encode_vision(self, pixel_values, grid_thw, *, is_video=False):
+        modality = "video" if is_video else "image"
+        if self.vision_tower is None:
+            raise ValueError(
+                f"Cannot encode {modality} input: model was loaded with "
+                "--no-vision (text-only mode)."
+            )
         if grid_thw is None:
-            modality = "video" if is_video else "image"
             raise ValueError(
                 f"{modality}_grid_thw is required to encode Muse Glimmer {modality} inputs."
             )

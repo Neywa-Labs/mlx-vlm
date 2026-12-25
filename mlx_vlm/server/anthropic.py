@@ -19,7 +19,7 @@ from ..tools import (
     _prepare_chat_tool_choice,
     load_tool_module,
 )
-from ..utils import prepare_inputs
+from ..utils import check_vision_enabled, prepare_inputs
 from .generation import (
     GenerationMetrics,
     PromptTooLongError,
@@ -554,8 +554,11 @@ async def anthropic_messages_endpoint(http_request: Request):
             processed_messages, images, tools, tool_choice = (
                 _anthropic_messages_to_internal(request)
             )
+            check_vision_enabled(model, images=images)
         except HTTPException as e:
             return _anthropic_error_response(e.status_code, str(e.detail))
+        except ValueError as e:
+            return _anthropic_error_response(400, str(e))
         tool_parser_type = _infer_tool_parser_from_processor(
             processor, override=request.tool_parser
         )
@@ -1257,8 +1260,11 @@ async def anthropic_count_tokens_endpoint(http_request: Request):
             processed_messages, images, tools, tool_choice = (
                 _anthropic_messages_to_internal(request)
             )
+            check_vision_enabled(model, images=images)
         except HTTPException as e:
             return _anthropic_error_response(e.status_code, str(e.detail))
+        except ValueError as e:
+            return _anthropic_error_response(400, str(e))
         gen_args = _build_gen_args(
             request, processor, tenant_id=_read_tenant_id(http_request)
         )

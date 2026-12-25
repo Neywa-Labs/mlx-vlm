@@ -36,7 +36,7 @@ from ..tools import (
 )
 from ..tools.streaming import ToolCallDeltaState
 from ..tools.types import ToolCallParseError
-from ..utils import prepare_inputs
+from ..utils import VisionDisabledError, check_vision_enabled, prepare_inputs
 from . import compaction, continuation
 from .cluster_types import GenerationProgress, PromptProgress
 from .generation import (
@@ -210,6 +210,13 @@ def _message_has_effective_input(message: Any) -> bool:
         or _has_non_empty_text(message.get("reasoning_content"))
         or _has_non_empty_text(message.get("reasoning"))
     )
+
+
+def _ensure_vision_supported(model, *, images=None, videos=None):
+    try:
+        check_vision_enabled(model, images=images, videos=videos)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 def _ensure_effective_input(messages, *, images=None, audio=None):
@@ -786,6 +793,7 @@ async def responses_input_tokens_endpoint(request: Request):
             openai_request.model,
             _adapter_path_or_inherit(openai_request),
         )
+        _ensure_vision_supported(model, images=images)
         del model
         chat_tools, _ = _response_tool_registry(openai_request.tools)
         gen_args = _build_gen_args(
@@ -1171,6 +1179,7 @@ async def responses_endpoint(request: Request):
             openai_request.model,
             _adapter_path_or_inherit(openai_request),
         )
+        _ensure_vision_supported(model, images=images)
 
         chat_tools, tool_registry = _response_tool_registry(openai_request.tools)
         tool_parser_type = _infer_tool_parser_from_processor(
@@ -2086,6 +2095,8 @@ async def responses_endpoint(request: Request):
 
     except HTTPException as http_exc:
         raise http_exc
+    except VisionDisabledError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         logger.exception("Unexpected error in /responses endpoint: %s", e)
         mx.clear_cache()
@@ -2198,6 +2209,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
         model, processor, config = await asyncio.to_thread(
             get_cached_model, request.model, adapter_path
         )
+        _ensure_vision_supported(model, images=images, videos=videos)
 
         video_resolution = resolve_video_inputs(
             processor,
@@ -3052,6 +3064,8 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
     except HTTPException as http_exc:
         # Re-raise HTTP exceptions (like model loading failure)
         raise http_exc
+    except VisionDisabledError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
     except Exception as e:
         # Catch unexpected errors
         logger.exception("Unexpected error in /chat/completions endpoint: %s", e)
