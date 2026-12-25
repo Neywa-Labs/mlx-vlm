@@ -1636,7 +1636,9 @@ def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
         [1, 2, 3, 4][:n] for n in [2, 3] if n > reused_prefix
     ]
     assert all(call.args[1] == prompt_cache for call in calls)
-    assert all(call.kwargs == {"extra_hash": 0} for call in calls)
+    assert [call.kwargs for call in calls] == [
+        {"extra_hash": 0, "is_final": n == 3} for n in [2, 3] if n > reused_prefix
+    ]
 
 
 def test_stream_generate_counts_route_resolution_in_prompt_time(monkeypatch):
