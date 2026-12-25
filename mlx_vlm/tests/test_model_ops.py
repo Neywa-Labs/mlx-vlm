@@ -831,6 +831,38 @@ def test_rfdetr_segmentation_upsample_matches_gather_reference(batch, size, imag
     _assert_allclose(head(features, queries, image_size), expected, atol=1e-4)
 
 
+@pytest.mark.parametrize("bgr", [False, True])
+@pytest.mark.parametrize("size", [(61, 47), (40, 12), (9, 7)])
+def test_rfdetr_preprocess_resize_matches_reference(size, bgr):
+    from mlx_vlm.models.rfdetr.processing_rfdetr import RFDETRProcessor
+
+    processor = RFDETRProcessor(resolution=16)
+    image = np.random.default_rng(0).integers(0, 256, (*size, 3), dtype=np.uint8)
+
+    # Bilinear, half-pixel centers, no antialiasing: at most two taps per axis
+    def taps(n_in):
+        pos = np.clip((np.arange(16) + 0.5) * n_in / 16 - 0.5, 0, n_in - 1)
+        lo = np.floor(pos).astype(int)
+        return lo, np.minimum(lo + 1, n_in - 1), pos - lo
+
+    (y0, y1, fy), (x0, x1, fx) = taps(size[0]), taps(size[1])
+    fy, fx = fy[:, None, None], fx[None, :, None]
+    pixels = image / 255.0
+    top, bottom = (
+        r[:, x0] * (1 - fx) + r[:, x1] * fx for r in (pixels[y0], pixels[y1])
+    )
+    expected = top * (1 - fy) + bottom * fy
+    expected = (expected - processor.image_mean) / processor.image_std
+
+    if bgr:
+        inputs = processor.preprocess_bgr(image[..., ::-1])
+    else:
+        inputs = processor.preprocess_image(image)
+    assert inputs["original_size"] == size
+    assert inputs["pixel_values"].dtype == np.float32
+    np.testing.assert_allclose(inputs["pixel_values"][0], expected, atol=1e-4)
+
+
 @pytest.fixture
 def two_pass_inputs():
     kv_len = two_pass_kv_len()

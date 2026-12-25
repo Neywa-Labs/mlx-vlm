@@ -151,6 +151,22 @@ class RFDETRProcessor:
 
         return cls(resolution=resolution)
 
+    def _pixel_values(self, rgb: np.ndarray) -> np.ndarray:
+        """Resize and normalize an RGB uint8 image to (1, H, W, 3).
+
+        Bilinear with half-pixel centers and no antialiasing, matching the
+        reference ``predict()``. PIL's BILINEAR antialiases when downscaling.
+        """
+        import cv2
+
+        pixel_values = cv2.resize(
+            rgb.astype(np.float32) / 255.0,
+            (self.resolution, self.resolution),
+            interpolation=cv2.INTER_LINEAR,
+        )
+        pixel_values = (pixel_values - self.image_mean) / self.image_std
+        return pixel_values[np.newaxis, ...]
+
     def preprocess_image(
         self, image: Union[Image.Image, np.ndarray]
     ) -> Dict[str, np.ndarray]:
@@ -165,15 +181,9 @@ class RFDETRProcessor:
             image = Image.fromarray(image)
 
         orig_w, orig_h = image.size
-        image = image.convert("RGB")
-        image = image.resize((self.resolution, self.resolution), Image.BILINEAR)
-
-        pixel_values = np.array(image, dtype=np.float32) / 255.0
-        pixel_values = (pixel_values - self.image_mean) / self.image_std
-        pixel_values = pixel_values[np.newaxis, ...]
 
         return {
-            "pixel_values": pixel_values,
+            "pixel_values": self._pixel_values(np.array(image.convert("RGB"))),
             "original_size": (orig_h, orig_w),
         }
 
@@ -186,15 +196,9 @@ class RFDETRProcessor:
             dict with 'pixel_values': (1, H, W, 3) normalized array
         """
         orig_h, orig_w = bgr.shape[:2]
-        # Use PIL resize to match predict() path exactly
-        rgb = Image.fromarray(bgr[..., ::-1])  # BGR->RGB via array flip + PIL
-        rgb = rgb.resize((self.resolution, self.resolution), Image.BILINEAR)
-        pixel_values = np.array(rgb, dtype=np.float32) / 255.0
-        pixel_values = (pixel_values - self.image_mean) / self.image_std
-        pixel_values = pixel_values[np.newaxis, ...]
 
         return {
-            "pixel_values": pixel_values,
+            "pixel_values": self._pixel_values(bgr[..., ::-1]),
             "original_size": (orig_h, orig_w),
         }
 
