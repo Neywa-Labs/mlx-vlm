@@ -17,17 +17,17 @@ jobs:
     timeout-minutes: 30
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up uv and Python
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           version: '0.12.24'
           python-version: '3.10.22'
           activate-environment: true
 
       - name: Cache pre-commit environments
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: ~/.cache/pre-commit
           key: pre-commit-${{ runner.os }}-${{ runner.arch }}-py3.10.22-${{ hashFiles('.pre-commit-config.yaml') }}
@@ -174,10 +174,10 @@ jobs:
               tests/test_video_generation_models.py
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up uv and Python
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           version: '0.12.24'
           python-version: '3.10.22'
@@ -199,7 +199,7 @@ jobs:
 
       - name: Cache Metal compilation
         if: runner.os == 'macOS'
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ${{ steps.metal.outputs.path }}/com.apple.metal
@@ -233,10 +233,10 @@ jobs:
         family: [ernie, not ernie]
     steps:
       - name: Checkout code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up uv and Python
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v7
         with:
           version: '0.12.24'
           python-version: '3.10.22'
@@ -256,7 +256,7 @@ jobs:
           echo "version=$(sw_vers -buildVersion)-$(python -c 'import importlib.metadata; print(importlib.metadata.version("mlx"))')" >> "$GITHUB_OUTPUT"
 
       - name: Cache Metal compilation
-        uses: actions/cache@v4
+        uses: actions/cache@v5
         with:
           path: |
             ${{ steps.metal.outputs.path }}/com.apple.metal
