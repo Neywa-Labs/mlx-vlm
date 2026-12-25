@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import inspect
 import json
 import math
 import sys
@@ -692,8 +693,8 @@ def restore_trainer_state(trainer, path, progress=None):
     """Continue a stopped run: same optimizer, random state and data position.
 
     ``trainer.args.iters`` still counts the whole run here, so the schedule
-    was built as before; only the iterations left are trained. Batches the
-    earlier run already used are drawn and discarded to reach its position.
+    was built as before; only the iterations left are trained. Batch streams
+    that accept ``start`` seek past the earlier run's consumed batches.
     """
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_map_with_path
@@ -755,8 +756,22 @@ def restore_trainer_state(trainer, path, progress=None):
 
     optimizer.init = init_and_restore
     batches = trainer.task.batches
+    try:
+        parameters = inspect.signature(batches).parameters.values()
+        accepts_start = any(
+            parameter.name == "start" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+    except (TypeError, ValueError):
+        accepts_start = False
 
     def later_batches(*args, **kwargs):
+        if not kwargs.get("train"):
+            return iter(batches(*args, **kwargs))
+        if accepts_start:
+            if kwargs.get("train") and random_key is not None:
+                mx.random.state[0][:] = random_key
+            return iter(batches(*args, start=done, **kwargs))
         iterator = iter(batches(*args, **kwargs))
         if kwargs.get("train"):
             for _ in range(done):
