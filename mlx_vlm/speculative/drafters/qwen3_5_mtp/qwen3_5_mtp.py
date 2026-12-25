@@ -14,6 +14,22 @@ from ...common import _prepare_ragged_mtp_replay
 from .config import Qwen3_5MTPConfig
 
 
+QWEN_MTP_PREFIXES = (
+    "model.language_model.mtp.",
+    "language_model.mtp.",
+    "model.mtp.",
+    "mtp.",
+)
+
+
+def strip_qwen_mtp_prefix(key: str) -> tuple[str, bool]:
+    """Strip a bundled Qwen MTP prefix if present and report whether one matched."""
+    for prefix in QWEN_MTP_PREFIXES:
+        if key.startswith(prefix):
+            return key[len(prefix) :], True
+    return key, False
+
+
 class Qwen3_5MTPDraftModel(nn.Module):
     supports_greedy_draft_argmax = True
     prefer_requested_block_size = True
@@ -480,9 +496,7 @@ class Qwen3_5MTPDraftModel(nn.Module):
             "pre_fc_norm_hidden.weight",
         )
         for key, value in weights.items():
-            is_hf_layout = key.startswith("mtp.")
-            if is_hf_layout:
-                key = key[len("mtp.") :]
+            key, is_hf_layout = strip_qwen_mtp_prefix(key)
             if is_hf_layout and any(key.endswith(suffix) for suffix in norm_suffixes):
                 if value.ndim == 1 and mx.issubdtype(value.dtype, mx.floating):
                     value = value + 1.0
