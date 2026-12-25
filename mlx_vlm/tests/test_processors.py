@@ -5618,7 +5618,9 @@ class TestLoadVideo:
             (0, 255, 255),
         )
         path = tmp_path / "six.mp4"
-        writer = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"mp4v"), 1.0, (32, 32))
+        writer = cv2.VideoWriter(
+            str(path), cv2.VideoWriter_fourcc(*"mp4v"), 1.0, (32, 32)
+        )
         for rgb in colors:
             frame = np.full((32, 32, 3), rgb[::-1], np.uint8)
             writer.write(frame)
@@ -5642,7 +5644,9 @@ class TestLoadVideo:
             return names[
                 min(
                     range(len(colors)),
-                    key=lambda i: sum((int(a) - b) ** 2 for a, b in zip(pixel, colors[i])),
+                    key=lambda i: sum(
+                        (int(a) - b) ** 2 for a, b in zip(pixel, colors[i])
+                    ),
                 )
             ]
 
@@ -5690,13 +5694,18 @@ class TestLoadVideo:
         assert metadata.frames_indices == [2, 4]
 
         for invalid_index in (-1, 3):
-            def out_of_interval_sampler(metadata, invalid_index=invalid_index, **kwargs):
+
+            def out_of_interval_sampler(
+                metadata, invalid_index=invalid_index, **kwargs
+            ):
                 return np.array([invalid_index])
 
             with pytest.raises(ValueError, match="requested 3-frame interval"):
                 load_video(
-                    str(path), frame_sampler=out_of_interval_sampler,
-                    start_time=2, end_time=4
+                    str(path),
+                    frame_sampler=out_of_interval_sampler,
+                    start_time=2,
+                    end_time=4,
                 )
 
 

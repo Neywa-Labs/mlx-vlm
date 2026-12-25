@@ -1814,12 +1814,17 @@ def _source_index_span(total_frames, video_fps, start_time, end_time):
     if video_fps <= 0:
         raise ValueError("video fps must be positive")
     start = 0 if start_time is None else math.ceil(float(start_time) * video_fps)
-    end = total_frames - 1 if end_time is None else math.floor(float(end_time) * video_fps)
+    end = (
+        total_frames - 1
+        if end_time is None
+        else math.floor(float(end_time) * video_fps)
+    )
     start = min(max(start, 0), total_frames - 1)
     end = min(max(end, 0), total_frames - 1)
     if start > end:
         raise ValueError(
-            f"Empty video interval: frames {start}..{end} from {start_time}s to {end_time}s"
+            f"Empty video interval: frames {start}..{end} "
+            f"from {start_time}s to {end_time}s"
         )
     return start, end
 
@@ -1863,12 +1868,17 @@ def load_video(
     video_fps = cap.get(cv2.CAP_PROP_FPS) or 1.0
     width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
     height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-    duration = total_frames / video_fps
-    span_start, span_end = _source_index_span(
-        total_frames, video_fps, resolved.start_time, resolved.end_time
-    )
+    try:
+        span_start, span_end = _source_index_span(
+            total_frames, video_fps, resolved.start_time, resolved.end_time
+        )
+    except ValueError:
+        cap.release()
+        raise
     span_count = span_end - span_start + 1
-    interval_requested = resolved.start_time is not None or resolved.end_time is not None
+    interval_requested = (
+        resolved.start_time is not None or resolved.end_time is not None
+    )
 
     def _round(n):
         return round(n / frame_factor) * frame_factor
@@ -1915,9 +1925,7 @@ def load_video(
         indices = np.linspace(span_start, span_end, n).round().astype(int)
     if not used_frame_sampler and not (frame_factor <= n <= span_count):
         cap.release()
-        raise ValueError(
-            f"nframes must be in [{frame_factor}, {span_count}], got {n}."
-        )
+        raise ValueError(f"nframes must be in [{frame_factor}, {span_count}], got {n}.")
     if n == 0 or np.any(indices < 0) or np.any(indices >= total_frames):
         cap.release()
         raise ValueError(
