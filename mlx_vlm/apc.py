@@ -2763,7 +2763,7 @@ class DiskBlockStore:
             arrays[f"{prefix}_v"] = c.values[..., :off, :]
             return True
 
-        if isinstance(c, lm_cache.RotatingKVCache):
+        if type(c) is lm_cache.RotatingKVCache:
             metadata[f"{prefix}_kind"] = "rotating_kv"
             metadata[f"{prefix}_keep"] = str(int(getattr(c, "keep", 0) or 0))
             metadata[f"{prefix}_max_size"] = str(int(getattr(c, "max_size")))

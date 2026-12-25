@@ -130,9 +130,14 @@ class EngramHistoryCache(_BaseCache):
                 raise IndexError(
                     f"EngramHistoryCache row index {idx} out of range for batch size {batch_size}"
                 )
-            cache.history = self.history[row : row + 1]
+            cache.history = mx.contiguous(self.history[row : row + 1])
         else:
-            row = idx
+            batch_size = max(len(self.rope_deltas), len(self.last_t_positions), 1)
+            row = idx + batch_size if idx < 0 else idx
+            if row < 0 or row >= batch_size:
+                raise IndexError(
+                    f"EngramHistoryCache row index {idx} out of range for batch size {batch_size}"
+                )
         cache.rope_deltas = _slice_row_tuple(self.rope_deltas, row)
         cache.has_mrope = self.has_mrope
         cache.last_t_positions = _slice_row_tuple(self.last_t_positions, row)
@@ -305,14 +310,37 @@ class CompressedIndexerCache(_BaseCache):
         cache.offset = self.offset
         cache.left_pad = self.left_pad
         cache.right_pad = self.right_pad
+        first = next(
+            (
+                arr
+                for arr in (
+                    self.compressed_keys,
+                    self.tail_keys,
+                    self.tail_cos,
+                    self.tail_sin,
+                )
+                if arr is not None
+            ),
+            None,
+        )
+        if first is None:
+            if idx not in (0, -1):
+                raise IndexError("CompressedIndexerCache row index out of range")
+            return cache
+        batch_size = int(first.shape[0])
+        row = idx + batch_size if idx < 0 else idx
+        if row < 0 or row >= batch_size:
+            raise IndexError(
+                f"CompressedIndexerCache row index {idx} out of range for batch size {batch_size}"
+            )
         if self.compressed_keys is not None:
-            cache.compressed_keys = self.compressed_keys[idx : idx + 1]
+            cache.compressed_keys = mx.contiguous(self.compressed_keys[row : row + 1])
         if self.tail_keys is not None:
-            cache.tail_keys = self.tail_keys[idx : idx + 1]
+            cache.tail_keys = mx.contiguous(self.tail_keys[row : row + 1])
         if self.tail_cos is not None:
-            cache.tail_cos = self.tail_cos[idx : idx + 1]
+            cache.tail_cos = mx.contiguous(self.tail_cos[row : row + 1])
         if self.tail_sin is not None:
-            cache.tail_sin = self.tail_sin[idx : idx + 1]
+            cache.tail_sin = mx.contiguous(self.tail_sin[row : row + 1])
         return cache
 
 

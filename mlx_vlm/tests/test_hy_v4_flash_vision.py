@@ -27,6 +27,10 @@ from mlx_vlm.models.hy_v4_flash import (
     VisionConfig,
     VisionModel,
 )
+from mlx_vlm.models.hy_v4_flash.cache import (
+    CompressedIndexerCache,
+    HyV4FlashRotatingKVCache,
+)
 from mlx_vlm.models.hy_v4_flash.engram import HYV4FlashOffloadedEngramEmbedding
 from mlx_vlm.models.hy_v4_flash.processing_hy_v4_flash import (
     smart_resize,
@@ -1606,8 +1610,20 @@ def test_batched_mrope_heterogeneous_deltas_decode_extract_clone_and_disk_roundt
     assert disk_engram.rope_deltas == expected_deltas
     assert disk_engram.last_t_positions == cache[0].engram_history.last_t_positions
 
-    # Extract each individual row before advancing the batch cache
+    # Disk restore must preserve HyV4FlashRotatingKVCache subclass and per-row M-RoPE metadata
+    assert isinstance(disk_cache[1], HyV4FlashRotatingKVCache)
+    assert isinstance(disk_cache[2], HyV4FlashRotatingKVCache)
+    assert disk_cache[1].rope_deltas == expected_deltas
+    assert disk_cache[1].has_mrope is True
+    assert disk_cache[1].last_t_positions == cache[1].last_t_positions
+
+    # Extract each individual row before advancing original, cloned, and disk-restored caches
     extracted_caches = [[c.extract(row_idx) for c in cache] for row_idx in range(2)]
+    disk_extracted_caches = [
+        [c.extract(row_idx) for c in disk_cache] for row_idx in range(2)
+    ]
+    neg_orig_extracted = [c.extract(-1) for c in cache]
+    neg_clone_extracted = [c.extract(-1) for c in cloned]
     for row_idx in range(2):
         assert extracted_caches[row_idx][0].engram_history.rope_deltas == (
             expected_deltas[row_idx],
@@ -1616,6 +1632,10 @@ def test_batched_mrope_heterogeneous_deltas_decode_extract_clone_and_disk_roundt
             cache[0].engram_history.last_t_positions[row_idx],
         )
         assert extracted_caches[row_idx][1].rope_deltas == (expected_deltas[row_idx],)
+        assert isinstance(disk_extracted_caches[row_idx][1], HyV4FlashRotatingKVCache)
+        assert disk_extracted_caches[row_idx][1].rope_deltas == (
+            expected_deltas[row_idx],
+        )
 
     # Advance original, cloned, and disk caches by 2 decode steps
     dec1 = model(step1_ids, cache=cache).logits
@@ -1650,21 +1670,160 @@ def test_batched_mrope_heterogeneous_deltas_decode_extract_clone_and_disk_roundt
         and float(mx.max(mx.abs(d_dec2 - dec2)).item()) == 0.0
     )
 
-    # Each extracted single-row cache must also match full forward on its own row
+    # Extracted single-row caches from original, disk-restored, and extract(-1) must match full forward
     for row_idx in range(2):
-        ec = extracted_caches[row_idx]
-        e_dec1 = model(step1_ids[row_idx : row_idx + 1], cache=ec).logits
-        e_dec2 = model(step2_ids[row_idx : row_idx + 1], cache=ec).logits
-        mx.eval(e_dec1, e_dec2)
-        e_diff = float(
+        for label, ec in (
+            ("orig_extract", extracted_caches[row_idx]),
+            ("disk_extract", disk_extracted_caches[row_idx]),
+        ):
+            e_dec1 = model(step1_ids[row_idx : row_idx + 1], cache=ec).logits
+            e_dec2 = model(step2_ids[row_idx : row_idx + 1], cache=ec).logits
+            mx.eval(e_dec1, e_dec2)
+            e_diff = float(
+                mx.max(
+                    mx.abs(
+                        mx.concatenate([e_dec1, e_dec2], axis=1).astype(mx.float32)
+                        - ref_logits[row_idx : row_idx + 1, 11:, :].astype(mx.float32)
+                    )
+                ).item()
+            )
+            assert e_diff < 1e-5, f"{label} row {row_idx} decode drift={e_diff}"
+
+    # Negative index extract(-1) on both original cache and APC clone must match row 1 identically
+    ref_row1_dec = ref_logits[1:2, 11:, :].astype(mx.float32)
+    for label, neg_c in (
+        ("orig_extract_-1", neg_orig_extracted),
+        ("clone_extract_-1", neg_clone_extracted),
+    ):
+        n_dec1 = model(step1_ids[1:2], cache=neg_c).logits
+        n_dec2 = model(step2_ids[1:2], cache=neg_c).logits
+        mx.eval(n_dec1, n_dec2)
+        n_diff = float(
             mx.max(
                 mx.abs(
-                    mx.concatenate([e_dec1, e_dec2], axis=1).astype(mx.float32)
-                    - ref_logits[row_idx : row_idx + 1, 11:, :].astype(mx.float32)
+                    mx.concatenate([n_dec1, n_dec2], axis=1).astype(mx.float32)
+                    - ref_row1_dec
                 )
             ).item()
         )
-        assert e_diff < 1e-5, f"Extracted row {row_idx} decode drift={e_diff}"
+        assert n_diff < 1e-5, f"{label} decode drift={n_diff}"
+
+
+def test_disk_restore_preserves_rotating_cache_mrope_without_engram(tmp_path):
+    """DiskBlockStore must preserve HyV4FlashRotatingKVCache subclass & M-RoPE metadata when engram_layer_ids=[]."""
+    cfg_dict = _tiny_multimodal_config_dict(patch_size=8, max_image_size=64)
+    cfg_dict["text_config"]["engram_layer_ids"] = []
+    cfg_dict["text_config"]["engram_layer_head_vocab_sizes"] = {}
+    cfg = ModelConfig.from_dict(cfg_dict)
+    raw = _make_random_raw_weights(cfg, seed=707)
+
+    model = Model(cfg)
+    model.load_weights(list(model.sanitize(raw).items()), strict=True)
+    mx.eval(model.parameters())
+
+    rng = np.random.default_rng(53)
+    pv = mx.array(rng.standard_normal((16, 3 * 8 * 8)).astype(np.float32) * 0.3)
+    grid = mx.array([[1, 4, 4]], dtype=mx.int32)
+    full_ids = mx.array([[1, 54] + [58] * 6 + [55, 7, 8, 9]], dtype=mx.int32)
+    prefill_ids = full_ids[:, :11]
+    next_id = full_ids[:, 11:12]
+
+    ref_logits = model(full_ids, pixel_values=pv, image_grid_thw=grid).logits
+    mx.eval(ref_logits)
+
+    cache = model.make_cache()
+    assert model.language_model.model._find_engram_history(cache) is None
+    model(prefill_ids, pixel_values=pv, image_grid_thw=grid, cache=cache)
+    assert isinstance(cache[1], HyV4FlashRotatingKVCache)
+    assert (
+        cache[1].rope_deltas,
+        cache[1].has_mrope,
+        cache[1].last_t_positions,
+    ) == ((-3,), True, (7,))
+
+    store = apc.DiskBlockStore(tmp_path / "apc_no_engram", namespace="hy41_no_engram")
+    try:
+        assert store.save_exact_cache(
+            888, prefill_ids[0].tolist(), 0, cache, synchronous=True
+        )
+        loaded = store.load_exact_cache(888)
+        assert loaded is not None
+        _, _, disk_cache = loaded
+    finally:
+        store.close()
+
+    assert isinstance(disk_cache[1], HyV4FlashRotatingKVCache)
+    assert isinstance(disk_cache[2], HyV4FlashRotatingKVCache)
+    assert (
+        disk_cache[1].rope_deltas,
+        disk_cache[1].has_mrope,
+        disk_cache[1].last_t_positions,
+    ) == ((-3,), True, (7,))
+
+    disk_next = model(next_id, cache=disk_cache).logits
+    mx.eval(disk_next)
+    diff = float(
+        mx.max(
+            mx.abs(
+                disk_next.astype(mx.float32)
+                - ref_logits[:, 11:12, :].astype(mx.float32)
+            )
+        ).item()
+    )
+    assert diff < 1e-5, f"Disk restore without Engram drift={diff}"
+
+
+def test_compressed_indexer_cache_extract_negative_index_and_bounds():
+    """CompressedIndexerCache.extract must support negative indices and reject out-of-bounds rows (with or without compressed_keys)."""
+    rng = np.random.default_rng(61)
+
+    # 1. Tail-only (compressed_keys is None, e.g. fewer than compress_ratio tokens cached)
+    tail_only = CompressedIndexerCache(compress_ratio=4)
+    tail_only.tail_keys = mx.array(rng.standard_normal((2, 3, 16)).astype(np.float32))
+    tail_only.tail_cos = mx.array(rng.standard_normal((2, 3, 8)).astype(np.float32))
+    tail_only.tail_sin = mx.array(rng.standard_normal((2, 3, 8)).astype(np.float32))
+    tail_only.offset = 3
+
+    neg_tail = tail_only.extract(-1)
+    pos_tail = tail_only.extract(1)
+    assert neg_tail.compressed_keys is None
+    assert neg_tail.tail_keys.shape == (1, 3, 16)
+    assert bool(mx.array_equal(neg_tail.tail_keys, pos_tail.tail_keys).item())
+    assert bool(mx.array_equal(neg_tail.tail_cos, pos_tail.tail_cos).item())
+    assert bool(mx.array_equal(neg_tail.tail_sin, pos_tail.tail_sin).item())
+    with pytest.raises(IndexError):
+        tail_only.extract(2)
+    with pytest.raises(IndexError):
+        tail_only.extract(-3)
+
+    # 2. Both compressed_keys and tail arrays populated
+    full = CompressedIndexerCache(compress_ratio=4)
+    full.compressed_keys = mx.array(rng.standard_normal((2, 2, 16)).astype(np.float32))
+    full.tail_keys = mx.array(rng.standard_normal((2, 1, 16)).astype(np.float32))
+    full.tail_cos = mx.array(rng.standard_normal((2, 1, 8)).astype(np.float32))
+    full.tail_sin = mx.array(rng.standard_normal((2, 1, 8)).astype(np.float32))
+    full.offset = 9
+
+    neg_full = full.extract(-1)
+    pos_full = full.extract(1)
+    assert neg_full.compressed_keys.shape == (1, 2, 16)
+    assert neg_full.tail_keys.shape == (1, 1, 16)
+    assert bool(
+        mx.array_equal(neg_full.compressed_keys, pos_full.compressed_keys).item()
+    )
+    assert bool(mx.array_equal(neg_full.tail_keys, pos_full.tail_keys).item())
+    with pytest.raises(IndexError):
+        full.extract(2)
+    with pytest.raises(IndexError):
+        full.extract(-3)
+
+    # 3. Empty cache
+    empty = CompressedIndexerCache(compress_ratio=4)
+    assert empty.extract(-1).compressed_keys is None
+    with pytest.raises(IndexError):
+        empty.extract(1)
+    with pytest.raises(IndexError):
+        empty.extract(-2)
 
 
 @pytest.mark.parametrize("prefill_step_size", [None, 5])
