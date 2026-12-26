@@ -3452,6 +3452,67 @@ def test_apc_native_checkpoint_reuses_repeated_request(
         manager.close()
 
 
+def test_qwen3_vl_moe_decode_after_mixed_prefix_hit(mock_processor):
+    from mlx_vlm.models import qwen3_vl_moe
+    from mlx_vlm.tests.test_models import build_config, model_case
+
+    mx.random.seed(4)
+    case = model_case("TestGetInputEmbeddings.qwen3_vl_moe_input_embeddings")
+    model = qwen3_vl_moe.Model(build_config(qwen3_vl_moe, case["config"]))
+    model.eval()
+    prompts = [list(range(1, 7)), list(range(12, 0, -1))]
+    rows, expected = [], []
+    for prompt in prompts:
+        ids = mx.array([prompt])
+        rows.append(model.get_input_embeddings(ids).to_dict())
+        first = mx.argmax(model(ids).logits[:, -1:], axis=-1)
+        extended = mx.concatenate([ids, first], axis=1)
+        expected.append(model(extended).logits[0, -2:])
+
+    actual = []
+
+    def capture(tokens, logits):
+        actual.append(logits[0])
+        return logits
+
+    with (
+        contextlib.closing(
+            apc_module.APCManager(num_blocks=16, block_size=4)
+        ) as manager,
+        contextlib.closing(
+            BatchGenerator(
+                model.language_model,
+                mock_processor,
+                apc_manager=manager,
+                max_tokens=2,
+                prefill_step_size=6,
+                manage_wired_limit=False,
+            )
+        ) as generator,
+    ):
+        generator.insert(prompts[:1], prompt_kwargs=rows[:1], max_tokens=1)
+        while generator.has_work:
+            generator.next()
+
+        # The longest prefix and longest suffix belong to different rows.
+        generator.insert(
+            prompts, prompt_kwargs=rows, logits_processors=[[capture], [capture]]
+        )
+        progress = []
+        while generator.has_pending_prompts:
+            progress.extend(generator.prefill_step())
+        assert [p.cached_tokens for p in progress] == [4, 0]
+        generator.decode_step()
+
+    # The first token comes from prefill, the second from the decode step.
+    np.testing.assert_allclose(
+        mx.stack(actual).reshape(2, 2, -1),
+        mx.stack(expected, axis=1),
+        atol=1e-4,
+        rtol=1e-4,
+    )
+
+
 def test_prefill_chunk_bounds_work_with_decoding_peers():
     gen = object.__new__(BatchGenerator)
     gen._wire_stack = None

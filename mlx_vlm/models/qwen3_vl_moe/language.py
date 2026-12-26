@@ -9,6 +9,7 @@ from ..base import (
     LanguageModelOutput,
     cache_position_offset,
     create_attention_mask,
+    kv_sequence_length,
     project_logits,
     scaled_dot_product_attention,
 )
@@ -95,15 +96,11 @@ class Attention(nn.Module):
             0, 2, 1, 3
         )
 
-        kv_seq_len = keys.shape[-2]
-
         if position_ids is None:
-            kv_seq_len += cache.offset + 1
-            position_ids = mx.arange(cache.offset, cache.offset + L)
+            offset = cache.offset if cache is not None else 0
+            position_ids = mx.arange(offset, offset + L)
             position_ids = mx.expand_dims(position_ids, axis=0)
             position_ids = mx.tile(position_ids, (3, 1, 1))
-        else:
-            kv_seq_len += cache.offset + 1 if cache is not None else 0
 
         if position_embeddings is None:
             queries, keys = self.rotary_emb.apply_rotary(
@@ -116,13 +113,11 @@ class Attention(nn.Module):
             cos, sin = position_embeddings
             queries, keys = apply_multimodal_rotary_pos_emb(queries, keys, cos, sin)
 
-        if mask is not None and isinstance(mask, mx.array):
-            if isinstance(kv_seq_len, mx.array):
-                kv_seq_len = kv_seq_len.max().item()
-            mask = mask[..., : int(kv_seq_len)]
-
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
+
+        if isinstance(mask, mx.array):
+            mask = mask[..., : kv_sequence_length(keys)]
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache, scale=self.scale, mask=mask
