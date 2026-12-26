@@ -14,6 +14,7 @@ from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 from tqdm import tqdm
 
 from .. import apc as _apc
@@ -664,6 +665,7 @@ _SEQUENCE_ALIGNED_PROMPT_KWARGS = {
     "attention_mask",
     "decoder_inputs_embeds",
     "deepstack_visual_embeds",
+    "_deepstack_indices",
     "visual_pos_masks",
     "per_layer_inputs",
     "full_text_row_masked_out_mask",
@@ -715,7 +717,14 @@ def _split_prompt_kwargs_per_row(prompt_kwargs: dict, batch_size: int) -> List[d
 
     rows = [{} for _ in range(batch_size)]
     for k, v in (prompt_kwargs or {}).items():
-        if isinstance(v, mx.array) and _prompt_kwarg_batch_size(k, v) >= 1:
+        if k == "deepstack_visual_embeds" and isinstance(v, (list, tuple)) and v:
+            # Each layer is packed in row-major visual-token order.
+            counts = prompt_kwargs["visual_pos_masks"].sum(axis=1).tolist()
+            start = 0
+            for row, count in zip(rows, counts):
+                row[k] = [layer[start : start + count] for layer in v]
+                start += count
+        elif isinstance(v, mx.array) and _prompt_kwarg_batch_size(k, v) >= 1:
             for i in range(batch_size):
                 rows[i][k] = _prompt_kwarg_row(k, v, i, batch_size)
         else:
@@ -853,6 +862,38 @@ def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
     return mx.concatenate(rows, axis=0)
 
 
+def _pack_deepstack_rows(rows: List[dict]) -> Tuple[List[dict], dict]:
+    """Index compact visual features so padding, cache hits and chunks slice only IDs."""
+    features = [(row or {}).get("deepstack_visual_embeds") for row in rows]
+    packed = [v for v in features if isinstance(v, (list, tuple)) and v]
+    if not packed:
+        return rows, {}
+
+    # Index zero is reserved for text and padding. Keep the large feature
+    # tensors compact even for long prompts with only a few image tokens.
+    indexed = []
+    offset = 0
+    for row, layers in zip(rows, features):
+        row = dict(row)
+        row.pop("deepstack_visual_embeds", None)
+        mask = row.pop("visual_pos_masks", None)
+        if layers:
+            indices = mx.cumsum(mask, axis=1) + offset
+            row["_deepstack_indices"] = mx.where(mask, indices, 0)
+            offset += layers[0].shape[0]
+        else:
+            row["_deepstack_indices"] = mx.zeros(
+                row["inputs_embeds"].shape[:2], mx.int32
+            )
+        indexed.append(row)
+    layers = (
+        packed[0]
+        if len(packed) == 1
+        else [mx.concatenate(parts, axis=0) for parts in zip(*packed, strict=True)]
+    )
+    return indexed, {"deepstack_visual_embeds": layers}
+
+
 def _merge_prefill_prompt_kwargs(
     prompt_kwargs_list: List[Optional[dict]],
     input_ids: List[List[int]],
@@ -879,10 +920,10 @@ def _merge_prefill_prompt_kwargs(
         row_embeds.append(embeds)
     inputs_embeds = mx.concatenate(row_embeds, axis=0)
 
-    merged_kwargs: dict = {}
+    rows, merged_kwargs = _pack_deepstack_rows(prompt_kwargs_list)
     per_row_keys: dict = {}
-    batch_size = len(prompt_kwargs_list)
-    for i, (kw, length) in enumerate(zip(prompt_kwargs_list, lengths)):
+    batch_size = len(rows)
+    for i, (kw, length) in enumerate(zip(rows, lengths)):
         if not kw:
             continue
         for k, v in kw.items():
@@ -2417,11 +2458,22 @@ class PromptProcessingBatch:
             )
 
     def _prompt_kwargs_for_step(self, n: Optional[int] = None) -> dict:
-        if n is None or not self._prompt_length_aware_keys:
-            return self._prompt_kwargs
         out = dict(self._prompt_kwargs)
-        for k in self._prompt_length_aware_keys:
-            out[k] = _slice_sequence_aligned_prompt_kwarg(k, out[k], stop=n)
+        if n is not None:
+            for k in self._prompt_length_aware_keys:
+                out[k] = _slice_sequence_aligned_prompt_kwarg(k, out[k], stop=n)
+        indices = out.pop("_deepstack_indices", None)
+        if indices is not None:
+            out["visual_pos_masks"] = indices != 0
+            ids = np.asarray(indices)
+            take = ids[ids != 0] - 1
+            layers = out["deepstack_visual_embeds"]
+            # Slicing and cancellation preserve row order. Reuse complete layers.
+            if not take.size:
+                out.pop("deepstack_visual_embeds")
+            elif take.size != layers[0].shape[0]:
+                take = mx.array(take, dtype=mx.uint32)
+                out["deepstack_visual_embeds"] = [layer[take] for layer in layers]
         return out
 
     def prompt_step(self) -> int:
@@ -2528,7 +2580,7 @@ class PromptProcessingBatch:
     ) -> GenerationBatch:
         """Process final tokens and transition to GenerationBatch."""
         self._activate_apc_memory_plan()
-        call_kwargs = dict(self._prompt_kwargs)
+        call_kwargs = self._prompt_kwargs_for_step()
         if self.draft_model is not None and self.draft_kind is not None:
             call_kwargs.update(
                 speculative_prefill_kwargs(self.draft_kind, self.draft_model)
@@ -3182,10 +3234,10 @@ class BatchGenerator:
         # take the first row's value (matches the existing cold-only path).
         # APC-private keys (e.g. tenant salt) are dropped — they're consumed
         # in _apc_extra_hash, never forwarded to the model.
-        merged_kwargs: dict = {}
+        rows, merged_kwargs = _pack_deepstack_rows(prompt_kwargs_list)
         per_row_keys: dict = {}
-        batch_size = len(prompt_kwargs_list)
-        for i, kw in enumerate(prompt_kwargs_list):
+        batch_size = len(rows)
+        for i, kw in enumerate(rows):
             if not kw:
                 continue
             full_len = len(full_ids[i])
