@@ -1755,9 +1755,13 @@ def test_block_fp8_checkpoint_sanitization(family):
 
 
 @pytest.mark.parametrize("source", ["rmsnorm", "linear", "linear_with_bias"])
-def test_awq_fold_preserves_outputs(source):
-    # Test the folding algebra independently of reduced-precision GPU matmuls.
-    with mx.stream(mx.cpu):
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+def test_awq_fold_preserves_outputs(source, device):
+    if device == "gpu" and not mx.metal.is_available():
+        pytest.skip("Metal is unavailable")
+    # Reduced-precision GPU matmuls can differ by nearly 1e-3 after folding on MLX 0.32.
+    tolerance = 1e-3 if device == "gpu" else 1e-4
+    with mx.stream(mx.gpu if device == "gpu" else mx.cpu):
         mx.random.seed(0)
         if source == "rmsnorm":
             width = 32
@@ -1783,9 +1787,11 @@ def test_awq_fold_preserves_outputs(source):
 
         # An unchanged pair of layers would also preserve the final outputs.
         folded = prev(x)
-        assert mx.allclose(folded, hidden / scale, atol=1e-6).item()
+        assert mx.allclose(
+            folded, hidden / scale, atol=1e-3 if device == "gpu" else 1e-6
+        ).item()
         for layer, reference in zip(projections, expected):
-            assert mx.max(mx.abs(layer(folded) - reference)).item() < 1e-4
+            assert mx.max(mx.abs(layer(folded) - reference)).item() < tolerance
 
 
 def test_fp8_reconstruction_requantizes_to_native_mxfp8():
