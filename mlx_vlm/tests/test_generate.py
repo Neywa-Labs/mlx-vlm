@@ -2209,10 +2209,11 @@ def test_cold_batch_left_pads_sequence_aligned_prompt_kwargs():
 
 @pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
 @pytest.mark.parametrize(
-    "source,budget", [("server", None), ("server", 6), ("batch", 6), ("cancel", 6)]
+    "source,budget",
+    [("server", None), ("server", 6), ("batch", 6), ("cancel", 6), ("apc", 6)],
 )
 def test_qwen3_vl_batched_deepstack_matches_individual_prefill(
-    name, source, budget, mock_processor
+    name, source, budget, mock_processor, monkeypatch
 ):
     from mlx_vlm.tests.test_models import build_config, model_case
 
@@ -2237,7 +2238,15 @@ def test_qwen3_vl_batched_deepstack_matches_individual_prefill(
         expected.append(model.language_model(ids, **row).logits[0, -1])
 
     mask = None
-    if source != "server":
+    if source == "apc":
+        # Mix a warm image prefix, a cold image and a text-only row.
+        monkeypatch.setenv("APC_LAYER_MAJOR_MEMORY_MIN_TOKENS", "4")
+        monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "2")
+        prompts.append([5, 6, 7, 8, 9])
+        text = mx.array([prompts[-1]])
+        rows.append(model.get_input_embeddings(text).to_dict())
+        expected.append(model.language_model(text, **rows[-1]).logits[0, -1])
+    elif source != "server":
         prompts = _left_pad_prompts(prompts)
         mask = prompts != 0
         features = model.get_input_embeddings(
@@ -2251,23 +2260,36 @@ def test_qwen3_vl_batched_deepstack_matches_individual_prefill(
         actual.append(logits[0])
         return logits
 
-    with contextlib.closing(
-        BatchGenerator(
+    with contextlib.ExitStack() as stack:
+        manager = None
+        if source == "apc":
+            manager = apc_module.APCManager(num_blocks=16, block_size=4)
+            stack.callback(manager.close)
+        generator = BatchGenerator(
             model.language_model,
             mock_processor,
+            apc_manager=manager,
             max_tokens=1,
             prefill_step_size=budget,
             logits_processors=[capture],
             manage_wired_limit=False,
         )
-    ) as generator:
+        stack.callback(generator.close)
+        if manager is not None:
+            generator.insert(prompts[:1], prompt_kwargs=rows[:1])
+            while generator.has_work:
+                generator.next()
+            actual.clear()
         uids = generator.insert(prompts, prompt_kwargs=rows, attention_mask=mask)
         if source == "cancel":
             generator.prefill_step()
             assert generator.remove(uids[0])
             expected.pop(0)
+        progress = []
         while generator.has_pending_prompts:
-            generator.prefill_step()
+            progress.extend(generator.prefill_step())
+        if manager is not None:
+            assert [p.cached_tokens for p in progress] == [8, 0, 0]
     np.testing.assert_allclose(
         mx.stack(actual), mx.stack(expected), atol=1e-4, rtol=1e-4
     )
