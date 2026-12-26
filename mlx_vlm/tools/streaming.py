@@ -111,7 +111,7 @@ def _xml_call(text, tools, module):
                         name,
                         prefix
                         + separator
-                        + json.dumps(key)
+                        + json.dumps(key, ensure_ascii=False)
                         + ": "
                         + json.dumps(value, ensure_ascii=False)[:-1],
                     )
