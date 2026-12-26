@@ -5460,6 +5460,49 @@ def test_load_image(kind):
     assert image.mode == "RGB" and image.size == (4, 4)
 
 
+def _transparent_image(mode):
+    # Hidden black under alpha 0, as background-removal tools write it.
+    image = Image.new("RGBA", (2, 1), (0, 0, 0, 0))
+    image.putpixel((1, 0), (255, 0, 0, 128))
+    if mode == "LA":
+        return image.convert("LA")
+    if mode == "P":
+        # Palette PNGs mark the hidden colour with info["transparency"].
+        image = Image.new("P", (2, 1), 0)
+        image.putpalette([0, 0, 0, 255, 0, 0])
+        image.putpixel((1, 0), 1)
+        image.info["transparency"] = 0
+    return image
+
+
+@pytest.mark.parametrize("mode", ["RGBA", "LA", "P"])
+@pytest.mark.parametrize("kind", ["pil", "path", "data-uri"])
+def test_load_image_composites_transparency_on_white(tmp_path, mode, kind):
+    from transformers.image_transforms import convert_to_rgb
+
+    image = _transparent_image(mode)
+    assert "A" in image.getbands() or "transparency" in image.info
+    expected = np.array(convert_to_rgb(image, return_numpy=True))
+    source = image
+    if kind != "pil":
+        buf = BytesIO()
+        image.save(buf, format="PNG")
+        if kind == "path":
+            (tmp_path / "image.png").write_bytes(buf.getvalue())
+            source = str(tmp_path / "image.png")
+        else:
+            source = (
+                "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode()
+            )
+
+    loaded = load_image(source)
+    assert loaded.mode == "RGB"
+    assert tuple(loaded.getpixel((0, 0))) == (255, 255, 255)
+    np.testing.assert_array_equal(np.array(loaded), expected)
+    np.testing.assert_array_equal(np.array(process_image(source, None, None)), expected)
+    assert load_image(source, mode="RGBA").getpixel((0, 0))[3] == 0
+
+
 class TestProcessImage:
     def _image(self, width=640, height=480):
         from PIL import Image
