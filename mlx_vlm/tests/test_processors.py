@@ -3867,6 +3867,45 @@ PARSER_NAMES = sorted(
 WEATHER_ARGS = {"city": "Paris", "days": 3}
 
 
+@pytest.mark.parametrize(
+    "schema, value, expected",
+    [
+        ({"type": "string"}, "94107", "94107"),
+        ({"type": "string"}, '{"debug": true}\n', '{"debug": true}\n'),
+        ({"type": "string"}, "null", "null"),
+        ({"type": ["string", "null"]}, "94107", "94107"),
+        ({"type": ["string", "null"]}, "null", None),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "true", "true"),
+        ({"anyOf": [{"type": "string"}, {"type": "number"}]}, "3", 3),
+        ({"type": "string"}, '"quoted"', '"quoted"'),
+        ({"type": "integer"}, "3", 3),
+        ({"type": "object"}, '{"a": 1}', {"a": 1}),
+        ({"description": "untyped"}, "3", 3),
+        (True, "3", 3),
+    ],
+)
+def test_atem_string_arguments_follow_the_schema(schema, value, expected):
+    tools = [
+        {
+            "type": "function",
+            "function": {
+                "name": "write_file",
+                "parameters": {"type": "object", "properties": {"content": schema}},
+            },
+        }
+    ]
+    text = (
+        '<atem:function_calls>\n<atem:invoke name="write_file">\n'
+        f'<atem:parameter name="content">{value}</atem:parameter>\n'
+        "</atem:invoke>\n</atem:function_calls>"
+    )
+
+    result = process_tool_calls(text, load_tool_module("atem"), tools)
+
+    assert len(result.calls) == 1
+    assert json.loads(result.calls[0]["function"]["arguments"]) == {"content": expected}
+
+
 def _weather_tools(**fields):
     properties = {name: dict(type=kind) for name, kind in fields.items()}
     return [
