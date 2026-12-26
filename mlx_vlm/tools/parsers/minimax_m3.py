@@ -184,18 +184,21 @@ def _coerce_scalar_with_schema(text, schema):
 
 
 def _coerce_scalar(text, schema=None, schema_context=False):
-    text = (text or "").strip()
+    # The chat template writes string values verbatim, so whitespace around them
+    # (indentation, trailing newlines) is part of the value.
+    raw = text or ""
+    text = raw.strip()
     schema_value = _coerce_scalar_with_schema(text, schema)
     if schema_value is not _MISSING:
-        return schema_value
+        return raw if schema_value is text else schema_value
     if text == "":
-        return ""
+        return raw
     if schema_context:
-        return None if text.lower() == "null" else text
+        return None if text.lower() == "null" else raw
     try:
         return json.loads(text)
     except (TypeError, json.JSONDecodeError):
-        return text
+        return raw
 
 
 def _insert_value(result, repeated_tags, tag, value):
