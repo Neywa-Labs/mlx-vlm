@@ -311,7 +311,7 @@ class VisionModel(nn.Module):
         super().__init__()
         self.config = config
         self.model_type = config.model_type
-        if self.model_type != "paddleocr_vl":
+        if self.model_type not in ("paddleocr_vl", "paddleocr_vl_vision"):
             raise ValueError(f"Unsupported model type: {self.model_type}")
 
         self.embeddings = PaddleOCRVisionEmbeddings(
