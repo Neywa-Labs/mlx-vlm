@@ -223,7 +223,14 @@ class DecoderLayer(nn.Module):
     def __call__(self, x, cond, masks, caches):
         y = self.norm(x)
         if cond is not None:
-            y, gate = self.loop_conditioning(y, cond)
+            if isinstance(cond, tuple):
+                scale, beta, gate, adapter_gate = cond
+                y = scale * y + beta
+                if adapter_gate is not None:
+                    lc = self.loop_conditioning
+                    y = y + lc.up_proj(adapter_gate * lc.down_proj(y))
+            else:
+                y, gate = self.loop_conditioning(y, cond)
         if self.kind == "mlp":
             y = self.mixer(y)
         else:
@@ -241,6 +248,55 @@ class Dory2Model(nn.Module):
         self.loop_seam = LoopSeam(args)
         self.state_update = StateUpdate(args)
         self.norm_f = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        self._cond_cache = {}
+
+    def _get_cond_cache(self, count):
+        cached = self._cond_cache.get(count)
+        if cached is not None:
+            return cached
+        _, shared, last = self.blocks
+        conditions = self.loop_conditioner(count)
+        to_eval = []
+        seam_entries = []
+        exit_gates = []
+        for step in range(count):
+            c = conditions[step]
+            if step > 0:
+                e_scale = 1 + self.loop_seam.entry_gamma(c)
+                e_beta = self.loop_seam.entry_beta(c)
+                e_mix = (
+                    self.loop_seam.input_mix(c)
+                    if self.loop_seam.input_mix is not None
+                    else None
+                )
+                seam_entries.append((e_scale, e_beta, e_mix))
+                to_eval.extend([e_scale, e_beta] + ([e_mix] if e_mix is not None else []))
+            else:
+                seam_entries.append(None)
+            eg = self.loop_seam.exit_gate(c) + (1.0 if step == 0 else 0.0)
+            exit_gates.append(eg)
+            to_eval.append(eg)
+
+        def precompute_layer(layer, c):
+            lc = layer.loop_conditioning
+            scale = 1 + lc.gamma_head(c)
+            beta = lc.beta_head(c)
+            gate = 1 + lc.gate_head(c)
+            ag = lc.adapter_gate(c) if lc.adapter_gate is not None else None
+            to_eval.extend([scale, beta, gate] + ([ag] if ag is not None else []))
+            return (scale, beta, gate, ag)
+
+        shared_conds = [
+            [precompute_layer(layer, conditions[step]) for layer in shared]
+            for step in range(count)
+        ]
+        last_conds = [precompute_layer(layer, conditions[-1]) for layer in last]
+        base_alpha = nn.softplus(self.state_update.base_alpha_raw)
+        to_eval.append(base_alpha)
+        mx.eval(*to_eval)
+        cached = (seam_entries, exit_gates, shared_conds, last_conds, base_alpha)
+        self._cond_cache[count] = cached
+        return cached
 
     @property
     def blocks(self):
@@ -280,6 +336,27 @@ class Dory2Model(nn.Module):
             x = layer(x, None, masks, caches)
         state = initial = x
         count = self.args.n_recurrent_loops
+        if not self.training:
+            seam_entries, exit_gates, shared_conds, last_conds, base_alpha = (
+                self._get_cond_cache(count)
+            )
+            for step in range(count):
+                loop_input = state + initial
+                if step:
+                    e_scale, e_beta, e_mix = seam_entries[step]
+                    x = e_scale * self.loop_seam.entry_norm(loop_input) + e_beta
+                    if e_mix is not None:
+                        x = x + e_mix * initial
+                else:
+                    x = loop_input
+                for layer, l_cond in zip(shared, shared_conds[step]):
+                    x = layer(x, l_cond, masks, caches)
+                beta = mx.sigmoid(self.state_update.proj(loop_input)) * base_alpha
+                updated = state + beta * (x - state)
+                state = state + exit_gates[step] * (updated - state)
+            for layer, l_cond in zip(last, last_conds):
+                state = layer(state, l_cond, masks, caches)
+            return self.norm_f(state)
         conditions = self.loop_conditioner(count)
         for step in range(count):
             cond = conditions[step]
