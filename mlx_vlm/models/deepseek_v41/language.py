@@ -1007,6 +1007,7 @@ class DeepseekV41Cache:
 
     def advance(self, width):
         self.offset += width
+        self.reset_handoff()
         if self.is_speculating:
             if width not in (0, 1):
                 raise ValueError(
@@ -1063,10 +1064,11 @@ class DeepseekV41Cache:
     def reset_handoff(self):
         """Clear the cross-layer handoff.
 
-        This is initialization, not per-step bookkeeping. ``compress_kv`` and
-        ``index_k`` mirror buffers that only change when a compression group
-        completes, so on a step that completes none the consumers are meant to
-        go on reading what the source last published.
+        It only passes arrays between the layers of one forward: every source
+        publishes again before a later layer reads, also on a step that completes
+        no compression group. Clearing it after each forward keeps snapshots and
+        stored prefixes from holding the source's stores a second time, and the
+        candidate mask of the last chunk (one byte per query and key).
         """
         self.index_k = None
         self.candidates = None
@@ -1150,7 +1152,8 @@ class DeepseekV41Cache:
 
     def extract(self, index):
         def take(array):
-            return None if array is None else mx.array(array[index : index + 1])
+            # A view is enough: MLX copies shared memory before writing to it.
+            return None if array is None else array[index : index + 1]
 
         cache = type(self)(self.n_layers)
         cache.offset = self.offset
