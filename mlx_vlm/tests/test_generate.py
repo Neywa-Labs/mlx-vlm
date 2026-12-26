@@ -2207,6 +2207,72 @@ def test_cold_batch_left_pads_sequence_aligned_prompt_kwargs():
     assert prompt_kwargs["position_ids"][0, 3].tolist() == [0, 0, 0, 4]
 
 
+@pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
+@pytest.mark.parametrize(
+    "source,budget", [("server", None), ("server", 6), ("batch", 6), ("cancel", 6)]
+)
+def test_qwen3_vl_batched_deepstack_matches_individual_prefill(
+    name, source, budget, mock_processor
+):
+    from mlx_vlm.tests.test_models import build_config, model_case
+
+    mx.random.seed(4)
+    module = importlib.import_module("mlx_vlm.models." + name)
+    fields = model_case(f"TestGetInputEmbeddings.{name}_input_embeddings")["config"]
+    # A later decoder layer must attend to the visual residuals.
+    fields["text_config"]["num_hidden_layers"] = 3
+    model = module.Model(build_config(module, fields))
+    model.eval()
+    prompts = [[8, 29, 31, 31, 31, 31, 28, 2, 3], [6, 7, 29, 31, 31, 28, 2, 3]]
+    pixels = [mx.random.normal((n, 24)) for n in (16, 8)]
+    grids = mx.array([[1, 4, 4], [1, 4, 2]])
+    rows, expected = [], []
+    for i, ids in enumerate(prompts):
+        ids = mx.array([ids])
+        features = model.get_input_embeddings(
+            ids, pixels[i], image_grid_thw=grids[i : i + 1]
+        )
+        row = {k: v for k, v in features.to_dict().items() if v is not None}
+        rows.append(row)
+        expected.append(model.language_model(ids, **row).logits[0, -1])
+
+    mask = None
+    if source != "server":
+        prompts = _left_pad_prompts(prompts)
+        mask = prompts != 0
+        features = model.get_input_embeddings(
+            prompts, mx.concatenate(pixels), image_grid_thw=grids, mask=mask
+        )
+        rows = ar_module._split_prompt_kwargs_per_row(features.to_dict(), 2)
+
+    actual = []
+
+    def capture(tokens, logits):
+        actual.append(logits[0])
+        return logits
+
+    with contextlib.closing(
+        BatchGenerator(
+            model.language_model,
+            mock_processor,
+            max_tokens=1,
+            prefill_step_size=budget,
+            logits_processors=[capture],
+            manage_wired_limit=False,
+        )
+    ) as generator:
+        uids = generator.insert(prompts, prompt_kwargs=rows, attention_mask=mask)
+        if source == "cancel":
+            generator.prefill_step()
+            assert generator.remove(uids[0])
+            expected.pop(0)
+        while generator.has_pending_prompts:
+            generator.prefill_step()
+    np.testing.assert_allclose(
+        mx.stack(actual), mx.stack(expected), atol=1e-4, rtol=1e-4
+    )
+
+
 def test_cold_batch_merges_mixed_text_and_mrope_position_ids():
     inputs_embeds, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(
         [
