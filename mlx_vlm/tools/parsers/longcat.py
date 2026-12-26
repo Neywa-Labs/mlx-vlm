@@ -62,8 +62,14 @@ def parse_tool_call(text: str, tools: list[Any] | None = None):
     arg_dct = {}
     for key, value in pairs:
         arg_key = key.strip()
-        arg_val = value.strip()
+        # The chat template writes string values verbatim, so whitespace inside
+        # <longcat_arg_value> (indentation, trailing newlines) belongs to the value.
+        arg_val = value
         if not _is_string_type(func_name, arg_key, tools):
-            arg_val = _deserialize(arg_val)
+            stripped = value.strip()
+            parsed = _deserialize(stripped)
+            # Values that do not deserialize stay raw text.
+            if parsed is not stripped:
+                arg_val = parsed
         arg_dct[arg_key] = arg_val
     return dict(name=func_name, arguments=arg_dct)
