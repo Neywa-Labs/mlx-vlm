@@ -1476,7 +1476,6 @@ class Qwen3_5Model(nn.Module):
 
 class LanguageModel(nn.Module):
     requires_uniform_batch_acceptance = True
-    _speculative_verifier = _EXACT_SPECULATIVE_VERIFIER
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         super().__init__()
@@ -1863,7 +1862,7 @@ class LanguageModel(nn.Module):
                     )
 
         if speculative_verify:
-            return self._speculative_verifier.verify(
+            return _EXACT_SPECULATIVE_VERIFIER.verify(
                 self,
                 inputs,
                 cache=cache,

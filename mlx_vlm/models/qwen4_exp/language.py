@@ -11,7 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ...speculative.cache_state import start_speculative_cache
-from ..base import LanguageModelOutput
+from ..base import LanguageModelOutput, cache_position_offset
 from ..cache import (
     ArraysCache,
     BatchKVCache,
@@ -2050,7 +2050,6 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         position_ids=None,
         capture_layer_ids=None,
         return_hidden=False,
-        return_shared_kv=False,
         skip_logits=False,
     ):
         hidden_sink = []
@@ -2092,7 +2091,6 @@ _QWEN4_EXACT_SPECULATIVE_VERIFIER = _QWEN4_BATCH_INVARIANT_FORWARD
 
 class LanguageModel(Qwen3_5LanguageModel):
     model_class = Qwen4ExpModel
-    _speculative_verifier = _QWEN4_BATCH_INVARIANT_FORWARD
 
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)
@@ -2106,6 +2104,21 @@ class LanguageModel(Qwen3_5LanguageModel):
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
+        if kwargs.get("speculative_verify"):
+            # The inherited verifier expects plain Qwen3.5 decoder layers.
+            return _QWEN4_BATCH_INVARIANT_FORWARD.verify(
+                self,
+                inputs,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                position_ids=self._verify_position_ids(
+                    inputs, cache, kwargs.get("position_ids"), kwargs.get("rope_deltas")
+                ),
+                capture_layer_ids=kwargs.get("capture_layer_ids"),
+                return_hidden=kwargs.get("return_hidden", False),
+                skip_logits=kwargs.get("skip_logits", False),
+            )
+
         mtp_hidden = kwargs.get("return_hidden", False) and not kwargs.get(
             "capture_layer_ids"
         )
@@ -2228,24 +2241,39 @@ class LanguageModel(Qwen3_5LanguageModel):
             raise RuntimeError("masked fused greedy decode became unsupported")
         return mx.argmax(self.speculative_logits_from_hidden(hidden), axis=-1)
 
-    def _speculative_verify(self, inputs: mx.array, cache, sampler=None):
+    def _verify_position_ids(self, inputs, cache, position_ids=None, rope_deltas=None):
         batch, length = inputs.shape
         # Queue any lazy prefix-cache writes before the verifier appends to the
         # same backing buffers. This preserves dependency order without adding
         # a host synchronization point.
-        mx.async_eval([entry.state for entry in cache])
-        cache_entry = cache[self.model.fa_idx]
+        if cache:
+            mx.async_eval([entry.state for entry in cache if entry is not None])
+        cache_entry = cache[self.model.fa_idx] if cache else None
+        if rope_deltas is not None:
+            # Subsequent decode steps must keep the same multimodal offset.
+            self._rope_deltas = rope_deltas
+        if position_ids is not None:
+            if position_ids.shape[-1] > length:
+                start = cache_position_offset(cache_entry)
+                return position_ids[..., start : start + length]
+            return position_ids
+
         cache_offset = getattr(cache_entry, "offset", 0)
         if isinstance(cache_offset, mx.array) and cache_offset.ndim > 0:
             offsets = cache_offset[:batch].astype(mx.int64)
         else:
             offsets = mx.full((batch,), int(cache_offset), dtype=mx.int64)
-        rope_deltas = self._rope_deltas
-        if rope_deltas is not None:
-            offsets = offsets + rope_deltas[:batch].reshape(-1).astype(mx.int64)
+        if self._rope_deltas is not None:
+            offsets = offsets + self._rope_deltas[:batch].reshape(-1).astype(mx.int64)
         position_ids = offsets[:, None] + mx.arange(length, dtype=mx.int64)[None]
-        if self._position_ids is not None and self._position_ids.ndim == 3:
+        if rope_deltas is not None or (
+            self._position_ids is not None and self._position_ids.ndim == 3
+        ):
             position_ids = mx.broadcast_to(position_ids[None], (3, batch, length))
+        return position_ids
+
+    def _speculative_verify(self, inputs: mx.array, cache, sampler=None):
+        position_ids = self._verify_position_ids(inputs, cache)
         transaction = start_speculative_cache(cache, inputs.shape[1])
         try:
             output = _QWEN4_BATCH_INVARIANT_FORWARD(
