@@ -28,7 +28,13 @@ def calculate_rewards_and_advantages(
     metadata=None,
     reward_weights=None,
     epsilon=1e-4,
+    extra_kwargs=None,
 ):
+    """Score completions and normalize rewards within each prompt's group.
+
+    ``extra_kwargs`` holds additional per-completion lists passed to every
+    callback, such as ``completion_messages`` and ``tool_calls`` for tool use.
+    """
     if not reward_funcs or not completions or len(indices) != len(completions):
         raise ValueError(
             "Reward callbacks and aligned non-empty completions are required."
@@ -47,6 +53,7 @@ def calculate_rewards_and_advantages(
             answer=answers,
             types=[row.get("type") for row in (metadata or [{}] * len(completions))],
             metadata=metadata or [{}] * len(completions),
+            **(extra_kwargs or {}),
         )
         raw = [None] * len(completions) if raw is None else raw
         if len(raw) != len(completions):

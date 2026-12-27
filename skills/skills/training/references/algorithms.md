@@ -26,6 +26,7 @@ Read the defaults and help in `describe` for the chosen algorithm.
 - `dpo`: `beta` (how strongly preferences are enforced), `loss_type`, `delta`, and `reference_model` (defaults to the model itself).
 - `orpo`: `beta` and `eps`.
 - `grpo`: `group_size` (answers written per prompt), `max_completion_length` (must be below `max_seq_length`), `temperature`, `top_p`, `top_k`, `reward_functions`, `reward_weights`, and `reward_functions_file` for custom rewards. `describe` lists the built-in reward functions as `reward_functions`.
+- `grpo` and `ppo` tool use (agentic RL): `tool_functions_file` and `tool_functions` name Python tool callables that run during rollouts, `tools` gives their OpenAI JSON schemas (otherwise built from docstrings), `max_tool_turns` caps tool rounds per answer, and `tool_parser` sets the tool-call format if the chat template does not reveal it. Rewards then also receive `completion_messages` and `tool_calls`.
 - `ppo` uses the GRPO reward and sampling options. Each buffer is trained for `ppo_epochs` passes (default 2). With `group_size` set to 1, use at least two prompts per rank so the trainer can normalize rewards across the batch.
 
 ## Notes on `grpo`

@@ -21,6 +21,8 @@ and the same public API as
 | [dpo.ipynb](dpo.ipynb) | Preference optimization with a separate frozen reference |
 | [grpo_vision.ipynb](grpo_vision.ipynb) | Qwen3.5-2B-4bit image-conditioned GRPO on LaTeX OCR with custom rewards |
 | [grpo_text_only.ipynb](grpo_text_only.ipynb) | Qwen3.5-2B-4bit arithmetic GRPO on simple-grpo with correctness/format rewards |
+| [grpo_tool_use_calculator.ipynb](grpo_tool_use_calculator.ipynb) | Simple tool calling: Qwen3.5-0.8B-4bit learns to use a `calculator` tool on generated arithmetic, offline |
+| [grpo_tool_use_web_search.ipynb](grpo_tool_use_web_search.ipynb) | Agentic GRPO: Qwen3.5-0.8B-4bit learns to call a `web_search` tool before answering NQ-Open questions |
 | [qat_sft_text_only.ipynb](qat_sft_text_only.ipynb) | Four-step full QAT with Qwen3.5-2B-4bit on text instructions |
 | [qat_sft_vision.ipynb](qat_sft_vision.ipynb) | Four-step full QAT with Qwen3.5-2B-4bit on LaTeX OCR images |
 | [qat_grpo_text_only.ipynb](qat_grpo_text_only.ipynb) | Four-step full QAT with Qwen3.5-2B-4bit on arithmetic GRPO |

@@ -260,6 +260,20 @@ def build_parser(task="vlm", algorithm=None):
         parser.add_argument(
             "--reward-weights", type=json.loads, help="JSON array of reward weights."
         )
+        parser.add_argument(
+            "--tools",
+            help="OpenAI-style tool schemas: a JSON array or a .json file. "
+            "Generated from the tool functions' docstrings when omitted.",
+        )
+        parser.add_argument(
+            "--tool-functions",
+            help="Comma-separated tool callables to run during rollouts; "
+            "defaults to the names in --tools.",
+        )
+        parser.add_argument(
+            "--tool-functions-file",
+            help="Python file defining the tool callables for agentic rollouts.",
+        )
     parser.add_argument("--wandb", help="Optional W&B project.")
     parser.add_argument(
         "--dataset-config",
@@ -887,6 +901,47 @@ def build_optimizer(args, iters, accumulation_steps=1, *, batches_per_epoch=None
     return optimizer_type(learning_rate=learning_rate, **options)
 
 
+def _load_python_file(path, name):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _tool_options(args):
+    """Tool schemas and callables from --tools and --tool-functions(-file)."""
+    tools = getattr(args, "tools", None)
+    if isinstance(tools, str):
+        inline = tools.lstrip().startswith("[")
+        tools = json.loads(tools if inline else Path(tools).read_text())
+    names = getattr(args, "tool_functions", None)
+    path = getattr(args, "tool_functions_file", None)
+    if names and not path:
+        raise ValueError("--tool-functions requires --tool-functions-file.")
+    if not path:
+        return {"tools": tools} if tools is not None else {}
+    if isinstance(names, str):
+        names = [name.strip() for name in names.split(",") if name.strip()]
+    if not names:
+        if tools is None:
+            raise ValueError(
+                "Name the callables with --tool-functions or describe them with --tools."
+            )
+        from .trainer.vlm.grpo.tools import _schema_name
+
+        names = [_schema_name(schema) for schema in tools]
+    module = _load_python_file(path, "vlm_custom_tools")
+    missing = [name for name in names if not callable(getattr(module, name, None))]
+    if missing:
+        raise ValueError(f"{path} does not define tool function(s) {missing}.")
+    return {
+        "tools": tools,
+        "tool_funcs": {name: getattr(module, name) for name in names},
+    }
+
+
 def run(args, settings, training_callback=None):
     """Load resources and call the same Trainer used in notebooks."""
     import mlx.core as mx
@@ -949,13 +1004,9 @@ def run(args, settings, training_callback=None):
         from .trainer.vlm.grpo import rewards
 
         if args.reward_functions_file:
-            import importlib.util
-
-            spec = importlib.util.spec_from_file_location(
-                "vlm_custom_rewards", args.reward_functions_file
+            rewards = _load_python_file(
+                args.reward_functions_file, "vlm_custom_rewards"
             )
-            rewards = importlib.util.module_from_spec(spec)
-            spec.loader.exec_module(rewards)
         reward_funcs = [
             getattr(rewards, name.strip()) for name in args.reward_functions.split(",")
         ]
@@ -966,6 +1017,7 @@ def run(args, settings, training_callback=None):
         reward_options = {
             "reward_funcs": reward_funcs,
             "reward_weights": args.reward_weights,
+            **_tool_options(args),
         }
     optimizer = None
     if args.epochs is None:

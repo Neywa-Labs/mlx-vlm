@@ -19,6 +19,9 @@ class GRPOVisionDataset(VisionDataset):
     Set ``apply_chat_template=False`` in dataset_config to tokenize an already
     formatted prompt string as supplied, without adding roles or a generation
     prefix. Such rows contain the complete instruction in ``prompt``.
+
+    Tool schemas (a row's ``tools`` column, else the trainer's ``tools``) and
+    ``chat_template_kwargs`` are passed to the chat template.
     """
 
     def process(self, row):
@@ -58,6 +61,9 @@ class GRPOVisionDataset(VisionDataset):
                 raise ValueError(
                     f"GRPO currently supports text and images, not {name}."
                 )
+        template_kwargs = self._template_kwargs(row)
+        if self.tools and "tools" not in template_kwargs:
+            template_kwargs["tools"] = self.tools
         formatted = (
             self._apply_chat_template(
                 self.processor,
@@ -66,6 +72,7 @@ class GRPOVisionDataset(VisionDataset):
                 add_generation_prompt=True,
                 num_images=len(images),
                 num_audios=0,
+                **template_kwargs,
             )
             if apply_template
             else prompt
@@ -86,9 +93,12 @@ class GRPOVisionDataset(VisionDataset):
             "prompt": prompt if prompt is not None else conversation,
             "answer": row.get(answer_key),
             "metadata": dict(row),
+            # Rollouts parse and answer calls against the tools in the prompt.
+            "tools": template_kwargs.get("tools"),
         }
 
-    def __init__(self, dataset, model_config, processor, config=None):
+    def __init__(self, dataset, model_config, processor, config=None, tools=None):
         super().__init__(dataset, model_config, processor, config=config)
         self.args = config
+        self.tools = tools
         self.train_on_completions = False

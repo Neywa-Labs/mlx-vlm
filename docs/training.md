@@ -644,6 +644,84 @@ with `--reward-functions first_reward,second_reward`, and weighted with
 `--reward-weights '[0.8, 0.2]'`. The CLI loads a separate base reference when
 `--beta` is positive; override it with `--reference-model` if needed.
 
+### Tool use (agentic GRPO)
+
+Two notebooks train the small `mlx-community/Qwen3.5-0.8B-4bit` to use tools:
+
+- [Calculator notebook](../examples/training/grpo_tool_use_calculator.ipynb):
+  the simplest case. One hand-written tool schema, a safe `calculator`
+  function and generated arithmetic questions; it runs offline.
+- [Web-search notebook](../examples/training/grpo_tool_use_web_search.ipynb):
+  a `web_search` tool over a live search API, several tool rounds per episode,
+  and open-domain questions from `google-research-datasets/nq_open`.
+
+Give the trainer the tools the way a chat request does, as OpenAI-style JSON
+schemas, plus the Python functions that run them. Like reward functions, tool
+functions are your own callables:
+
+```python
+def web_search(query: str, max_results: int = 3) -> str:
+    """Search the web and return the top results.
+
+    Args:
+        query: What to search for.
+        max_results: How many results to return.
+    """
+    return my_search_backend(query, max_results)
+
+trainer = Trainer(
+    model, args, processing_class=processor, train_dataset=rows,
+    optimizer=optim.AdamW(learning_rate=1e-5),
+    reward_funcs=[correct_answer, used_search],
+    tools=[{"type": "function", "function": {"name": "web_search", ...}}],
+    tool_funcs=[web_search],  # or {"web_search": web_search}
+)
+```
+
+- `tools` is rendered into every prompt by the model's chat template. Leave it
+  out to build the schemas from the functions' Google-style docstrings
+  (`mlx_vlm.trainer.tool_schema(fn)` shows the result). A row's own `tools`
+  column replaces the shared list for that row.
+- Each rollout becomes an episode: the model writes a turn; if the turn ends
+  with tool calls, they run, their results are added in the template's own tool
+  format, and the model writes the next turn. Up to `max_tool_turns` rounds
+  (default 4) run per completion; calls in a later turn are not run.
+- The tool-call format is read from the chat template, as the server does.
+  Set `tool_parser` (for example `"qwen3_coder"` or `"json_tools"`) if it
+  cannot be inferred.
+- Sampled token IDs are kept exactly. Tool results and template markup between
+  turns are tokens the model did not write, so they are masked out of the
+  loss, the token counts and PPO's old log-probabilities.
+- `max_completion_length` bounds the whole episode, tool results included. An
+  episode ends early when a result would leave no room for a reply;
+  `hit_max_tokens_ratio` counts those episodes.
+- A tool that raises, an unknown tool, or bad arguments returns
+  `Error: ...` to the model instead of stopping training, and logs a warning.
+  Truncate long results inside your tool function.
+- With tools, `completions` holds each episode's final assistant turn. Reward
+  functions also receive `completion_messages` (the episode as chat messages,
+  tool results included) and `tool_calls` (one list per completion of
+  `{"name", "arguments", "content", "error"}` for the calls whose results the
+  model saw). Score answers from `completions`, not from the messages, so
+  that answers copied from search results in the context are not rewarded.
+- Reports add `tool_calls_mean` (calls per completion) and `tool_error_ratio`.
+- `tools` without `tool_funcs` only shows the tools; nothing runs and each
+  completion stays one turn, for training single tool-call formatting.
+
+On the CLI, put the functions in a Python file:
+
+```sh
+python -m mlx_vlm.train \
+  --algorithm grpo --model mlx-community/Qwen3.5-0.8B-4bit --data ./qa \
+  --tool-functions-file tools.py --tool-functions web_search \
+  --reward-functions-file rewards.py --reward-functions correct,used_search \
+  --max-tool-turns 3 --max-completion-length 1024 --max-seq-length 4096
+```
+
+`--tools` takes a JSON array or a `.json` file of schemas; without it the
+schemas come from the docstrings, and without `--tool-functions` the names come
+from `--tools`.
+
 ### Online PPO
 
 `algorithm="ppo"` (or `PPOTrainingArgs`) uses the GRPO dataset and reward
