@@ -854,14 +854,6 @@ def _mrope_position_ids_row(v: mx.array) -> mx.array:
     return v
 
 
-def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
-    if key == "position_ids" and any(
-        _is_mrope_position_ids_prompt_kwarg(key, row) for row in rows
-    ):
-        return mx.concatenate([_mrope_position_ids_row(row) for row in rows], axis=1)
-    return mx.concatenate(rows, axis=0)
-
-
 def _pack_deepstack_rows(rows: List[dict]) -> Tuple[List[dict], dict]:
     """Index compact visual features so padding, cache hits and chunks slice only IDs."""
     features = [(row or {}).get("deepstack_visual_embeds") for row in rows]
@@ -892,6 +884,14 @@ def _pack_deepstack_rows(rows: List[dict]) -> Tuple[List[dict], dict]:
         else [mx.concatenate(parts, axis=0) for parts in zip(*packed, strict=True)]
     )
     return indexed, {"deepstack_visual_embeds": layers}
+
+
+def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
+    if key == "position_ids" and any(
+        _is_mrope_position_ids_prompt_kwarg(key, row) for row in rows
+    ):
+        return mx.concatenate([_mrope_position_ids_row(row) for row in rows], axis=1)
+    return mx.concatenate(rows, axis=0)
 
 
 def _merge_prefill_prompt_kwargs(
