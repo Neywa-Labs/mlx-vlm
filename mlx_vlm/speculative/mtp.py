@@ -942,6 +942,7 @@ def _mtp_rounds(
     shared_kv_states: dict,
     *,
     prompt_tokens: Optional[mx.array] = None,
+    draft_prefilled: bool = False,
     first_bonus: int,
     max_tokens: int,
     sampler: Callable[[mx.array], mx.array],
@@ -955,7 +956,8 @@ def _mtp_rounds(
 
     block_total = _dflash_block_total(draft_model, draft_block_size)
     configured_block_total = int(getattr(draft_model.config, "block_size", block_total))
-    draft_model.reset(model)
+    if not draft_prefilled:
+        draft_model.reset(model)
     sampler_rng = _SpeculativeSamplerRNG(
         draft_model,
         enabled=not greedy_sampling
@@ -984,6 +986,9 @@ def _mtp_rounds(
 
     prefill_draft = getattr(draft_model, "prefill_from_target_hidden", None)
     if callable(prefill_draft) and prompt_tokens is not None:
+        prefill_kwargs = _mtp_draft_kwargs(draft_model, greedy_sampling, sampler)
+        if draft_prefilled:
+            prefill_kwargs["continue_prefill"] = True
         with mx.stream(generation_stream):
             sampler_rng.draft_call(
                 prefill_draft,
@@ -992,7 +997,7 @@ def _mtp_rounds(
                 first_bonus,
                 sampler,
                 token_dtype,
-                **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
+                **prefill_kwargs,
             )
 
     if hidden.shape[1] > 1:
