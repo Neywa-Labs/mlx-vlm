@@ -1479,7 +1479,23 @@ def load_image(
         raise ValueError(f"Failed to load image from {original_source}: {e}") from e
 
     image = ImageOps.exif_transpose(image)
+    if mode == "RGB":
+        return _to_rgb(image)
     return image.convert(mode)
+
+
+def _to_rgb(image):
+    """Convert to RGB, compositing any transparency onto white.
+
+    A plain ``convert("RGB")`` exposes whatever colour sits under fully
+    transparent pixels (often black, or the removed background), which the
+    model then sees. This matches ``transformers.image_transforms.convert_to_rgb``.
+    """
+    if "A" in image.getbands() or "transparency" in image.info:
+        rgba = image.convert("RGBA")
+        background = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(background, rgba).convert("RGB")
+    return image.convert("RGB")
 
 
 def resize_image(img, max_size):
@@ -1501,7 +1517,7 @@ def process_image(img, resize_shape, image_processor):
     elif isinstance(img, str):
         img = load_image(img)
     if hasattr(img, "mode") and img.mode != "RGB":
-        img = composite_alpha(img) if composite_alpha else img.convert("RGB")
+        img = composite_alpha(img) if composite_alpha else _to_rgb(img)
     if resize_shape is not None:
         if isinstance(image_processor, BaseImageProcessor):
             # warnings (not logging) so repeated calls in a batch dedupe.
