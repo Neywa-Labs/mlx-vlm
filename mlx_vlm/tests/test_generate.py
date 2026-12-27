@@ -3452,7 +3452,8 @@ def test_apc_native_checkpoint_reuses_repeated_request(
         manager.close()
 
 
-def test_qwen3_vl_moe_decode_after_mixed_prefix_hit(mock_processor):
+@pytest.mark.parametrize("cancel_cold", [False, True])
+def test_qwen3_vl_moe_decode_after_mixed_prefix_hit(mock_processor, cancel_cold):
     from mlx_vlm.models import qwen3_vl_moe
     from mlx_vlm.tests.test_models import build_config, model_case
 
@@ -3495,18 +3496,23 @@ def test_qwen3_vl_moe_decode_after_mixed_prefix_hit(mock_processor):
             generator.next()
 
         # The longest prefix and longest suffix belong to different rows.
-        generator.insert(
+        uids = generator.insert(
             prompts, prompt_kwargs=rows, logits_processors=[[capture], [capture]]
         )
         progress = []
+        if cancel_cold:
+            # The warm row still has right padding when its peer leaves.
+            progress.extend(generator.prefill_step())
+            assert generator.remove(uids[1])
+            expected.pop()
         while generator.has_pending_prompts:
             progress.extend(generator.prefill_step())
-        assert [p.cached_tokens for p in progress] == [4, 0]
+        assert [p.cached_tokens for p in progress] == ([4] if cancel_cold else [4, 0])
         generator.decode_step()
 
     # The first token comes from prefill, the second from the decode step.
     np.testing.assert_allclose(
-        mx.stack(actual).reshape(2, 2, -1),
+        mx.stack(actual).reshape(2, len(expected), -1),
         mx.stack(expected, axis=1),
         atol=1e-4,
         rtol=1e-4,

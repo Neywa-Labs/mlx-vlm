@@ -645,9 +645,9 @@ class LanguageModel(nn.Module):
                         rope_deltas = rope_deltas[:batch_size]
                     delta = (offsets + rope_deltas.squeeze(-1))[:, None]
                 else:
-                    delta = mx.array(
-                        cache_offset + rope_deltas_src if cache is not None else 0
-                    )
+                    # A lone row can still have padding after a peer leaves.
+                    # RoPE follows its logical token count.
+                    delta = mx.array(cache[0].offset + rope_deltas_src)
                     if delta.ndim == 0:
                         delta = mx.expand_dims(delta, axis=0)
                     if delta.shape[0] < batch_size:
