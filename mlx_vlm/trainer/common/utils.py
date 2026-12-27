@@ -427,6 +427,8 @@ def get_module_by_name(model, name):
     for part in parts:
         if part.isdigit():
             module = module[int(part)]
+        elif type(module) is dict:  # a module's dict of submodules
+            module = module[part]
         else:
             module = getattr(module, part)
     return module
@@ -435,8 +437,8 @@ def get_module_by_name(model, name):
 def set_module_by_name(model, name, new_module):
     parent, _, key = name.rpartition(".")
     module = get_module_by_name(model, parent) if parent else model
-    if key.isdigit():
-        module[int(key)] = new_module
+    if key.isdigit() or type(module) is dict:
+        module[int(key) if key.isdigit() else key] = new_module
     else:
         setattr(module, key, new_module)
 

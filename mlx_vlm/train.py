@@ -12,7 +12,7 @@ from dataclasses import asdict, fields
 from pathlib import Path
 from typing import get_args
 
-from .trainer.api import TASKS, Trainer, task_spec
+from .trainer.api import SPEECH_TASKS, TASKS, Trainer, task_spec
 from .trainer.common.schedule import (
     build_schedule,
     resolve_schedule_config,
@@ -80,8 +80,8 @@ def build_parser(task="vlm", algorithm=None):
         choices=tuple(
             dict.fromkeys(name for names in tasks.values() for name in names)
         ),
-        # A loaded ASR model names its own objective unless one is requested.
-        default=requested if task == "asr" else algorithm,
+        # A loaded speech model names its own objective unless one is requested.
+        default=requested if task in SPEECH_TASKS else algorithm,
     )
     parser.add_argument(
         "--describe",
@@ -774,12 +774,13 @@ def restore_trainer_state(trainer, path, progress=None):
 
 def _load_model(task, path, trust_remote_code=False):
     """Keep upstream loaders here so future mlx-omni integration changes one place."""
-    if task == "asr":
-        from mlx_audio.stt import load
+    if task in SPEECH_TASKS:
+        from importlib import import_module
 
-        from .trainer.asr.models import normalize_model
-
-        return normalize_model(load(path)), None
+        # mlx-audio names speech recognition "stt"; both share one loader shape.
+        load = import_module(f"mlx_audio.{'stt' if task == 'asr' else task}").load
+        models = import_module(f".trainer.{task}.models", __package__)
+        return models.normalize_model(load(path)), None
     from mlx_vlm import load
 
     return load(path, trust_remote_code=trust_remote_code)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 from collections.abc import Sequence
 from pathlib import Path
@@ -16,7 +17,9 @@ def _record_adapter_config(model, config):
     if isinstance(model_config, dict):
         model_config["lora"] = config
     elif model_config is not None:
-        model_config.lora = config
+        # Frozen dataclass configs (Dia) keep it on the model alone.
+        with contextlib.suppress(AttributeError):
+            model_config.lora = config
     model._vlm_adapter_config = config
 
 

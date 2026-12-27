@@ -26,7 +26,11 @@ TASKS = {
     # Speech models prepare their own examples and name their objective.
     ("asr", "sft"): ("asr.runtime", CoreTrainingArgs),
     ("asr", "ctc"): ("asr.runtime", CoreTrainingArgs),
+    ("tts", "sft"): ("tts.runtime", CoreTrainingArgs),
+    ("tts", "flow"): ("tts.runtime", CoreTrainingArgs),
 }
+# Tasks whose loaded model is normalized by ``<task>.models.normalize_model``.
+SPEECH_TASKS = ("asr", "tts")
 
 
 def task_spec(task: str, algorithm: str | None = None):
@@ -43,8 +47,8 @@ def task_spec(task: str, algorithm: str | None = None):
 class Trainer:
     """Train/evaluate loaded MLX models from raw rows or prepared datasets.
 
-    Provide ``processing_class`` for VLMs (``task="asr"`` models preprocess
-    audio themselves and pick the objective), and a separate frozen
+    Provide ``processing_class`` for VLMs (``task="asr"`` and ``task="tts"``
+    models preprocess audio themselves and pick the objective), and a separate frozen
     ``reference_model`` for DPO or GRPO/PPO with KL regularization. GRPO/PPO accept
     batched ``reward_funcs`` and optional ``reward_weights``. Configure adapters/dtype on the model before
     construction. ``prepared=True`` skips preprocessing for the low-level API.
@@ -85,10 +89,10 @@ class Trainer:
                     algorithm = "ppo"
                 elif isinstance(args, GRPOTrainingArgs):
                     algorithm = "grpo"
-            if task == "asr":
-                from mlx_vlm.trainer.asr.models import normalize_model
-
-                model = normalize_model(model)
+            if task in SPEECH_TASKS:
+                model = import_module(f".{task}.models", __package__).normalize_model(
+                    model
+                )
                 if algorithm not in (None, model.training_objective):
                     raise ValueError(
                         f"This model trains with {model.training_objective!r}, "

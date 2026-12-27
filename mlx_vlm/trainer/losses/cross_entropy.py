@@ -105,3 +105,42 @@ def cross_entropy(
         "token_accuracy": correct.astype(mx.float32) / denominator,
         "nll": loss,
     }
+
+
+def codebook_cross_entropy(
+    logits: mx.array | list[mx.array],
+    targets: mx.array,
+    *,
+    ignore_index: int = -100,
+) -> tuple[mx.array, dict[str, mx.array]]:
+    """Cross-entropy over targets [B, T] or frames of codebooks [B, T, K].
+
+    ``logits`` is [B, T, (K,) V], or a list with one [B, T, V_k] per codebook
+    when heads differ in size. Frame columns past the last head (such as a
+    text column) are inputs only. Every supervised codebook entry counts as
+    one token, so metrics match :func:`cross_entropy` on the flattened frames.
+    """
+    batch = targets.shape[0]
+    if isinstance(logits, mx.array):
+        if logits.ndim == 4:
+            targets = targets[..., : logits.shape[2]]
+        return cross_entropy(
+            logits.reshape(batch, -1, logits.shape[-1]),
+            targets.reshape(batch, -1),
+            ignore_index=ignore_index,
+        )
+    parts = [
+        cross_entropy(head, targets[..., index], ignore_index=ignore_index)
+        for index, head in enumerate(logits)
+    ]
+    weight = sum(values["weight"] for _, values in parts)
+    denominator = mx.maximum(weight.astype(mx.float32), 1.0)
+    loss = sum(value * values["weight"] for value, values in parts) / denominator
+    accuracy = sum(values["token_accuracy"] * values["weight"] for _, values in parts)
+    return loss, {
+        "weight": weight,
+        "num_tokens": weight,
+        "num_vision_tokens": mx.array(0, dtype=mx.int32),
+        "token_accuracy": accuracy / denominator,
+        "nll": loss,
+    }
