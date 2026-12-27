@@ -888,6 +888,61 @@ def test_deepseek_v41_cache_append_preserves_prefix_and_snapshots(dtype):
         assert restored.state[restored.n_layers + 1].shape == actual.shape
 
 
+@pytest.mark.parametrize("take", ["extract", "merge", "to_batch"])
+def test_deepseek_v41_cache_copies_share_memory_until_a_write(take):
+    length = 1 << 20
+    cache = DeepseekV41Cache(1)
+    cache.window[0] = mx.zeros((1, 8, 4))
+    cache.append_compressed(0, mx.ones((1, length, 4)))
+    cache.append_index_keys(0, mx.ones((1, length, 4)))
+    cache.advance(length)
+    mx.eval(cache.state)
+    before = mx.get_active_memory()
+    copied = {
+        "extract": lambda: cache.extract(0),
+        "merge": lambda: DeepseekV41Cache.merge([cache]).rows[0],
+        "to_batch": lambda: cache.to_batch([0]).rows[0],
+    }[take]()
+    mx.eval(copied.state)
+    assert mx.get_active_memory() - before < cache.compress[0].nbytes // 8
+
+    # Decoding writes the ring in place and grows the stores, on either side.
+    for step, (writer, reader) in enumerate(((copied, cache), (cache, copied))):
+        expected = [np.array(value) for value in reader.state]
+        writer.window[0][:, step] = 7
+        writer.append_compressed(0, mx.full((1, 1, 4), 2.0))
+        writer.append_index_keys(0, mx.full((1, 1, 4), 3.0))
+        mx.eval(writer.state)
+        assert writer.window[0][0, step, 0].item() == 7
+        assert writer.compress[0].shape[1] == length + 1
+        for value, reference in zip(reader.state, expected, strict=True):
+            np.testing.assert_array_equal(np.array(value), reference)
+
+
+def test_deepseek_v41_cache_keeps_no_handoff_between_forwards():
+    model = tiny_language_model("deepseek_v41")
+    cache, older = model.make_cache(), model.make_cache()
+    for entry in (cache, older):
+        model(mx.array([[1, 2, 3, 4, 5, 6, 7]]), cache=entry)
+    names = DeepseekV41Cache.HANDOFF
+    assert all(getattr(cache[0], name) is None for name in names)
+
+    # Prefixes stored by earlier versions carry one. It is replaced before it is read.
+    state = older[0].state
+    state[-len(names) :] = [
+        mx.zeros((1, 7, 32)),
+        mx.zeros((1, 7, 7), dtype=mx.bool_),
+        mx.zeros((1, 7, 32)),
+        mx.zeros((1, 7, 4), dtype=mx.int32),
+    ]
+    older[0].state = state
+    assert older[0].candidates is not None
+    for token in ([[8]], [[9]], [[10, 11]]):
+        actual = model(mx.array(token), cache=older).logits
+        expected = model(mx.array(token), cache=cache).logits
+        assert mx.array_equal(actual, expected).item()
+
+
 @pytest.mark.parametrize("family", ["shared", "qwen"])
 @pytest.mark.parametrize("use_kernel", [False, True])
 @pytest.mark.parametrize("parts", [(4,), (1, 1, 1, 1), (1, 3), (2, 2)])
