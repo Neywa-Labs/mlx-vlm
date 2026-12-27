@@ -3554,6 +3554,8 @@ def test_bundled_qwen_mtp_kind_and_standalone_loading(tmp_path, type_key, model_
         ("ling", "bailing_hybrid"),
         ("glm", "glm5_next"),
         ("glm", "glm5_next_text"),
+        ("glm_loop", "glm_loop"),
+        ("glm_loop", "glm_loop_text"),
         ("deepseek", "deepseek_v4"),
         ("hy_v4", "hy_v4"),
         ("glm_moe_dsa", "glm_moe_dsa"),
@@ -3605,7 +3607,7 @@ def test_load_registered_native_drafter(
                 for expert, tensor in enumerate(value):
                     weights[key.replace(".switch_mlp.", f".experts.{expert}.")] = tensor
                 continue
-        elif family == "glm":
+        elif family in ("glm", "glm_loop"):
             key = key.removeprefix("mtp_block.")
             key = key.replace("shared_head_norm.", "shared_head.norm.")
             key = f"model.language_model.layers.{text['num_hidden_layers']}.{key}"

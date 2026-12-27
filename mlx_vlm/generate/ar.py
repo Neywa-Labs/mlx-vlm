@@ -371,6 +371,7 @@ def generate_step(
 
     # Speculative decoding setup
     last_outputs = None
+    draft_prompt = None
     speculative_prefill = SpeculativePrefill(draft_kind, draft_model)
     speculative_prefill_capture_kwargs = {}
     if draft_model is not None:
@@ -560,6 +561,9 @@ def generate_step(
                     pbar.update(n_to_process)
 
             if not checkpoint_only:
+                if getattr(draft_model, "requires_full_prompt_hidden", False):
+                    # MTP pairs the shifted prompt with each chunk's hidden states.
+                    draft_prompt = input_ids
                 input_ids = input_ids[:, -1:]
 
         if padding_mask is not None:
@@ -575,7 +579,7 @@ def generate_step(
             model,
             draft_model,
             prompt_cache,
-            input_ids,
+            input_ids if draft_prompt is None else draft_prompt,
             y,
             logprobs,
             last_outputs,
