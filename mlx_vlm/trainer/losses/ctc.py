@@ -25,6 +25,13 @@ def ctc_loss(
     if logits.ndim != 3 or targets.ndim != 2 or logits.shape[0] != targets.shape[0]:
         raise ValueError("Expected logits [batch, time, vocab] and targets [batch, S].")
     batch, time, _ = logits.shape
+    if batch == 0 or time == 0:
+        zero = mx.array(0, dtype=mx.int32)
+        return mx.array(0.0, dtype=mx.float32), {
+            "weight": zero,
+            "num_tokens": zero,
+            "num_frames": zero,
+        }
     valid = targets != ignore_index
     target_lengths = valid.sum(axis=1)
 
@@ -48,6 +55,8 @@ def ctc_loss(
     )
     floor = mx.full((batch, 2), _NEG)
     alpha = mx.where(mx.arange(states)[None, :] < 2, emissions[:, 0], _NEG)
+    if input_lengths is not None:
+        alpha = mx.where((input_lengths > 0)[:, None], alpha, _NEG)
     for step in range(1, time):
         shifted = mx.concatenate([floor, alpha], axis=1)
         paths = [alpha, shifted[:, 1:-1], mx.where(skip, shifted[:, :-2], _NEG)]
@@ -69,7 +78,7 @@ def ctc_loss(
     weight = mx.where(feasible, mx.maximum(target_lengths, 1), 0).sum()
     loss = mx.where(feasible, nll, 0).sum() / mx.maximum(weight, 1)
     frames = (
-        batch * time if input_lengths is None else mx.minimum(input_lengths, time).sum()
+        batch * time if input_lengths is None else mx.clip(input_lengths, 0, time).sum()
     )
     return loss, {
         "weight": weight,

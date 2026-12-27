@@ -100,6 +100,55 @@ def test_empty_ctc_transcript_supervises_blank_frames(targets):
     assert metrics["weight"].item() == 1 and metrics["num_tokens"].item() == 0
 
 
+def test_ctc_loss_skips_zero_input_length_without_frame_zero_gradient():
+    logits = mx.random.normal((2, 3, 4), key=mx.random.key(3))
+    log_probs = np.array(nn.log_softmax(logits, axis=-1))
+    targets = mx.array([[1], [2]])
+    lengths = mx.array([0, 3])
+
+    (loss, metrics), grad = mx.value_and_grad(lambda x: ctc_loss(x, targets, lengths))(
+        logits
+    )
+
+    assert metrics["weight"].item() == 1
+    assert metrics["num_tokens"].item() == 1
+    assert metrics["num_frames"].item() == 3
+    assert loss.item() == pytest.approx(
+        brute_force_ctc(log_probs[1], [2], blank=0), rel=1e-5
+    )
+    assert mx.all(grad[0] == 0).item()
+    assert mx.isfinite(grad).all().item()
+
+
+def test_ctc_loss_zero_input_length_empty_transcript_has_zero_loss_and_grad():
+    logits = mx.random.normal((1, 3, 4), key=mx.random.key(4))
+    targets = mx.array([[-100]])
+    lengths = mx.array([0])
+
+    (loss, metrics), grad = mx.value_and_grad(lambda x: ctc_loss(x, targets, lengths))(
+        logits
+    )
+
+    assert loss.item() == 0.0
+    assert metrics["weight"].item() == 0
+    assert metrics["num_tokens"].item() == 0
+    assert metrics["num_frames"].item() == 0
+    assert mx.all(grad == 0).item()
+
+
+def test_ctc_loss_zero_time_dimension():
+    logits = mx.zeros((2, 0, 4))
+    targets = mx.array([[1], [-100]])
+
+    (loss, metrics), grad = mx.value_and_grad(lambda x: ctc_loss(x, targets))(logits)
+
+    assert loss.item() == 0.0
+    assert metrics["weight"].item() == 0
+    assert metrics["num_tokens"].item() == 0
+    assert metrics["num_frames"].item() == 0
+    assert grad.shape == (2, 0, 4)
+
+
 # Trainer and CLI, with models that define the interface themselves
 
 SEEN = []  # (audio, language) pairs a model was asked to prepare
