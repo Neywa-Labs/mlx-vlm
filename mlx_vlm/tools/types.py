@@ -2,8 +2,18 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
+
+
+def format_tool_call(name, arguments, index):
+    return {
+        "type": "function",
+        "index": index,
+        "id": str(uuid.uuid4()),
+        "function": {"name": name, "arguments": arguments},
+    }
 
 
 class ToolCallParseError(ValueError):
@@ -25,6 +35,8 @@ class ParseResult:
     calls: List[Dict[str, Any]]
     remaining_text: str
     errors: List[str] = field(default_factory=list)
+
+    reasoning: str = ""
 
     def raise_if_failed(self, finish_reason=None):
         """Keep usable calls and distinguish truncation from failed generation."""

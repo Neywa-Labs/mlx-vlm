@@ -19,6 +19,7 @@ from ..tools import (
     _prepare_chat_tool_choice,
     load_tool_module,
 )
+from ..tools.parsers import minicpm5
 from ..utils import prepare_inputs
 from .generation import (
     GenerationMetrics,
@@ -645,6 +646,8 @@ async def anthropic_messages_endpoint(http_request: Request):
                         gen_args.thinking_start_token,
                         gen_args.thinking_end_token,
                         prompt=formatted_prompt,
+                        tool_module=tool_module,
+                        tools=tools,
                     )
 
                 thinking_state = make_thinking_state()
@@ -652,7 +655,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                     tool_module.tool_call_start if tool_module and tools else None
                 )
                 tc_end = tool_module.tool_call_end if tool_module and tools else None
-                tool_call_state = ToolCallStreamState(tc_start, tc_end)
+                tool_call_state = ToolCallStreamState.for_parser(tool_module, tools)
                 stop_state = StopSequenceStreamState(request.stop_sequences)
                 message_started = False
 
@@ -715,7 +718,11 @@ async def anthropic_messages_endpoint(http_request: Request):
                     )
 
                 def tool_output_before_stop():
-                    if stop_state.matched is None or not tc_start:
+                    if (
+                        stop_state.matched is None
+                        or not tc_start
+                        or tool_module is minicpm5
+                    ):
                         return full_output
                     call_start = full_output.find(tc_start)
                     while call_start >= 0:
@@ -829,7 +836,7 @@ async def anthropic_messages_endpoint(http_request: Request):
                         )
                         delta_content = stop_state.feed(delta_content)
 
-                        if delta_reasoning is not None and gen_args.enable_thinking:
+                        if delta_reasoning and gen_args.enable_thinking:
                             yield open_block("thinking")
                             yield _sse_event(
                                 "content_block_delta",
@@ -914,7 +921,13 @@ async def anthropic_messages_endpoint(http_request: Request):
                     parsed_tool_calls = None
                     if tool_module is not None and tools:
                         tc = parse_tools(
-                            tool_output_before_stop(), finish_reason=finish_reason
+                            tool_output_before_stop(),
+                            finish_reason=finish_reason,
+                            content_limit=(
+                                len(text_output)
+                                if stop_state.matched is not None
+                                else None
+                            ),
                         )
                         if tc.calls:
                             parsed_tool_calls = tc.calls
@@ -1130,7 +1143,10 @@ async def anthropic_messages_endpoint(http_request: Request):
             parsed_tool_calls = None
             if tool_module is not None and tools:
                 tc = parse_tools(full_text, finish_reason=finish_reason)
-                if tc.calls:
+                if tool_module is minicpm5:
+                    reasoning, content = tc.reasoning or None, tc.remaining_text
+                    parsed_tool_calls = tc.calls or None
+                elif tc.calls:
                     parsed_tool_calls = tc.calls
                     # Structured templates already removed tool/routing regions
                     # from the content parsed above. Otherwise use the delimiter
@@ -1154,6 +1170,10 @@ async def anthropic_messages_endpoint(http_request: Request):
             content, stop_sequence = _apply_stop_sequences(
                 content, request.stop_sequences
             )
+            if tool_module is minicpm5 and parsed_tool_calls and stop_sequence:
+                parsed_tool_calls = parse_tools(
+                    full_text, finish_reason=finish_reason, content_limit=len(content)
+                ).calls
             content_blocks = _anthropic_content_from_generation(
                 reasoning,
                 content,

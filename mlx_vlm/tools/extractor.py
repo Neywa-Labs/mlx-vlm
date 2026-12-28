@@ -9,10 +9,10 @@ calls.
 import json
 import logging
 import re
-import uuid
 
 from .base import ToolParser
-from .types import ParseResult
+from .parsers import minicpm5
+from .types import ParseResult, format_tool_call
 
 logger = logging.getLogger("mlx_vlm.server")
 
@@ -21,6 +21,13 @@ def process_tool_calls(
     model_output: str, tool_module: ToolParser, tools
 ) -> ParseResult:
     """Parse tool calls from model output using the given tool parser module."""
+    if tool_module is minicpm5:
+        delta = minicpm5.MiniCPM5Stream(tools).feed(model_output, last=True)
+        remaining = (
+            delta.content.strip() if tools is None and delta.calls else delta.content
+        )
+        return ParseResult(delta.calls, remaining)
+
     called_tools = []
     errors = []
     remaining = model_output
@@ -56,19 +63,15 @@ def process_tool_calls(
                     try:
                         args = tool_call["arguments"]
                         called_tools.append(
-                            {
-                                "type": "function",
-                                "index": len(called_tools),
-                                "id": str(uuid.uuid4()),
-                                "function": {
-                                    "name": tool_call["name"].strip(),
-                                    "arguments": (
-                                        args
-                                        if isinstance(args, str)
-                                        else json.dumps(args, ensure_ascii=False)
-                                    ),
-                                },
-                            },
+                            format_tool_call(
+                                tool_call["name"].strip(),
+                                (
+                                    args
+                                    if isinstance(args, str)
+                                    else json.dumps(args, ensure_ascii=False)
+                                ),
+                                len(called_tools),
+                            )
                         )
                     except Exception as exc:
                         logger.warning("Invalid tool call %r: %s", tool_call, exc)
