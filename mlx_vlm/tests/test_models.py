@@ -9736,6 +9736,50 @@ def test_qwen3_5_direct_padding_matches_unpadded(image, mask_key):
         assert mx.allclose(actual[:, 2:], expected, atol=1e-5)
 
 
+def test_qwen3_5_compiled_direct_padding():
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.eval()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    forward = mx.compile(lambda tokens, mask: model(tokens, mask=mask).logits)
+
+    for left in (0, 2, 0):
+        mask = (mx.arange(ids.shape[1])[None, :] >= left).astype(mx.int32)
+        actual = forward(ids, mask)[:, left:]
+        expected = model(ids[:, left:]).logits
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("objective", ["sft", "grpo"])
+def test_qwen3_5_compiled_training_mask(objective):
+    from mlx_vlm.trainer.vlm.cross_entropy.runtime import vlm_sft_loss
+    from mlx_vlm.trainer.vlm.grpo.loss import completion_logps
+
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.train()
+    model.vision_tower.freeze()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    batch = dict(input_ids=ids, attention_mask=mx.ones_like(ids))
+
+    def loss(m, b):
+        if objective == "sft":
+            return vlm_sft_loss(m, b)[0]
+        return -completion_logps(m, b, 2).mean()
+
+    grad = nn.value_and_grad(model, loss)
+    step = mx.compile(
+        lambda b: grad(model, b), inputs=[model.state], outputs=[model.state]
+    )
+    value, grads = step(batch)
+    mx.eval(value, grads)
+    np.testing.assert_allclose(value, loss(model, batch), atol=1e-5)
+    leaves = tree_flatten(grads)
+    assert leaves and all(mx.all(mx.isfinite(g)) for _, g in leaves)
+
+
 def test_qwen3_5_rotary_applies_yarn_from_rope_parameters():
     from mlx_vlm.models.qwen3_5.language import Qwen3_5RotaryEmbedding
 

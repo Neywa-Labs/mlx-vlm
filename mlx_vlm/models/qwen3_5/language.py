@@ -1444,9 +1444,8 @@ class Qwen3_5Model(nn.Module):
             and cache[self.ssm_idx] is None
             and mask is not None
             and mask.shape == h.shape[:2]
-            and not mx.all(mask).item()
         ):
-            # Without a batch cache, neither layer type knows which tokens are padding.
+            # Runtime masks must stay in the graph during compiled training.
             ssm_mask = mask.astype(mx.bool_)
             fa_mask = ssm_mask[:, None, None, :]
             if h.shape[1] > 1:
