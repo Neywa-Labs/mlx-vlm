@@ -125,6 +125,7 @@ MODEL_CONFIG = {
     "unlimited-ocr": MessageFormat.SINGLE_IMAGE_TOKEN,
     "phi4-siglip": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "hunyuan_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "hy_v4_flash": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "youtu_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling_mm_model": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -410,6 +411,7 @@ class MessageFormatter:
             "nemotronh_nano_omni_reasoning_v3",
             "lfm3_vl",
             "lfm3_omni",
+            "hy_v4_flash",
         ] and kwargs.get("video"):
             return self._format_video_message(
                 prompt,

@@ -7,7 +7,7 @@ from typing import Any, List, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-from mlx.utils import tree_reduce
+from mlx.utils import tree_flatten
 
 from .. import _generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
@@ -285,6 +285,23 @@ def maybe_quantize_kv_cache(
         prompt_cache[index] = quantize_uniform(layer_cache)
 
 
+def _resident_model_bytes(model: nn.Module) -> int:
+    """Return resident array bytes, excluding disk-offloaded embedding tables."""
+    offloaded_ids = set()
+    named_modules = getattr(model, "named_modules", None)
+    if callable(named_modules):
+        for _, module in named_modules():
+            if getattr(module, "_offloaded_parameters", False):
+                for _, value in tree_flatten(module):
+                    if isinstance(value, mx.array):
+                        offloaded_ids.add(id(value))
+    return sum(
+        value.nbytes
+        for _, value in tree_flatten(model)
+        if isinstance(value, mx.array) and id(value) not in offloaded_ids
+    )
+
+
 @contextlib.contextmanager
 def wired_limit(model: nn.Module, streams: Optional[List[mx.Stream]] = None):
     """Temporarily set the wired memory limit for generation."""
@@ -292,9 +309,7 @@ def wired_limit(model: nn.Module, streams: Optional[List[mx.Stream]] = None):
         yield
         return
 
-    model_bytes = tree_reduce(
-        lambda acc, x: acc + x.nbytes if isinstance(x, mx.array) else acc, model, 0
-    )
+    model_bytes = _resident_model_bytes(model)
     max_rec_size = mx.device_info()["max_recommended_working_set_size"]
     if model_bytes > 0.9 * max_rec_size:
         model_mb = model_bytes // 2**20
