@@ -633,6 +633,14 @@ class AttentionResidual(nn.Module):
         self.normalize_values = config.attn_res_normalize_values
 
     def __call__(self, blocks, partial):
+        if not self.training:
+            from .kernels import attention_residual
+
+            out = attention_residual(
+                [*blocks, partial], self.query, self.normalize_values
+            )
+            if out is not None:
+                return out
         return _attention_residual(
             mx.stack([*blocks, partial], axis=-2), self.query, self.normalize_values
         )
@@ -650,6 +658,19 @@ class MessageController(nn.Module):
         self.eps = config.rms_norm_eps
 
     def __call__(self, x, message):
+        if not self.training:
+            from .kernels import message_controller
+
+            out = message_controller(
+                x,
+                message,
+                self.down_weight,
+                self.forget_weight,
+                self.gain_weight,
+                self.eps,
+            )
+            if out is not None:
+                return out
         pair = mx.concatenate(
             [mx.fast.rms_norm(v, None, self.eps) for v in (x, message)], axis=-1
         )
@@ -806,8 +827,13 @@ class TextModel(nn.Module):
             messages = None
             if bank is not None and index < self.loop.core_end:
                 query = self.message_queries[index - self.loop.core_start]
-                scores = (query @ bank.swapaxes(-1, -2)) * x.shape[-1] ** -0.5
-                messages = mx.softmax(scores, axis=-1) @ bank
+                if not self.training:
+                    from .kernels import message_query_attention
+
+                    messages = message_query_attention(bank, query)
+                if messages is None:
+                    scores = (query @ bank.swapaxes(-1, -2)) * x.shape[-1] ** -0.5
+                    messages = mx.softmax(scores, axis=-1) @ bank
             # DSpark taps the partial block entering the layer, not its output.
             if visit in requested:
                 captures[visit] = x
