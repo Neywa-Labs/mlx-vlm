@@ -829,6 +829,34 @@ def _prefix_cache_trim_amount(kv_cache: List[Any], prefix_len: int) -> Optional[
 from .ar import generate_step
 
 
+class _HarmonyWrapperFilter:
+    """Drop Harmony channel framing from the text fed to the detokenizer.
+
+    ``<|start|>role<|channel|>name<|message|>`` headers and ``<|end|>`` carry no
+    answer text, so ``skip()`` is True for them. Tokens keep flowing to the
+    stop and thinking checks; only the visible text is affected.
+    """
+
+    def __init__(self, tokenizer):
+        ids = [
+            tokenizer.convert_tokens_to_ids(t)
+            for t in ("<|start|>", "<|channel|>", "<|message|>", "<|end|>")
+        ]
+        self._openers = {ids[0], ids[1]}
+        self._message = ids[2]
+        self._end = ids[3]
+        self._in_header = False
+
+    def skip(self, token: int) -> bool:
+        if token in self._openers:
+            self._in_header = True
+            return True
+        if token == self._message:
+            self._in_header = False
+            return True
+        return token == self._end or self._in_header
+
+
 @on_generation_stream
 def stream_generate(
     model: nn.Module,
@@ -1110,6 +1138,11 @@ def stream_generate(
 
     with wired_limit(model, [generation_stream]):
         detokenizer = make_streaming_detokenizer(processor)
+        harmony_filter = (
+            _HarmonyWrapperFilter(tokenizer)
+            if getattr(model, "strip_harmony_wrapper", False) is True
+            else None
+        )
         thinking_criteria = getattr(tokenizer, "thinking_budget_criteria", None)
         exact_checkpoint_len = None
         exact_checkpoint_lengths = []
@@ -1164,11 +1197,17 @@ def stream_generate(
                 finish_reason = "stop"
                 break
 
-            detokenizer.add_token(token, skip_special_token_ids=skip_special_token_ids)
+            if harmony_filter is not None and harmony_filter.skip(token):
+                segment = ""
+            else:
+                detokenizer.add_token(
+                    token, skip_special_token_ids=skip_special_token_ids
+                )
+                segment = detokenizer.last_segment
 
             # Yield the last segment if streaming
             yield GenerationResult(
-                text=detokenizer.last_segment,
+                text=segment,
                 token=token,
                 logprobs=logprobs,
                 prompt_tokens=total_prompt_tokens,
