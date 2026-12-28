@@ -182,16 +182,16 @@ def parse_tool_call(text: str, tools: list | None = None):
             param_match = re.search(r"^([^>]+)>(.*)", match, re.DOTALL)
             if param_match:
                 param_name = _extract_name(param_match.group(1))
-                param_value = param_match.group(2).strip()
-                if param_value.startswith("\n"):
-                    param_value = param_value[1:]
-                if param_value.endswith("\n"):
-                    param_value = param_value[:-1]
+                # The chat template writes string values verbatim, so whitespace
+                # around them (indentation, trailing newlines) is part of the value.
+                raw_value = param_match.group(2)
+                param_value = raw_value.strip()
 
                 param_type = _get_param_types_from_config(param_name, param_config)
 
-                param_dict[param_name] = _convert_param_value_with_types(
-                    param_value, param_type
+                converted = _convert_param_value_with_types(param_value, param_type)
+                param_dict[param_name] = (
+                    raw_value if converted is param_value else converted
                 )
 
         calls.append(dict(name=function_name, arguments=param_dict))

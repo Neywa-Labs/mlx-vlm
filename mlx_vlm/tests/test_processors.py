@@ -4035,6 +4035,36 @@ def test_minimax_m2_preserves_string_on_numeric_overflow(value):
     assert json.loads(result.calls[0]["function"]["arguments"]) == {"radius": value}
 
 
+@pytest.mark.parametrize("declared", [True, False], ids=["declared", "undeclared"])
+@pytest.mark.parametrize("name", ["longcat", "minimax_m2", "minimax_m3"])
+def test_string_arguments_keep_surrounding_whitespace(name, declared):
+    text = {
+        "longcat": "<longcat_tool_call>get_weather\n"
+        "<longcat_arg_key>content</longcat_arg_key>\n"
+        "<longcat_arg_value>    return x\n</longcat_arg_value>\n"
+        "<longcat_arg_key>days</longcat_arg_key>\n"
+        "<longcat_arg_value>\n3\n</longcat_arg_value>\n</longcat_tool_call>",
+        "minimax_m2": '<minimax:tool_call>\n<invoke name="get_weather">\n'
+        '<parameter name="content">    return x\n</parameter>\n'
+        '<parameter name="days">\n3\n</parameter>\n</invoke>\n</minimax:tool_call>',
+        "minimax_m3": "]<]minimax[>[<tool_call>\n"
+        ']<]minimax[>[<invoke name="get_weather">'
+        "]<]minimax[>[<content>    return x\n]<]minimax[>[</content>"
+        "]<]minimax[>[<days>\n3\n]<]minimax[>[</days>"
+        "]<]minimax[>[</invoke>\n]<]minimax[>[</tool_call>",
+    }[name]
+    fields = {"content": "string"} if declared else {}
+    tools = _weather_tools(days="integer", **fields)
+
+    result = process_tool_calls(text, load_tool_module(name), tools)
+
+    assert len(result.calls) == 1
+    assert json.loads(result.calls[0]["function"]["arguments"]) == {
+        "content": "    return x\n",
+        "days": 3,
+    }
+
+
 @pytest.mark.parametrize("name", PARSER_NAMES)
 def test_parser_selection(name):
     # Specific formats must outrank the generic JSON fallback.
