@@ -168,6 +168,18 @@ def _decode_quantized_linears_fused(linears, x: mx.array):
             offset += linear.weight.shape[0]
             split_indices.append(offset)
         mx.eval(weights, scales, biases)
+        # Point each projection at row views of the fused buffers so the
+        # weights are held once; prefill and verify still call them directly.
+        bounds = [0, *split_indices, weights.shape[0]]
+        for linear, lo, hi in zip(linears, bounds, bounds[1:]):
+            linear.weight = weights[lo:hi]
+            linear.scales = scales[lo:hi]
+            linear.biases = biases[lo:hi]
+        mx.eval([(linear.weight, linear.scales, linear.biases) for linear in linears])
+        cache_key = tuple(
+            (id(linear.weight), id(linear.scales), id(linear.biases))
+            for linear in linears
+        )
         cached = (cache_key, weights, scales, biases, split_indices)
         first._fused_decode_linears = cached
 
