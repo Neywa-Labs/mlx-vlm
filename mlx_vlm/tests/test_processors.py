@@ -3752,6 +3752,38 @@ def test_apply_chat_template_maps_enable_thinking_for_thinking_mode_templates(
 class TestModelSpecificPromptContracts:
     """Guard model-specific multimodal message formats from regressions."""
 
+    @pytest.mark.parametrize("model_type", ["lfm2_vl", "lfm2-vl"])
+    @pytest.mark.parametrize(
+        "system,num_images,expected",
+        [
+            ("Be brief.", 0, "system:Be brief.\nuser:Hi"),
+            (
+                [{"type": "text", "text": "Be brief."}],
+                1,
+                "system:Be brief.\nuser:<image>Hi",
+            ),
+        ],
+    )
+    def test_lfm2_vl_renders_system_text_and_user_parts(
+        self, model_type, system, num_images, expected
+    ):
+        tokenizer = fast_tokenizer(
+            chat_template=(
+                "{{ 'system:' + messages[0].content + '\\nuser:' }}"
+                "{% for part in messages[1].content %}"
+                "{{ '<image>' if part.type == 'image' else part.text }}"
+                "{% endfor %}"
+            )
+        )
+        messages = [
+            {"role": "system", "content": system},
+            {"role": "user", "content": "Hi"},
+        ]
+        rendered = apply_chat_template(
+            tokenizer, {"model_type": model_type}, messages, num_images=num_images
+        )
+        assert rendered == expected
+
     @pytest.mark.parametrize("num_images", [0, 1])
     @pytest.mark.parametrize("entry_point", ["chat_ui", "apply_chat_template"])
     def test_dots_ocr_renders_history_verbatim(self, entry_point, num_images):
