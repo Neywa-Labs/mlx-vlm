@@ -19,6 +19,10 @@ class QSAExecutionPlan(str, Enum):
     DENSE_UNSUPPORTED = "dense_unsupported"
 
 
+# On short prefixes the extra address arithmetic can outweigh the KV copy.
+_STRIDED_DECODE_MIN_TOKENS = 16_384
+
+
 _QSA_SPARSE_ATTENTION_SOURCE = r"""
     uint row_idx = threadgroup_position_in_grid.y;
     uint simd_gid = simdgroup_index_in_threadgroup;
@@ -47,6 +51,21 @@ _QSA_SPARSE_ATTENTION_SOURCE = r"""
     const device T* qptr =
         queries + ((batch_head_idx * Q_LEN + query_idx) * D_SIZE) +
         int(simd_lid) * qk_per_thread;
+    // A sliced cache can have a larger head pitch than key_length * D_SIZE.
+    // K and V need not have the same layout. Keep the packed path constant
+    // folded for prefill and short decode.
+    const int64_t packed_head =
+        int64_t(batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length * D_SIZE;
+    const int64_t k_row = STRIDED_KV ? keys_strides[2] : D_SIZE;
+    const int64_t v_row = STRIDED_KV ? values_strides[2] : D_SIZE;
+    const int64_t k_elem = STRIDED_KV ? keys_strides[3] : 1;
+    const int64_t v_elem = STRIDED_KV ? values_strides[3] : 1;
+    const device T* kbase = keys + (STRIDED_KV
+        ? batch_idx * keys_strides[0] + kv_head_idx * keys_strides[1]
+        : packed_head) + int(simd_lid) * qk_per_thread * k_elem;
+    const device T* vbase = values + (STRIDED_KV
+        ? batch_idx * values_strides[0] + kv_head_idx * values_strides[1]
+        : packed_head) + int(simd_lid) * v_per_thread * v_elem;
     device T* optr =
         out + ((batch_head_idx * Q_LEN + query_idx) * D_SIZE) +
         int(simd_gid) * v_per_thread;
@@ -76,13 +95,10 @@ _QSA_SPARSE_ATTENTION_SOURCE = r"""
 
         U score = -3.4028234663852886e38f;
         if (valid) {
-            const device T* kptr =
-                keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
-                         key_pos) * D_SIZE) +
-                int(simd_lid) * qk_per_thread;
+            const device T* kptr = kbase + key_pos * k_row;
             score = 0;
             for (int j = 0; j < qk_per_thread; ++j) {
-                score += q[j] * static_cast<U>(kptr[j]);
+                score += q[j] * static_cast<U>(kptr[j * k_elem]);
             }
             score = simd_sum(score);
         }
@@ -94,12 +110,9 @@ _QSA_SPARSE_ATTENTION_SOURCE = r"""
         sum_exp_score = sum_exp_score * factor + exp_score;
 
         if (valid) {
-            const device T* vptr =
-                values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
-                           key_pos) * D_SIZE) +
-                int(simd_lid) * v_per_thread;
+            const device T* vptr = vbase + key_pos * v_row;
             for (int j = 0; j < v_per_thread; ++j) {
-                o[j] = o[j] * factor + exp_score * static_cast<U>(vptr[j]);
+                o[j] = o[j] * factor + exp_score * static_cast<U>(vptr[j * v_elem]);
             }
         } else {
             for (int j = 0; j < v_per_thread; ++j) {
@@ -115,13 +128,10 @@ _QSA_SPARSE_ATTENTION_SOURCE = r"""
     int tail_end = min(query_end, key_length);
     for (int tail_pos = tail_start + int(simd_gid); tail_pos < tail_end;
          tail_pos += BN) {
-        const device T* kptr =
-            keys + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
-                     tail_pos) * D_SIZE) +
-            int(simd_lid) * qk_per_thread;
+        const device T* kptr = kbase + tail_pos * k_row;
         U score = 0;
         for (int j = 0; j < qk_per_thread; ++j) {
-            score += q[j] * static_cast<U>(kptr[j]);
+            score += q[j] * static_cast<U>(kptr[j * k_elem]);
         }
         score = simd_sum(score);
 
@@ -131,12 +141,9 @@ _QSA_SPARSE_ATTENTION_SOURCE = r"""
         max_score = new_max;
         sum_exp_score = sum_exp_score * factor + exp_score;
 
-        const device T* vptr =
-            values + (((batch_idx * NUM_KV_HEADS + kv_head_idx) * key_length +
-                       tail_pos) * D_SIZE) +
-            int(simd_lid) * v_per_thread;
+        const device T* vptr = vbase + tail_pos * v_row;
         for (int j = 0; j < v_per_thread; ++j) {
-            o[j] = o[j] * factor + exp_score * static_cast<U>(vptr[j]);
+            o[j] = o[j] * factor + exp_score * static_cast<U>(vptr[j * v_elem]);
         }
     }
 
@@ -176,13 +183,14 @@ def _qsa_sparse_attention_kernel(
     topk_blocks: int,
     q_heads: int,
     kv_heads: int,
+    strided_kv: bool,
 ):
     dtype_name = {mx.bfloat16: "bf16", mx.float16: "fp16"}.get(dtype, "unk")
     return mx.fast.metal_kernel(
         name=(
             "qwen4_exp_qsa_sparse_attention_"
             f"{dtype_name}_d{d_size}_s{selected_length}_b{block_size}_"
-            f"k{topk_blocks}_qh{q_heads}_kh{kv_heads}"
+            f"k{topk_blocks}_qh{q_heads}_kh{kv_heads}_strided{int(strided_kv)}"
         ),
         input_names=[
             "queries",
@@ -196,6 +204,7 @@ def _qsa_sparse_attention_kernel(
         output_names=["out"],
         header="#include <metal_simdgroup>\nusing namespace metal;\n",
         source=_QSA_SPARSE_ATTENTION_SOURCE,
+        ensure_row_contiguous=not strided_kv,
     )
 
 
@@ -303,8 +312,10 @@ def qsa_sparse_attention(
     selected_length = topk_blocks * block_size
 
     queries = mx.contiguous(queries)
-    keys = mx.contiguous(keys)
-    values = mx.contiguous(values)
+    strided_kv = query_length == 1 and key_length >= _STRIDED_DECODE_MIN_TOKENS
+    if not strided_kv:
+        keys = mx.contiguous(keys)
+        values = mx.contiguous(values)
     block_indices = mx.contiguous(mx.sort(block_indices.astype(mx.int32), axis=-1))
     query_ends = mx.contiguous(query_ends.astype(mx.int32))
     scale_array, key_length_array = _qsa_sparse_attention_scalars(
@@ -318,6 +329,7 @@ def qsa_sparse_attention(
         int(topk_blocks),
         int(q_heads),
         int(kv_heads),
+        strided_kv,
     )
     return kernel(
         inputs=[
@@ -331,6 +343,7 @@ def qsa_sparse_attention(
         ],
         template=[
             ("T", queries.dtype),
+            ("STRIDED_KV", strided_kv),
             ("D_SIZE", int(d_size)),
             ("Q_LEN", int(query_length)),
             ("NUM_Q_HEADS", int(q_heads)),
