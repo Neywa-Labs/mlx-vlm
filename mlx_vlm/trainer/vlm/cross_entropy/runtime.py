@@ -104,6 +104,15 @@ def _forward_vlm(model, input_ids, attention_mask, batch, **kwargs):
         key: value for key, value in batch.items() if key not in _TEXT_FIELDS
     }
     pixel_values = model_inputs.pop("pixel_values", None)
+    if pixel_values is not None and (
+        (hasattr(model, "vision_tower") and model.vision_tower is None)
+        or (_model_type(model) or "").endswith("_text")
+    ):
+        raise ValueError(
+            f"Model {_model_type(model) or type(model).__name__!r} has no vision "
+            "tower and cannot consume `pixel_values`. Use a multimodal checkpoint "
+            "converted with `mlx_vlm.convert` for vision training."
+        )
     if not model_uses_padding_mask(model):
         attention_mask = None
     model_inputs.update(kwargs)

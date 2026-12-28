@@ -100,6 +100,26 @@ class VLMBatchingTest(unittest.TestCase):
         self.assertIsNone(model.inputs[2])
         self.assertEqual(set(model.inputs[3]), {"image_grid_thw"})
 
+    def test_forward_rejects_pixel_values_on_text_only_or_visionless_checkpoint(self):
+        batch = {
+            "input_ids": mx.array([[1, 2]]),
+            "attention_mask": mx.ones((1, 2), dtype=mx.int32),
+            "pixel_values": mx.ones((2, 4)),
+        }
+        text_only = SimpleNamespace(config={"model_type": "qwen3_5_moe_text"})
+        with self.assertRaisesRegex(ValueError, "no vision tower"):
+            forward_vlm_logits(
+                text_only, batch["input_ids"], batch["attention_mask"], batch
+            )
+
+        stripped_vision = SimpleNamespace(
+            config={"model_type": "qwen3_5_moe"}, vision_tower=None
+        )
+        with self.assertRaisesRegex(ValueError, "no vision tower"):
+            forward_vlm_logits(
+                stripped_vision, batch["input_ids"], batch["attention_mask"], batch
+            )
+
 
 class DPOReferenceTest(unittest.TestCase):
     def test_task_rejects_different_reference_configs_before_training(self):

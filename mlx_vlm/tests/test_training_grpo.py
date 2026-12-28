@@ -460,16 +460,65 @@ def test_notebook_runs_training_evaluation_and_saving(tmp_path):
     assert (tmp_path / "adapter_config.json").is_file()
 
 
+@pytest.mark.parametrize("moe", [False, True])
 @pytest.mark.parametrize("vision", [False, True])
 @pytest.mark.parametrize("tied", [False, True])
-def test_qwen35_chunked_projection_matches_dense_scores_and_gradients(vision, tied):
+def test_qwen35_chunked_projection_matches_dense_scores_and_gradients(
+    moe, vision, tied
+):
+    import importlib
+
     from mlx_vlm.tests.test_models import _qwen_patch_model
     from mlx_vlm.trainer import prepare_model_for_training
     from mlx_vlm.trainer.losses.cross_entropy import token_cross_entropy
     from mlx_vlm.trainer.vlm.cross_entropy.runtime import forward_vlm_logits
     from mlx_vlm.trainer.vlm.grpo.trainer import _cache_frozen_vision
 
-    model, _ = _qwen_patch_model()
+    if moe:
+        qwen_moe = importlib.import_module("mlx_vlm.models.qwen3_5_moe")
+        text_config = qwen_moe.TextConfig(
+            model_type="qwen3_5_moe_text",
+            hidden_size=32,
+            linear_num_value_heads=4,
+            linear_num_key_heads=2,
+            linear_key_head_dim=8,
+            linear_value_head_dim=8,
+            linear_conv_kernel_dim=4,
+            num_hidden_layers=2,
+            num_attention_heads=2,
+            num_experts=4,
+            num_experts_per_tok=2,
+            shared_expert_intermediate_size=32,
+            moe_intermediate_size=32,
+            rms_norm_eps=1e-6,
+            vocab_size=64,
+            num_key_value_heads=1,
+            max_position_embeddings=128,
+            full_attention_interval=2,
+            head_dim=16,
+        )
+        vision_config = qwen_moe.VisionConfig(
+            model_type="qwen3_5_moe",
+            depth=1,
+            hidden_size=8,
+            intermediate_size=16,
+            out_hidden_size=32,
+            num_heads=1,
+            in_channels=3,
+            patch_size=4,
+            temporal_patch_size=2,
+            spatial_merge_size=1,
+            num_position_embeddings=4,
+        )
+        model = qwen_moe.Model(
+            qwen_moe.ModelConfig(
+                text_config=text_config,
+                vision_config=vision_config,
+                model_type="qwen3_5_moe",
+            )
+        )
+    else:
+        model, _ = _qwen_patch_model()
     model.config.image_token_index = model.config.image_token_id = 7
     model.config.video_token_index = model.config.video_token_id = 8
     model.config.vision_start_token_id = 5
