@@ -508,6 +508,10 @@ def render_prompt(template, *args, **kwargs):
         state.previous = {"content": len(content), "reasoning": len(reasoning)}
         state.remaining = dict(state.previous)
         state.delivered = dict(state.previous)
+        if not reasoning:
+            # Some templates (Gemma 4) open an empty thought channel in the
+            # generation prompt that a past turn does not render; keep it.
+            return base
         return rendered[:boundary]
     return template(*args, **kwargs)
 
