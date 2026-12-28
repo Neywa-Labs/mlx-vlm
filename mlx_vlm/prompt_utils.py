@@ -246,9 +246,12 @@ def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
     return " ".join(part["text"] for part in parts).strip()
 
 
-def _dots_ocr_role_text(model_type: str, role: str, content: Any) -> Union[str, None]:
-    # The dots.ocr template concatenates these roles directly into the prompt.
-    if model_type.lower() == "dots_ocr" and role in ("system", "assistant"):
+def _template_role_text(model_type: str, role: str, content: Any) -> Union[str, None]:
+    # These templates concatenate role content directly into the prompt.
+    model_type = model_type.lower()
+    if (model_type == "dots_ocr" and role in ("system", "assistant")) or (
+        model_type in ("lfm2_vl", "lfm2-vl") and role == "system"
+    ):
         return extract_text_from_content(content, strip=False)
     return None
 
@@ -287,7 +290,7 @@ def _normalize_tool_message(message: Dict[str, Any]) -> Dict[str, Any]:
 
 def _format_tool_message(message: Dict[str, Any], model_type: str) -> Dict[str, Any]:
     normalized = _normalize_tool_message(message)
-    text = _dots_ocr_role_text(
+    text = _template_role_text(
         model_type, normalized.get("role", "user"), normalized.get("content")
     )
     if text is not None:
@@ -357,7 +360,7 @@ class MessageFormatter:
     ) -> Union[str, Dict[str, Any]]:
         """Format a message based on the model type."""
 
-        text = _dots_ocr_role_text(self.model_name, role, prompt)
+        text = _template_role_text(self.model_name, role, prompt)
         if text is not None:
             return {"role": role, "content": text}
 
