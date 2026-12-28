@@ -6767,11 +6767,12 @@ def test_qwen3_omni_rope_delta_ignores_batch_padding():
     assert rope_deltas.tolist() == [[0], [0]]
 
 
-def test_qwen3_omni_explicit_mask_is_trimmed_to_cached_keys():
+@pytest.mark.parametrize("name", ["qwen3_omni_moe", "qwen3_vl_moe"])
+def test_qwen3_moe_explicit_mask_is_trimmed_to_cached_keys(name):
     # Regression for #2731: the mask was cut to ``offset + L + 1`` columns,
     # one more than the cached keys, so a wider explicit mask failed to
     # broadcast, and a forward without cache or position ids crashed.
-    case = next(c for c in DATA["rotating_cache"] if c["module"] == "qwen3_omni_moe")
+    case = next(c for c in DATA["rotating_cache"] if c["module"] == name)
     mx.random.seed(31)
     model, config = rotating_language_model(case)
     model.eval()
