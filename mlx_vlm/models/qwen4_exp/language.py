@@ -1618,6 +1618,7 @@ class Qwen4ExpModel(nn.Module):
         position_ids: Optional[mx.array] = None,
         capture_layer_ids=None,
         hidden_sink=None,
+        pending_left_padding: bool = False,
         **kwargs,
     ):
         del kwargs
@@ -1631,10 +1632,15 @@ class Qwen4ExpModel(nn.Module):
         # are batch-shape sensitive. Build every batched prefill cache through
         # singleton-equivalent rows, then merge the caches for batched decode.
         # This covers equal-length and ragged batches with one invariant path.
+        # Prompt chunks with pending left padding take it too, even with one
+        # row or one token, so padding never reaches the n-gram history or
+        # recurrent state.
         fa_cache = cache[self.fa_idx]
         if (
-            hidden_states.shape[0] > 1
-            and hidden_states.shape[1] > 1
+            (
+                (hidden_states.shape[0] > 1 and hidden_states.shape[1] > 1)
+                or pending_left_padding
+            )
             and hidden_sink is None
             and fa_cache is not None
             and hasattr(fa_cache, "extract")
