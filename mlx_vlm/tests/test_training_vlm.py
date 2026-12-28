@@ -75,6 +75,26 @@ class VLMBatchingTest(unittest.TestCase):
                     image_token_id=9,
                 )
 
+    def test_image_placeholders_must_survive_the_causal_shift(self):
+        row = {
+            "input_ids": mx.array([1, 2, 9, 9, 3, 4]),
+            "pixel_values": mx.ones((2, 4)),
+        }
+        # The last retained token is a target only. Both features need input slots.
+        with self.assertRaisesRegex(ValueError, "image placeholders"):
+            collate_vlm_batch([row], max_seq_length=4, image_token_id=9)
+        batch = collate_vlm_batch([row], max_seq_length=5, image_token_id=9)
+        self.assertEqual(batch["input_ids"][:, :-1].tolist(), [[1, 2, 9, 9]])
+
+        # A row ending in an image token is safe only if padding follows it.
+        row["input_ids"] = mx.array([1, 2, 9, 9])
+        with self.assertRaisesRegex(ValueError, "image placeholders"):
+            collate_vlm_batch(
+                [row], max_seq_length=8, pad_to_multiple=4, image_token_id=9
+            )
+        batch = collate_vlm_batch([row], max_seq_length=8, image_token_id=9)
+        self.assertEqual(batch["input_ids"][:, :4].tolist(), [[1, 2, 9, 9]])
+
     def test_forward_keeps_media_kwargs_and_gemma_mask_handling(self):
         class Model:
             config = {"model_type": "gemma4_unified"}
