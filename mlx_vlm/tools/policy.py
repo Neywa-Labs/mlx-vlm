@@ -29,21 +29,32 @@ def _with_tool_choice_instruction(messages, instruction: str):
     if messages and messages[0].get("role") == "system":
         content = messages[0].get("content") or ""
         messages[0]["content"] = f"{content}\n\n{instruction}".strip()
-    user_instruction_added = False
     for message in reversed(messages):
+        if message.get("role") != "user":
+            continue
         content = message.get("content")
-        if message.get("role") == "user" and isinstance(content, list):
-            # A turn with media is a list; it can be the newest one too.
-            message["content"] = [*content, {"type": "text", "text": instruction}]
-            user_instruction_added = True
-            break
-        if message.get("role") == "user" and isinstance(content, str):
+        if isinstance(content, str):
             message["content"] = f"{content}\n\n{instruction}".strip()
-            user_instruction_added = True
-            break
-    if not user_instruction_added and not (
-        messages and messages[0].get("role") == "system"
-    ):
+        elif isinstance(content, list):
+            # Templates can move media and trim adjacent text parts before joining
+            # them. Keep the separator inside the last text part, even before media.
+            parts = list(content)
+            for i in range(len(parts) - 1, -1, -1):
+                part = parts[i]
+                if isinstance(part, dict) and part.get("type") in (
+                    "text",
+                    "input_text",
+                ):
+                    text = part.get("text") or part.get("content", "")
+                    parts[i] = {**part, "text": f"{text}\n\n{instruction}".strip()}
+                    break
+            else:
+                parts.append({"type": "text", "text": instruction})
+            message["content"] = parts
+        else:
+            continue
+        return messages
+    if not messages or messages[0].get("role") != "system":
         messages.insert(0, {"role": "system", "content": instruction})
     return messages
 

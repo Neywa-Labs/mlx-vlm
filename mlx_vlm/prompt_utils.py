@@ -217,7 +217,7 @@ def _get_role_content(item: Any) -> Union[tuple[str, Any], None]:
 
 
 _VIDEO_PARTS = ("video", "video_url", "input_video")
-_AUDIO_PARTS = ("audio", "input_audio")
+_AUDIO_PARTS = ("audio", "input_audio", "audio_url")
 
 
 def _content_media_count(content: Any, media_types: tuple[str, ...]) -> int:
@@ -1186,7 +1186,7 @@ def apply_chat_template(
                     explicit_image_counts[i] = _content_media_count(
                         content, ("image", "image_url", "input_image")
                     )
-                if role == "user":
+                if role == "user" and isinstance(content, list):
                     explicit_video_counts[i] = _content_media_count(
                         content, _VIDEO_PARTS
                     )
@@ -1202,10 +1202,6 @@ def apply_chat_template(
             return allocated
 
         image_counts = _allocate_media_counts(explicit_image_counts, num_images)
-        for i, count in enumerate(explicit_audio_counts):
-            # A marker without its sound must not add a placeholder.
-            known = sum(explicit_audio_counts[:i])
-            explicit_audio_counts[i] = min(count, num_audios - known)
         audio_counts = _allocate_media_counts(explicit_audio_counts, num_audios)
         videos = kwargs.get("video") or []
         videos = list(videos) if isinstance(videos, (list, tuple)) else [videos]
@@ -1214,11 +1210,20 @@ def apply_chat_template(
         if videos and isinstance(fps, list) and len(fps) != len(videos):
             raise ValueError(f"Got {len(fps)} fps values for {len(videos)} videos.")
 
+        image_offset = audio_offset = video_offset = 0
         for i, p in enumerate(prompt):
-            message_kwargs = {**kwargs, "audio_offset": sum(audio_counts[:i])}
+            # A marker without a matching audio payload must not add a placeholder.
+            audio_count = min(audio_counts[i], num_audios - audio_offset)
+            message_kwargs = {
+                **kwargs,
+                "image_offset": image_offset,
+                "audio_offset": audio_offset,
+            }
+            image_offset += image_counts[i]
+            audio_offset += audio_count
             if videos:
-                first = sum(video_counts[:i])
-                own = slice(first, first + video_counts[i])
+                own = slice(video_offset, video_offset + video_counts[i])
+                video_offset += video_counts[i]
                 message_kwargs["video"] = videos[own] or None
                 if isinstance(fps, list):
                     message_kwargs["fps"] = fps[own]
@@ -1228,10 +1233,9 @@ def apply_chat_template(
                         model_type,
                         p,
                         skip_image_token=image_counts[i] == 0,
-                        skip_audio_token=audio_counts[i] == 0,
+                        skip_audio_token=audio_count == 0,
                         num_images=image_counts[i],
-                        num_audios=audio_counts[i],
-                        image_offset=sum(image_counts[:i]),
+                        num_audios=audio_count,
                         **message_kwargs,
                     )
                 )
@@ -1251,11 +1255,10 @@ def apply_chat_template(
                         role,
                         skip_image_token=image_counts[i] == 0
                         or role in ["system", "assistant"],
-                        skip_audio_token=audio_counts[i] == 0
+                        skip_audio_token=audio_count == 0
                         or role in ["system", "assistant"],
                         num_images=image_counts[i],
-                        num_audios=audio_counts[i],
-                        image_offset=sum(image_counts[:i]),
+                        num_audios=audio_count,
                         **message_kwargs,
                     )
                     if isinstance(p, dict) and isinstance(message, dict):

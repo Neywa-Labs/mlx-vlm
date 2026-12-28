@@ -3607,6 +3607,12 @@ class TestChatMediaTurns:
             "<|audio_2|>hi",
         ]
 
+    def test_audio_url_and_input_audio_stay_on_their_own_turns(self):
+        audio_url = {"type": "audio_url", "audio_url": {"url": "a.wav"}}
+        turns = [audio_url, self.TEXT], "ok", [self.VOICE, self.TEXT], "ok", "more"
+        rendered = self._render("gemma4", *turns, num_audios=2)
+        assert [i for i, content in enumerate(rendered) if "audio" in content] == [1, 3]
+
     def test_a_marker_without_its_sound_or_clip_adds_nothing(self):
         turns = (
             [self.VOICE, self.VOICE, self.CLIP, self.TEXT],
@@ -3661,6 +3667,54 @@ class TestChatMediaTurns:
             {"type": "text", "text": "Call it."},
         ]
         assert messages[1]["content"] == [{"type": "video"}]
+
+    @pytest.mark.parametrize(
+        "model_type,trailing",
+        [
+            ("qwen3_5", None),
+            ("gemma4", None),
+            ("qwen3_5", "video"),
+            ("gemma4", "audio"),
+        ],
+    )
+    def test_forced_tool_instruction_is_separate_from_user_text(
+        self, model_type, trailing
+    ):
+        content = [{"type": "image"}, {"type": "text", "text": "Look up SKU red39z"}]
+        if trailing:
+            content.append({"type": trailing})
+        messages = [{"role": "user", "content": content}]
+        original = deepcopy(messages)
+        forced = _with_tool_choice_instruction(messages, "Call it.")
+        prompt = apply_chat_template(
+            None,
+            {"model_type": model_type},
+            forced,
+            num_images=1,
+            num_audios=int(trailing == "audio"),
+            video="clip.mp4" if trailing == "video" else None,
+        )
+        assert "red39z\n\nCall it." in prompt
+        assert prompt.count("<image>") == 1
+        if trailing:
+            assert prompt.count(f"<{trailing}>") == 1
+        assert messages == original
+
+    def test_frame_rates_follow_each_video_across_turns(self):
+        messages = self._messages(
+            "qwen3_5",
+            [self.CLIP, self.SECOND_CLIP, self.TEXT],
+            "ok",
+            "another",
+            video=["a.mp4", "b.mp4", "c.mp4"],
+            fps=[1, 3, 7],
+        )
+        assert [
+            (i, part["video"], part["fps"])
+            for i, message in enumerate(messages)
+            for part in message["content"]
+            if part["type"] == "video"
+        ] == [(1, "a.mp4", 1), (1, "b.mp4", 3), (3, "c.mp4", 7)]
 
     def test_frame_rates_must_match_the_videos(self):
         with pytest.raises(ValueError, match="2 fps values for 1 videos"):
