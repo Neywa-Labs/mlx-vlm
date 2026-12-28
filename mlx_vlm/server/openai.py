@@ -312,12 +312,13 @@ def _chat_usage_chunk(
     metrics: GenerationMetrics,
     prompt_tokens: int,
     output_tokens: int,
+    completion_tokens: int,
 ) -> ChatStreamChunk:
     return ChatStreamChunk(
         id=request_id,
         created=int(time.time()),
         model=model,
-        usage=UsageStats.from_metrics(metrics, prompt_tokens, output_tokens),
+        usage=UsageStats.from_metrics(metrics, prompt_tokens, completion_tokens),
         choices=[],
         timings=GenerationTimings.from_metrics(metrics, prompt_tokens, output_tokens),
     )
@@ -2335,6 +2336,7 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
                     # Use ResponseGenerator if available, otherwise fall back to stream_generate
                     if runtime.response_generator is not None:
+                        backend = "continuous_batching"
                         # generate() does blocking Queue.get — run off event loop
                         generate_kwargs = {"args": gen_args}
                         if videos:
@@ -2520,16 +2522,9 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 metrics.rate,
                             )
                             yield f"data: {chunk_data.model_dump_json()}\n\n"
-                        if emit_usage:
-                            chunk_data = _chat_usage_chunk(
-                                request_id,
-                                request.model,
-                                metrics,
-                                ctx.prompt_tokens,
-                                output_tokens,
-                            )
-                            yield f"data: {chunk_data.model_dump_json()}\n\n"
+                        stream_prompt_tokens = ctx.prompt_tokens
                     else:
+                        backend = "generate"
                         # Fallback to stream_generate
                         token_iterator = continuation.stream_generation(
                             stream_generate,
@@ -2675,15 +2670,6 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 metrics.rate,
                             )
                         yield f"data: {chunk_data.model_dump_json()}\n\n"
-                        if emit_usage:
-                            chunk_data = _chat_usage_chunk(
-                                request_id,
-                                request.model,
-                                metrics,
-                                stream_prompt_tokens,
-                                output_tokens,
-                            )
-                            yield f"data: {chunk_data.model_dump_json()}\n\n"
 
                     metrics_text = full_output or output_text
                     completion_tokens = max(
@@ -2695,20 +2681,23 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                             gen_args.thinking_end_token,
                         ),
                     )
+                    if emit_usage:
+                        chunk_data = _chat_usage_chunk(
+                            request_id,
+                            request.model,
+                            metrics,
+                            stream_prompt_tokens,
+                            output_tokens,
+                            completion_tokens,
+                        )
+                        yield f"data: {chunk_data.model_dump_json()}\n\n"
+
                     envelope = _build_metrics_envelope(
                         endpoint="/chat/completions",
                         model=request.model,
                         stream=True,
-                        backend=(
-                            "continuous_batching"
-                            if runtime.response_generator is not None
-                            else "generate"
-                        ),
-                        prompt_tokens=(
-                            ctx.prompt_tokens
-                            if runtime.response_generator is not None
-                            else stream_prompt_tokens
-                        ),
+                        backend=backend,
+                        prompt_tokens=stream_prompt_tokens,
                         completion_tokens=completion_tokens,
                         generated_tokens=output_tokens,
                         request_elapsed_s=time.perf_counter() - request_start,

@@ -3874,6 +3874,45 @@ def test_generation_metrics_record_speculative_stats():
     _assert_fields(vars(metrics), **expected)
 
 
+@pytest.mark.parametrize("continuous", [False, True])
+@pytest.mark.parametrize(
+    "parts, expected",
+    [
+        (["<think>", "x", "</think>", "y"], 2),
+        (["a", "b", "c", "d"], 4),
+    ],
+)
+def test_chat_stream_usage_matches_non_streaming(client, continuous, parts, expected):
+    def request(stream):
+        tokens = [
+            _token(text, finish_reason="length" if i == len(parts) else None)
+            for i, text in enumerate(parts, 1)
+        ]
+        chunks = [
+            _result(t.text, generation_tokens=i, finish_reason=t.finish_reason)
+            for i, t in enumerate(tokens, 1)
+        ]
+        with _endpoint(
+            result=_result(
+                "".join(parts), generation_tokens=len(parts), finish_reason="length"
+            ),
+            chunks=chunks,
+            generator=_streaming(tokens, prompt_tokens=8) if continuous else None,
+        ):
+            options = {"stream_options": {"include_usage": True}} if stream else {}
+            response = _post(client, stream=stream, **options)
+        assert response.status_code == 200, response.text
+        return _chat_events(response, "length")[1] if stream else response.json()
+
+    ordinary = request(False)
+    streamed = request(True)
+    assert streamed["usage"] == ordinary["usage"]
+    assert streamed["usage"]["completion_tokens"] == expected
+    assert streamed["usage"]["total_tokens"] == 8 + expected
+    for result in (ordinary, streamed):
+        assert result["timings"]["predicted_n"] == len(parts)
+
+
 def test_chat_completions_streaming_emits_timings_on_finish(client):
     tokens = [
         _token(text, i, finish, prompt_tps=20.0, cached_tokens=2)
