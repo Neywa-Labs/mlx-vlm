@@ -1439,8 +1439,21 @@ class Qwen3_5Model(nn.Module):
                         )
                 return mx.concatenate(row_outputs, axis=0)
 
-        fa_mask = _create_qwen3_5_attention_mask(h, cache[self.fa_idx])
-        ssm_mask = _create_qwen3_5_ssm_mask(h, cache[self.ssm_idx])
+        if (
+            fa_cache is None
+            and cache[self.ssm_idx] is None
+            and mask is not None
+            and mask.shape == h.shape[:2]
+            and not mx.all(mask).item()
+        ):
+            # Without a batch cache, neither layer type knows which tokens are padding.
+            ssm_mask = mask.astype(mx.bool_)
+            fa_mask = ssm_mask[:, None, None, :]
+            if h.shape[1] > 1:
+                fa_mask = fa_mask & create_attention_mask(h, return_array=True)
+        else:
+            fa_mask = _create_qwen3_5_attention_mask(h, fa_cache)
+            ssm_mask = _create_qwen3_5_ssm_mask(h, cache[self.ssm_idx])
         decode_left_padding = (
             getattr(cache[self.fa_idx], "_qwen3_5_decode_left_padding", None)
             if isinstance(fa_mask, str) and fa_mask == "left_padded_decode"
@@ -1905,6 +1918,7 @@ class LanguageModel(nn.Module):
         out = self.model(
             inputs,
             cache=cache,
+            mask=mask,
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             capture_layer_ids=capture_layer_ids,

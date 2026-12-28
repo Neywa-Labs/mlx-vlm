@@ -199,8 +199,13 @@ class Model(nn.Module):
         **kwargs,
     ):
 
+        if mask is None:
+            mask = kwargs.pop("attention_mask", None)
+        token_mask = (
+            mask if mask is not None and mask.shape == input_ids.shape else None
+        )
         input_embeddings_features = self.get_input_embeddings(
-            input_ids, pixel_values, **kwargs
+            input_ids, pixel_values, mask=token_mask, **kwargs
         )
 
         kwargs.update(

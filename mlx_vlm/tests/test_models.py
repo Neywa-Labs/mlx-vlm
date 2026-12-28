@@ -9712,6 +9712,30 @@ QWEN3_5_YARN_HF_INV_FREQ = [
 QWEN3_5_YARN_HF_ATTENTION_FACTOR = 1.0693147180559945
 
 
+@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize("mask_key", ["mask", "attention_mask"])
+def test_qwen3_5_direct_padding_matches_unpadded(image, mask_key):
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.eval()
+    ids = [1, 5, 4, 3, 2]
+    media = {}
+    if image:
+        ids = [1, 30, 29, 29, 29, 29, 31, 2]
+        media = dict(
+            pixel_values=mx.random.normal((16, 1176)),
+            image_grid_thw=mx.array([[1, 4, 4]]),
+        )
+
+    expected = model(mx.array([ids]), **media).logits
+    mask = mx.array([[0, 0] + [1] * len(ids)])
+    for pad in (0, 9, config.image_token_id):
+        padded = mx.array([[pad, pad] + ids])
+        actual = model(padded, **media, **{mask_key: mask}).logits
+        assert mx.allclose(actual[:, 2:], expected, atol=1e-5)
+
+
 def test_qwen3_5_rotary_applies_yarn_from_rope_parameters():
     from mlx_vlm.models.qwen3_5.language import Qwen3_5RotaryEmbedding
 
