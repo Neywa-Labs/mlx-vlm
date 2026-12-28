@@ -182,6 +182,13 @@ def _tensor_content_hash(t: Any) -> int:
     return int.from_bytes(h.digest()[:8], "little", signed=True)
 
 
+def is_array_payload(payload: Any) -> bool:
+    """Whether a payload is an array, or a nested list that holds only arrays."""
+    if isinstance(payload, (list, tuple)):
+        return bool(payload) and all(map(is_array_payload, payload))
+    return isinstance(payload, (mx.array, np.ndarray))
+
+
 def _hash_payload(payload: Any) -> Optional[int]:
     """Stable content hash of one non-token semantic input, or None to skip.
 
