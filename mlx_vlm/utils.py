@@ -31,7 +31,8 @@ from .load_progress import (
     evaluate_model,
 )
 from .models.base import BaseImageProcessor
-from .quant_utils import _quantization_for_module_path
+from .models.switch_layers import QuantizedSwitchLinear
+from .quant_utils import QUANTIZATION_MODE_DEFAULTS, _quantization_for_module_path
 from .quantization.checkpoint import (
     merge_quantization_configs,
     transform_quantized_weights,
@@ -696,6 +697,70 @@ python -m mlx_vlm.convert --hf-path <local_dir> --mlx-path <mlx_dir>
     )
 
 
+_PREQUANTIZED_MODULE_TYPES = (
+    QuantizedSwitchLinear,
+    nn.QuantizedLinear,
+    nn.QuantizedEmbedding,
+)
+
+
+def _reconfigure_prequantized_modules(
+    model: nn.Module,
+    quantization: dict,
+    weights: Optional[Dict[str, mx.array]],
+) -> None:
+    """Reconfigure modules constructed already-quantized (such as native MXFP4
+    MoE experts) when config['quantization'] supplies an explicit per-module
+    override with a different (group_size, bits, mode)."""
+    for path, module in model.named_modules():
+        if not isinstance(module, _PREQUANTIZED_MODULE_TYPES):
+            continue
+        per_module = _quantization_for_module_path(quantization, path, model)
+        if not per_module:
+            continue
+        mode = per_module.get("mode", "affine")
+        default_gs, default_bits = QUANTIZATION_MODE_DEFAULTS.get(mode, (64, 4))
+        group_size = per_module.get("group_size", default_gs)
+        bits = per_module.get("bits", default_bits)
+        if bits == 1:
+            continue
+        if (
+            module.group_size == group_size
+            and module.bits == bits
+            and module.mode == mode
+        ):
+            continue
+        if weights is not None and not _has_quantized_weights(path, weights):
+            continue
+        input_dims = module["scales"].shape[-1] * module.group_size
+        if input_dims % group_size != 0 or (input_dims * bits) % 32 != 0:
+            raise ValueError(
+                f"Cannot reconfigure {path} (input_dims={input_dims}) to "
+                f"group_size={group_size}, bits={bits}, mode={mode!r}"
+            )
+        leading = module["weight"].shape[:-1]
+        packed_k = (input_dims * bits) // 32
+        groups_k = input_dims // group_size
+        if weights is not None and f"{path}.scales" in weights:
+            scale_dtype = weights[f"{path}.scales"].dtype
+        elif mode in ("mxfp4", "mxfp8", "nvfp4"):
+            scale_dtype = mx.uint8
+        elif module.mode == "affine":
+            scale_dtype = module["scales"].dtype
+        else:
+            scale_dtype = mx.bfloat16
+        module.weight = mx.zeros((*leading, packed_k), dtype=mx.uint32)
+        module.scales = mx.zeros((*leading, groups_k), dtype=scale_dtype)
+        module.biases = (
+            mx.zeros((*leading, groups_k), dtype=scale_dtype)
+            if mode == "affine"
+            else None
+        )
+        module.group_size = group_size
+        module.bits = bits
+        module.mode = mode
+
+
 def load_model_weights(
     model: nn.Module,
     config: dict,
@@ -750,7 +815,9 @@ def load_model_weights(
             if module_quantization.get("bits", quantization["bits"]) == 1:
                 return False
             # Handle custom per-layer quantization, including aliases supplied
-            # by the model.
+            # by the model. Already-quantized modules are reconfigured below.
+            if isinstance(m, _PREQUANTIZED_MODULE_TYPES):
+                return False
             if per_module_quantization is not None:
                 return per_module_quantization
             return hasattr(m, "to_quantized") and _has_quantized_weights(p, weights)
@@ -762,6 +829,7 @@ def load_model_weights(
             mode=quantization.get("mode", "affine"),
             class_predicate=get_class_predicate,
         )
+        _reconfigure_prequantized_modules(quantized_model, quantization, weights)
 
     if kwargs.get("quantize_activations", False):
         if quantization is None:
