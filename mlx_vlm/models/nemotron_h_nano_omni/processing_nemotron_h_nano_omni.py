@@ -250,11 +250,8 @@ class NemotronHNanoOmniProcessor(ProcessorMixin):
                 raise ValueError(
                     "Nemotron video inputs must contain at least one frame."
                 )
-            self.image_processor._is_video_mode = True
-            try:
+            with self.image_processor.video_mode():
                 videos_inputs = self.video_processor(images=frames, **images_kwargs)
-            finally:
-                self.image_processor._is_video_mode = False
             video_num_patches = [sum(videos_inputs["num_patches"])]
             videos_inputs["pixel_values_videos"] = videos_inputs["pixel_values"]
             del videos_inputs["pixel_values"]
