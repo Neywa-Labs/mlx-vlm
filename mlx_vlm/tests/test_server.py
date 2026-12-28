@@ -72,6 +72,8 @@ from mlx_vlm.server.model_discovery import (
 from mlx_vlm.server.responses_state import (
     ToolCallStreamState,
     _response_items_to_chat,
+    _response_tool_registry,
+    _tool_call_to_response_item,
     strip_protocol_markers,
 )
 from mlx_vlm.server.runtime_config import RuntimeConfig
@@ -3284,6 +3286,35 @@ def test_responses_tool_arguments_are_normalized_without_mutating_input():
     }
     assert messages[0]["content"] == ""
     assert items == original
+
+
+def test_responses_namespace_tools_are_flattened():
+    tools = [
+        {"type": "function", "name": "exec_command", "parameters": {}},
+        {
+            "type": "namespace",
+            "name": "my_server",
+            "description": "Tools from an MCP server",
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "get_status",
+                    "description": "Report status",
+                    "parameters": {"type": "object", "properties": {}},
+                }
+            ],
+        },
+    ]
+    chat_tools, registry = _response_tool_registry(tools)
+    assert [tool["function"]["name"] for tool in chat_tools] == [
+        "exec_command",
+        "my_server__get_status",
+    ]
+    assert chat_tools[1]["function"]["description"] == "Report status"
+    call = {"function": {"name": "my_server__get_status", "arguments": "{}"}}
+    item = _tool_call_to_response_item(call, registry)
+    assert item["type"] == "function_call"
+    assert (item["name"], item["namespace"]) == ("get_status", "my_server")
 
 
 @pytest.mark.parametrize(
