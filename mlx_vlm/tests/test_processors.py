@@ -42,6 +42,7 @@ from mlx_vlm.prompt_utils import (
     get_chat_template,
 )
 from mlx_vlm.server.generation import GenerationArguments
+from mlx_vlm.server.request_normalization import _chat_message_to_prompt
 from mlx_vlm.tests.test_models import (
     regression_cases,
     regression_config,
@@ -70,6 +71,7 @@ from mlx_vlm.tools import (
     parsers,
     process_tool_calls,
 )
+from mlx_vlm.tools.policy import _with_tool_choice_instruction
 from mlx_vlm.utils import (
     StoppingCriteria,
     VideoMetadata,
@@ -3521,6 +3523,148 @@ class TestApplyChatTemplateIntegration:
             )
 
             assert result[0]["content"] == content
+
+
+class TestChatMediaTurns:
+    @staticmethod
+    def _parts(message):
+        content = message["content"]
+        if isinstance(content, str):
+            return content
+        return [part.get("video") or part["type"] for part in content]
+
+    CLIP = {"type": "video_url", "video_url": {"url": "a.mp4"}}
+    SECOND_CLIP = {"type": "input_video", "video_url": "b.mp4"}
+    VOICE = {"type": "input_audio", "input_audio": {"data": "x", "format": "wav"}}
+    TEXT = {"type": "text", "text": "hi"}
+
+    @staticmethod
+    def _messages(model_type, *contents, **media):
+        roles = ("user", "assistant")
+        messages = [{"role": "system", "content": "s"}] + [
+            {"role": roles[i % 2], "content": content}
+            for i, content in enumerate(contents)
+        ]
+        return apply_chat_template(
+            None, {"model_type": model_type}, messages, return_messages=True, **media
+        )
+
+    def _render(self, model_type, *contents, **media):
+        return [
+            self._parts(message)
+            for message in self._messages(model_type, *contents, **media)
+        ]
+
+    @pytest.mark.parametrize("model_type", ["qwen3_5", "qwen3_5_moe", "muse_glimmer"])
+    def test_a_clip_stays_on_the_turn_it_came_with(self, model_type):
+        """Every message got every clip, so a second turn had too many placeholders."""
+        turns = (
+            [self.CLIP, self.TEXT],
+            "red",
+            "more",
+            "ok",
+            [self.SECOND_CLIP, self.TEXT],
+        )
+        assert self._render(
+            model_type, *turns, video=["a.mp4", "b.mp4"], fps=[1, 2]
+        ) == [
+            ["text"],
+            ["a.mp4", "text"],
+            ["text"],
+            ["text"],
+            ["text"],
+            ["b.mp4", "text"],
+        ]
+
+    @pytest.mark.parametrize("family", ["qwen3_5", "qwen2_5_vl", "gemma4", "glm5_next"])
+    def test_side_channel_video_only_reaches_last_user_turn(self, family):
+        result = self._messages(
+            family, "Hi", "Hello!", "Describe this video.", video="clip.mp4"
+        )
+        video_turns = [
+            i
+            for i, message in enumerate(result)
+            if isinstance(message["content"], list)
+            and any(part.get("type") == "video" for part in message["content"])
+        ]
+        assert video_turns == [3]
+        assert self._parts(result[3]) == ["clip.mp4", "text"]
+        rendered = get_chat_template(None, result, add_generation_prompt=True)
+        assert rendered.count("<video>") == 1
+
+    def test_a_sound_stays_on_the_turn_it_came_with(self):
+        """It moved to the newest turn, and the cached chat could not be reused."""
+        turns = [self.VOICE, self.TEXT], "ok", "more", "ok", [self.VOICE, self.TEXT]
+        rendered = self._render("gemma4", *turns, num_audios=2)
+        assert [i for i, content in enumerate(rendered) if "audio" in content] == [1, 5]
+        # This format numbers its sounds across the chat.
+        assert self._render("phi4mm", *turns, num_audios=2) == [
+            "s",
+            "<|audio_1|>hi",
+            "ok",
+            "more",
+            "ok",
+            "<|audio_2|>hi",
+        ]
+
+    def test_a_marker_without_its_sound_or_clip_adds_nothing(self):
+        turns = (
+            [self.VOICE, self.VOICE, self.CLIP, self.TEXT],
+            "ok",
+            [self.VOICE, self.TEXT],
+        )
+        rendered = self._render("gemma4", *turns, num_audios=1)
+        assert rendered[1].count("audio") == 1
+        assert "audio" not in rendered[3]
+        assert self._render("gemma4", *turns)[1] == ["text"]
+
+    def test_the_server_keeps_the_turn_of_every_clip_and_sound(self):
+        """The endpoint takes the payloads out of the messages and leaves markers."""
+        unusable = {"type": "video_url", "video_url": {"url": ""}}
+        turns = [
+            [self.CLIP, self.TEXT],
+            [self.VOICE, self.TEXT],
+            [unusable, self.TEXT],
+            [self.SECOND_CLIP, self.TEXT],
+        ]
+        messages = [
+            _chat_message_to_prompt({"role": "user", "content": content})
+            for content in turns
+        ]
+        assert messages[2]["content"] == "hi"
+        rendered = apply_chat_template(
+            None,
+            {"model_type": "gemma4"},
+            messages,
+            return_messages=True,
+            num_audios=1,
+            video=["a.mp4", "b.mp4"],
+        )
+        assert [sorted(self._parts(message)) for message in rendered] == [
+            ["a.mp4", "text"],
+            ["audio", "text"],
+            ["text"],
+            ["b.mp4", "text"],
+        ]
+
+    def test_a_forced_tool_call_is_asked_for_on_the_newest_turn(self):
+        """With a clip that turn is a list, and the text went to an older turn."""
+        turns = [
+            {"role": "user", "content": "old"},
+            {"role": "user", "content": [self.CLIP]},
+        ]
+        messages = [_chat_message_to_prompt(turn) for turn in turns]
+        old, new = _with_tool_choice_instruction(messages, "Call it.")
+        assert old["content"] == "old"
+        assert new["content"] == [
+            {"type": "video"},
+            {"type": "text", "text": "Call it."},
+        ]
+        assert messages[1]["content"] == [{"type": "video"}]
+
+    def test_frame_rates_must_match_the_videos(self):
+        with pytest.raises(ValueError, match="2 fps values for 1 videos"):
+            self._render("qwen3_5", [self.CLIP, self.TEXT], video=["a.mp4"], fps=[1, 2])
 
 
 def test_apply_chat_template_uses_generic_text_model_fallback():
