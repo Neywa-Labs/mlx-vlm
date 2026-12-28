@@ -1110,16 +1110,9 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             isinstance(mask, str) and mask == "causal"
         )
         if isinstance(mask, str) and not standard_causal_mask:
-            # Qwen3.5 owns specialized string modes such as
-            # ``left_padded_decode``. The indexer state is already updated;
-            # delegate only the Q/K/V attention path to the parent.
-            return super().__call__(
-                x,
-                mask=mask,
-                cache=cache,
-                position_ids=position_ids,
-                position_embeddings=position_embeddings,
-            )
+            # ``left_padded_decode`` only marks left padding, which the QSA mask
+            # already excludes. The parent's dense path would drop the selection.
+            mask = self.indexer.build_mask(selection)
         sparse_candidate = selection.zero_padding and standard_causal_mask
         qsa_mask = None if sparse_candidate else self.indexer.build_mask(selection)
         if qsa_mask is not None:
@@ -1883,7 +1876,9 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         ):
             qsa_mask = attention.indexer.from_projected(projected, cache, position_ids)
             if qsa_mask is not None:
-                if mask is None or (isinstance(mask, str) and mask == "causal"):
+                # The QSA mask is causal and excludes left padding, so it replaces
+                # both the "causal" and the "left_padded_decode" markers.
+                if mask is None or isinstance(mask, str):
                     mask = qsa_mask
                 elif isinstance(mask, mx.array):
                     if mask.dtype == mx.bool_:
