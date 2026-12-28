@@ -5,7 +5,7 @@ import mlx.nn as nn
 
 from ..base import InputEmbeddingsFeatures, LanguageModelOutput
 from .config import ModelConfig
-from .language import LanguageModel
+from .language import LanguageModel, unfused_quantization_path
 from .vision import VisionModel
 
 
@@ -139,6 +139,13 @@ class Model(nn.Module):
 
         remapped = self.language_model.sanitize(remapped)
         return self.vision_tower.sanitize(remapped)
+
+    @staticmethod
+    def quantization_path_aliases(path):
+        unfused = unfused_quantization_path(path)
+        if unfused is None:
+            return ()
+        return (unfused, unfused.removeprefix("language_model."))
 
     @property
     def layers(self):

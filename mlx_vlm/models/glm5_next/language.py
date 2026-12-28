@@ -13,6 +13,22 @@ from ..sparse_attention import indexed_sparse_attention
 from ..switch_layers import EXPERT_WEIGHT_SUFFIXES, MoE, SwitchGLU, expand_expert_scales
 from .config import TextConfig
 
+# sanitize() fuses these projections; checkpoints record per-layer quantization
+# under the first unfused name.
+FUSED_PROJECTIONS = (
+    (".gate_up_proj", ".gate_proj"),
+    (".qkv_proj", ".q_proj"),
+    (".fbg_a_proj", ".f_a_proj"),
+    (".qkv_a_proj", ".q_a_proj"),
+)
+
+
+def unfused_quantization_path(path: str) -> Optional[str]:
+    for fused, part in FUSED_PROJECTIONS:
+        if path.endswith(fused):
+            return path[: -len(fused)] + part
+    return None
+
 
 @mx.compile
 def _limited_swiglu(gate: mx.array, up: mx.array, limit: float) -> mx.array:
