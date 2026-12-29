@@ -18,6 +18,7 @@ from typing import Any, Awaitable, Callable
 
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException
+from jinja2.exceptions import TemplateError
 
 from ..tools import _prepare_chat_tool_choice
 from ..utils import prepare_inputs
@@ -690,14 +691,21 @@ async def compact_response_context(
             )
         if tool_choice is not None:
             options["tool_choice"] = tool_choice
-        prompt = apply_chat_template(
-            processor,
-            config,
-            messages,
-            num_images=len(images),
-            tools=render_tools or None,
-            **options,
-        )
+        try:
+            prompt = apply_chat_template(
+                processor,
+                config,
+                messages,
+                num_images=len(images),
+                tools=render_tools or None,
+                **options,
+            )
+        except TemplateError as exc:
+            # A valid conversation can become unrenderable after inserting a handoff.
+            raise ContextBudgetError(
+                "The model's chat template rejected the compaction prompt. "
+                "Check message roles or shorten the conversation."
+            ) from exc
         # Some templates always pre-open reasoning, ignoring enable_thinking.
         # Close only a known, actually open suffix; never inject a foreign template.
         if generation_args is not args:
@@ -926,8 +934,12 @@ async def compact_response_context(
             text += "\n[Handoff reached its output limit; some details may be missing.]"
         return text, usage
 
+    async def count_summary(head):
+        # A handoff alone has no user turn. Compare folds as summary prompts.
+        return await count_prompt(*render_summary(head))
+
     async def fits(head):
-        return await count_prompt(*render_summary(head)) + retry_tokens <= limit
+        return await count_summary(head) + retry_tokens <= limit
 
     async def summarize_history(head, max_summary_tokens):
         nonlocal summary_tokens, retry_tokens
@@ -936,7 +948,7 @@ async def compact_response_context(
         if await fits(head):
             return await summarize(head)
         return await _summarize_bounded(
-            head, fits=fits, summarize=summarize, count=count
+            head, fits=fits, summarize=summarize, count=count_summary
         )
 
     # Bound overflowing tool exchanges before selecting the protected tail.
@@ -947,11 +959,19 @@ async def compact_response_context(
     bounded = []
     trimmed = False
     exchanges = zip(boundaries, boundaries[1:]) if before > available else ()
+    last_user = []
     for start, end in exchanges:
         exchange = conversation[start:end]
+        # Later tool groups share the preceding user turn. Include it only
+        # when measuring the group, never when rebuilding the conversation.
+        if exchange[0].get("role") == "user":
+            last_user = exchange[:1]
+            prefix = instructions
+        else:
+            prefix = instructions + last_user
 
         async def exchange_fits(candidate):
-            return await count(instructions + candidate) <= min(
+            return await count(prefix + candidate) <= min(
                 available, limit - retry_tokens
             )
 
