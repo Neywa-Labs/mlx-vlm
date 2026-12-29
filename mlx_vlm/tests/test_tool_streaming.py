@@ -392,6 +392,18 @@ def test_json_arrays_keep_valid_calls_around_junk(chunk_size, junk_index, junk):
     )
 
 
+def test_qwen_streams_unicode_parameter_names():
+    parameters = {"type": "object", "properties": {"城市": {"type": "string"}}}
+    tools = [{"function": {"name": "weather", "parameters": parameters}}]
+    text = (
+        "<tool_call><function=weather>"
+        "<parameter=城市>杭州</parameter></function></tool_call>"
+    )
+    _assert_streamed_calls(
+        "qwen3_coder", tools, text, 1, [("weather", {"城市": "杭州"})]
+    )
+
+
 @pytest.mark.parametrize(
     "value", ["null", "number", "", "\ntext\n", "\n\n", "</param", '"\\value']
 )
