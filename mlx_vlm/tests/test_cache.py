@@ -1900,6 +1900,16 @@ def test_prepare_left_padding_on_empty_only():
 
 
 class TestVisionFeatureCache:
+
+    def test_zero_capacity_disables_caching(self):
+        cache = VisionFeatureCache(max_size=0)
+        features = mx.ones((1, 10, 64))
+        cache.put("a.jpg", features)
+        cache.put("b.jpg", features)
+        assert len(cache) == 0
+        assert cache.get("a.jpg") is None
+        assert cache.get("b.jpg") is None
+
     def test_processed_key_preserves_gemma_patch_positions(self):
         from PIL import Image
 
