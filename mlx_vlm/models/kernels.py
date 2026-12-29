@@ -530,15 +530,18 @@ def grid_sample(x, grid):
         int channel_idx = elem % C;
         int base_idx = batch_idx + channel_idx;
 
-        T I_nw = x[base_idx + iy_nw * h_stride + ix_nw * w_stride];
-        T I_ne = x[base_idx + iy_ne * h_stride + ix_ne * w_stride];
-        T I_sw = x[base_idx + iy_sw * h_stride + ix_sw * w_stride];
-        T I_se = x[base_idx + iy_se * h_stride + ix_se * w_stride];
-
-        I_nw = iy_nw >= 0 && iy_nw <= H - 1 && ix_nw >= 0 && ix_nw <= W - 1 ? I_nw : 0;
-        I_ne = iy_ne >= 0 && iy_ne <= H - 1 && ix_ne >= 0 && ix_ne <= W - 1 ? I_ne : 0;
-        I_sw = iy_sw >= 0 && iy_sw <= H - 1 && ix_sw >= 0 && ix_sw <= W - 1 ? I_sw : 0;
-        I_se = iy_se >= 0 && iy_se <= H - 1 && ix_se >= 0 && ix_se <= W - 1 ? I_se : 0;
+        T I_nw = (iy_nw >= 0 && iy_nw < H && ix_nw >= 0 && ix_nw < W)
+            ? x[base_idx + iy_nw * h_stride + ix_nw * w_stride]
+            : static_cast<T>(0);
+        T I_ne = (iy_ne >= 0 && iy_ne < H && ix_ne >= 0 && ix_ne < W)
+            ? x[base_idx + iy_ne * h_stride + ix_ne * w_stride]
+            : static_cast<T>(0);
+        T I_sw = (iy_sw >= 0 && iy_sw < H && ix_sw >= 0 && ix_sw < W)
+            ? x[base_idx + iy_sw * h_stride + ix_sw * w_stride]
+            : static_cast<T>(0);
+        T I_se = (iy_se >= 0 && iy_se < H && ix_se >= 0 && ix_se < W)
+            ? x[base_idx + iy_se * h_stride + ix_se * w_stride]
+            : static_cast<T>(0);
 
         out[elem] = static_cast<T>(nw * I_nw + ne * I_ne + sw * I_sw + se * I_se);
     """
