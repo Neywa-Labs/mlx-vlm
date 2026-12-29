@@ -3460,6 +3460,56 @@ def test_qwen3_vl_sanitize_drops_lm_head_only_when_tied(tied):
     assert model.sanitize(dict(once)).keys() == once.keys()
 
 
+@pytest.fixture
+def qwen3_vl_moe_mixed_media():
+    case = model_case("TestGetInputEmbeddings.qwen3_vl_moe_input_embeddings")
+    module, config = regression_config(case)
+    model = module.Model(config)
+    model.eval()
+    vc = config.vision_config
+    width = vc.in_channels * vc.temporal_patch_size * vc.patch_size**2
+    media = dict(
+        pixel_values=mx.random.normal((4, width)),
+        image_grid_thw=mx.array([[1, 2, 2]]),
+        pixel_values_videos=mx.random.normal((8, width)),
+        video_grid_thw=mx.array([[2, 2, 2]]),
+    )
+    # Each temporal patch group gets its own vision block, followed by the image.
+    start, end = config.vision_start_token_id, config.vision_end_token_id
+    frame = [start, config.video_token_id, end]
+    image = [start, config.image_token_id, end]
+    ids = mx.array([frame + [1] + frame + [2] + image])
+    return model, ids, media
+
+
+def test_qwen3_vl_moe_mixed_media_cache(qwen3_vl_moe_mixed_media):
+    model, ids, media = qwen3_vl_moe_mixed_media
+    expected = model.get_input_embeddings(ids, **media)
+    # An image-only cache cannot supply the video's features or DeepStack rows.
+    partial = model.get_input_embeddings(
+        ids, cached_image_features=expected.inputs_embeds[0, 9:10], **media
+    )
+    np.testing.assert_allclose(partial.inputs_embeds, expected.inputs_embeds)
+    np.testing.assert_allclose(
+        mx.stack(partial.deepstack_visual_embeds),
+        mx.stack(expected.deepstack_visual_embeds),
+    )
+    combined = expected.inputs_embeds[0, [1, 5, 9]]
+    cached = model.get_input_embeddings(ids, cached_image_features=combined, **media)
+    np.testing.assert_allclose(cached.inputs_embeds, expected.inputs_embeds)
+    assert cached.deepstack_visual_embeds is None
+
+
+def test_qwen3_vl_moe_mixed_media_validates_each_modality(qwen3_vl_moe_mixed_media):
+    model, ids, media = qwen3_vl_moe_mixed_media
+    # The total number of visual tokens still matches.
+    ids[0, 5] = model.config.image_token_id
+    with pytest.raises(
+        ValueError, match="image tokens=2, features=1, video tokens=1, features=2"
+    ):
+        model.get_input_embeddings(ids, **media)
+
+
 @pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
 def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch, name):
     module = importlib.import_module("mlx_vlm.models." + name)

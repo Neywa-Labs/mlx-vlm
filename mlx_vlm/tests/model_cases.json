@@ -3451,8 +3451,7 @@
         "image_grid": [1, 4, 4],
         "video_grid": [2, 4, 4],
         "chunk_sizes": [3, 5, 7],
-        "batch_sizes": [1, 2],
-        "layouts": [["image"], ["video"]]
+        "batch_sizes": [1, 2]
       }
     },
     {

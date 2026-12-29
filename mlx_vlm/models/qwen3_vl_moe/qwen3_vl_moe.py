@@ -2,6 +2,7 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from ..base import InputEmbeddingsFeatures, masked_scatter
 from ..qwen3_vl import processing_qwen3_vl  # noqa: F401
@@ -23,8 +24,10 @@ class Model(nn.Module):
         pixel_values: Optional[mx.array] = None,
         **kwargs,
     ):
+        video_pixels = kwargs.get("pixel_values_videos")
+        mixed_media = pixel_values is not None and video_pixels is not None
         if pixel_values is None:
-            pixel_values = kwargs.get("pixel_values_videos", None)
+            pixel_values = video_pixels
 
         image_grid_thw = kwargs.get("image_grid_thw", None)
         video_grid_thw = kwargs.get("video_grid_thw", None)
@@ -50,16 +53,23 @@ class Model(nn.Module):
         inputs_embeds = self.language_model.model.embed_tokens(input_ids)
 
         cached = kwargs.get("cached_image_features", None)
+        if mixed_media and cached is not None:
+            # An image-only cache lacks the DeepStack rows needed to interleave
+            # both modalities. Keep accepting a full cache in prompt order.
+            image_count = int((input_ids == self.config.image_token_index).sum())
+            if cached.size == image_count * inputs_embeds.shape[-1]:
+                cached = None
         if cached is not None:
             hidden_states = cached
             deepstack_visual_embeds = None
         else:
-            # Get the ouptut hidden states from the vision model
-            hidden_states, deepstack_visual_embeds = self.vision_tower(
-                pixel_values, grid_thw
-            )
-
-        visual_pos_masks = None
+            features = self.vision_tower(pixel_values, grid_thw)
+            if mixed_media:
+                video_features = self.vision_tower(
+                    video_pixels.astype(dtype), video_grid_thw
+                )
+                features = self._merge_mixed_media(input_ids, features, video_features)
+            hidden_states, deepstack_visual_embeds = features
 
         # Insert special image tokens in the input_ids
         inputs_embeds, image_mask = self.merge_input_ids_with_image_features(
@@ -70,8 +80,7 @@ class Model(nn.Module):
             self.config.video_token_index,
         )
 
-        image_mask = image_mask[..., 0]
-        visual_pos_masks = image_mask
+        visual_pos_masks = image_mask[..., 0]
         if not self.training:
             mx.eval(deepstack_visual_embeds)
 
@@ -86,6 +95,35 @@ class Model(nn.Module):
             position_ids=position_ids,
             rope_deltas=rope_deltas,
         )
+
+    def _merge_mixed_media(self, input_ids, image_features, video_features):
+        """Put projected rows and each DeepStack layer in visual token order."""
+        images, image_layers = image_features
+        videos, video_layers = video_features
+        ids = np.asarray(input_ids)
+        image_positions = np.flatnonzero(ids == self.config.image_token_index)
+        video_positions = np.flatnonzero(ids == self.config.video_token_index)
+        if (
+            images.shape[0] != image_positions.size
+            or videos.shape[0] != video_positions.size
+        ):
+            raise ValueError(
+                "Visual features and tokens do not match: "
+                f"image tokens={image_positions.size}, features={images.shape[0]}, "
+                f"video tokens={video_positions.size}, features={videos.shape[0]}"
+            )
+
+        # Each tower call follows that modality's placeholders across the batch.
+        # Compute the permutation once and reuse it for every layer.
+        positions = np.concatenate([image_positions, video_positions])
+        order = mx.array(np.argsort(positions), mx.uint32)
+
+        def interleave(image, video):
+            return mx.concatenate([image, video])[order]
+
+        return interleave(images, videos), [
+            interleave(image, video) for image, video in zip(image_layers, video_layers)
+        ]
 
     @staticmethod
     def merge_input_ids_with_image_features(
