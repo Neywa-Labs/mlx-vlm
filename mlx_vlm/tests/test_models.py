@@ -9736,6 +9736,33 @@ def test_qwen3_5_direct_padding_matches_unpadded(image, mask_key):
         assert mx.allclose(actual[:, 2:], expected, atol=1e-5)
 
 
+def test_qwen3_5_mixed_padding_keeps_causal_attention(monkeypatch):
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.eval()
+    attention = arch.language.scaled_dot_product_attention
+    masks = []
+
+    def record(*args, **kwargs):
+        masks.append(kwargs["mask"])
+        return attention(*args, **kwargs)
+
+    monkeypatch.setattr(arch.language, "scaled_dot_product_attention", record)
+    ids = mx.array([[9, 9, 1, 5, 4], [1, 5, 4, 9, 9], [1, 9, 5, 9, 4]])
+    capture = dict(capture_layer_ids=[0], return_hidden=True)
+    out = model(ids, mask=ids != 9, **capture)
+    assert masks and all(isinstance(m, str) and m == "causal" for m in masks)
+
+    ref = model(mx.array([[1, 5, 4]]), **capture)
+    for row, cols in enumerate(([2, 3, 4], [0, 1, 2], [0, 2, 4])):
+        for actual, expected in zip(out.hidden_states, ref.hidden_states):
+            np.testing.assert_allclose(actual[row, cols], expected[0], atol=1e-5)
+    # A left padding slot must not expose any later token.
+    for state in out.hidden_states:
+        assert mx.all(state[0, :2] == 0)
+
+
 def test_qwen3_5_compiled_direct_padding():
     mx.random.seed(12)
     arch, config = regression_config(model_case("qwen3_5"))

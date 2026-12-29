@@ -1439,20 +1439,31 @@ class Qwen3_5Model(nn.Module):
                         )
                 return mx.concatenate(row_outputs, axis=0)
 
+        valid = None
         if (
             fa_cache is None
             and cache[self.ssm_idx] is None
             and mask is not None
             and mask.shape == h.shape[:2]
         ):
-            # Runtime masks must stay in the graph during compiled training.
-            ssm_mask = mask.astype(mx.bool_)
-            fa_mask = ssm_mask[:, None, None, :]
-            if h.shape[1] > 1:
-                fa_mask = fa_mask & create_attention_mask(h, return_array=True)
-        else:
-            fa_mask = _create_qwen3_5_attention_mask(h, fa_cache)
-            ssm_mask = _create_qwen3_5_ssm_mask(h, cache[self.ssm_idx])
+            # Stable partition: trailing pads cannot affect earlier tokens in
+            # either mixer. Keep the causal SDPA fast path even under compile.
+            valid = mask.astype(mx.bool_)
+            order = mx.argsort(~valid, axis=1)
+            rows = mx.arange(h.shape[0])[:, None]
+            h = h[rows, order]
+            if position_ids is not None:
+                indices = order[None] if position_ids.ndim == 3 else order
+                position_ids = mx.take_along_axis(position_ids, indices, axis=-1)
+            slots = mx.maximum(mx.cumsum(valid, axis=1) - 1, 0)
+
+        def restore(x):
+            if valid is None:
+                return x
+            return mx.where(valid[..., None], x[rows, slots], 0)
+
+        fa_mask = _create_qwen3_5_attention_mask(h, fa_cache)
+        ssm_mask = _create_qwen3_5_ssm_mask(h, cache[self.ssm_idx])
         decode_left_padding = (
             getattr(cache[self.fa_idx], "_qwen3_5_decode_left_padding", None)
             if isinstance(fa_mask, str) and fa_mask == "left_padded_decode"
@@ -1481,9 +1492,9 @@ class Qwen3_5Model(nn.Module):
                 position_embeddings=position_embeddings,
             )
             if hidden_sink is not None and i in capture_set:
-                hidden_sink.append(h)
+                hidden_sink.append(restore(h))
 
-        return self.norm(h)
+        return restore(self.norm(h))
 
 
 class LanguageModel(nn.Module):
