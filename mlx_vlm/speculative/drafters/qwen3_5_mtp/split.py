@@ -7,7 +7,11 @@ import mlx.core as mx
 
 from ....fp8 import make_quantization_config
 from ..mtp_split import MTPSplitter
-from .qwen3_5_mtp import Qwen3_5MTPDraftModel
+from .qwen3_5_mtp import (
+    QWEN_MTP_PREFIXES,
+    Qwen3_5MTPDraftModel,
+    strip_qwen_mtp_prefix,
+)
 
 # top-level ``mtp.*`` norms that follow the zero-centered (weight + 1.0) RMSNorm
 # convention shared by Qwen3.5 and Qwen3-Next
@@ -22,6 +26,16 @@ _QWEN_MTP_NORM_SUFFIXES = (
 )
 
 
+def _remap_mtp_quantization(quantization: dict) -> dict:
+    """Remap prefixed MTP per-layer quantization entries to drafter-relative keys."""
+    remapped = {}
+    for key, value in quantization.items():
+        stripped, matched = strip_qwen_mtp_prefix(key)
+        if matched:
+            remapped[stripped] = value
+    return {**quantization, **remapped}
+
+
 class Qwen3_5MTPSplitter(MTPSplitter):
     output_model_type = "qwen3_5_mtp"
     draft_model_cls = Qwen3_5MTPDraftModel
@@ -31,15 +45,12 @@ class Qwen3_5MTPSplitter(MTPSplitter):
     supports_mlx_source = True
 
     def select_keys(self, key: str, text_config: dict) -> bool:
-        return key.startswith("mtp.")
+        return key.startswith(QWEN_MTP_PREFIXES)
 
     def on_mlx_source(
         self, tensors: Dict[str, mx.array], text_config: dict
     ) -> Dict[str, mx.array]:
-        return {
-            (key[len("mtp.") :] if key.startswith("mtp.") else key): value
-            for key, value in tensors.items()
-        }
+        return {strip_qwen_mtp_prefix(key)[0]: value for key, value in tensors.items()}
 
     def quantization_from_source(self, tensors, source_config):
         if not any(key.endswith(".scales") for key in tensors):
@@ -50,14 +61,7 @@ class Qwen3_5MTPSplitter(MTPSplitter):
         if quantization is None:
             quantization = make_quantization_config(source_config)
         if quantization is not None:
-            quantization = {
-                **quantization,
-                **{
-                    key.removeprefix("mtp."): value
-                    for key, value in quantization.items()
-                    if key.startswith("mtp.")
-                },
-            }
+            quantization = _remap_mtp_quantization(quantization)
         return quantization
 
 
@@ -88,23 +92,20 @@ class Qwen3NextMTPSplitter(MTPSplitter):
         return text_config
 
     def select_keys(self, key: str, text_config: dict) -> bool:
-        return key.startswith("mtp.")
+        return key.startswith(QWEN_MTP_PREFIXES)
 
     def on_mlx_source(
         self, tensors: Dict[str, mx.array], text_config: dict
     ) -> Dict[str, mx.array]:
-        return {
-            (key[len("mtp.") :] if key.startswith("mtp.") else key): value
-            for key, value in tensors.items()
-        }
+        return {strip_qwen_mtp_prefix(key)[0]: value for key, value in tensors.items()}
 
     def run_sanitize(
         self, tensors: Dict[str, mx.array], text_config: dict
     ) -> Dict[str, mx.array]:
         out: Dict[str, mx.array] = {}
         for key, value in tensors.items():
-            new_key = key[len("mtp.") :] if key.startswith("mtp.") else key
-            if key.startswith("mtp.") and any(
+            new_key, matched = strip_qwen_mtp_prefix(key)
+            if matched and any(
                 new_key.endswith(sfx) for sfx in _QWEN_MTP_NORM_SUFFIXES
             ):
                 if value.ndim == 1 and mx.issubdtype(value.dtype, mx.floating):
@@ -138,14 +139,7 @@ class Qwen3NextMTPSplitter(MTPSplitter):
         if quantization is None:
             quantization = make_quantization_config(source_config)
         if quantization is not None:
-            quantization = {
-                **quantization,
-                **{
-                    key.removeprefix("mtp."): value
-                    for key, value in quantization.items()
-                    if key.startswith("mtp.")
-                },
-            }
+            quantization = _remap_mtp_quantization(quantization)
         return quantization
 
 
