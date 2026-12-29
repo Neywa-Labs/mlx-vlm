@@ -1512,6 +1512,11 @@ class LanguageModel(nn.Module):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
+    @property
+    def supports_uncached_padding(self):
+        # Qwen4 shares this wrapper, but has its own decoder and mask rules.
+        return isinstance(self.model, Qwen3_5Model)
+
     def chunked_prefill_policy(
         self,
         *,
@@ -1807,10 +1812,16 @@ class LanguageModel(nn.Module):
         if mask is not None and mask.shape[-1] != inputs.shape[-1]:
             rope_mask = None
 
+        direct = cache is None and self.supports_uncached_padding
         if position_ids is None and (rope_mask is None or rope_mask.ndim == 2):
             batch_size, seq_length = inputs.shape
 
-            if (
+            if direct:
+                # Saved positions belong to a cached prompt, not a new request.
+                position_ids, _ = self.get_rope_index(
+                    inputs, image_grid_thw, video_grid_thw, rope_mask
+                )
+            elif (
                 (
                     cache is not None
                     and cache[self.model.fa_idx] is not None
@@ -1928,7 +1939,7 @@ class LanguageModel(nn.Module):
         out = self.model(
             inputs,
             cache=cache,
-            mask=mask,
+            mask=rope_mask if direct else None,
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             capture_layer_ids=capture_layer_ids,

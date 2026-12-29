@@ -199,11 +199,14 @@ class Model(nn.Module):
         **kwargs,
     ):
 
-        if mask is None:
-            mask = kwargs.pop("attention_mask", None)
-        token_mask = (
-            mask if mask is not None and mask.shape == input_ids.shape else None
-        )
+        token_mask = None
+        if cache is None and getattr(
+            self.language_model, "supports_uncached_padding", False
+        ):
+            if mask is None:
+                mask = kwargs.pop("attention_mask", None)
+            if mask is not None and mask.shape == input_ids.shape:
+                token_mask = mask
         input_embeddings_features = self.get_input_embeddings(
             input_ids, pixel_values, mask=token_mask, **kwargs
         )

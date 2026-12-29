@@ -9763,6 +9763,40 @@ def test_qwen3_5_mixed_padding_keeps_causal_attention(monkeypatch):
         assert mx.all(state[0, :2] == 0)
 
 
+@pytest.mark.parametrize("mask_key", ["mask", "attention_mask"])
+def test_qwen4_cached_chunk_with_full_prompt_mask(mask_key):
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen4"))
+    model = arch.Model(config)
+    model.eval()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    expected = model(ids).logits
+    cache = model.language_model.make_cache()
+    kwargs = {mask_key: mx.ones_like(ids)}
+    first = model(ids[:, :2], cache=cache, **kwargs).logits
+    tail = model.language_model(ids[:, 2:4], cache=cache, **kwargs).logits
+    last = model.language_model(ids[:, 4:], cache=cache).logits
+    actual = mx.concatenate([first, tail, last], axis=1)
+    np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+
+def test_qwen3_5_text_uncached_positions_are_request_local():
+    def new_model():
+        mx.random.seed(12)
+        arch, config = regression_config(model_case("qwen3_5_text"))
+        model = arch.Model(config)
+        model.eval()
+        return model
+
+    model = new_model()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    for left in (2, 1, 0):
+        mask = mx.arange(ids.shape[1])[None, :] >= left if left else None
+        actual = model(ids, mask=mask).logits[:, left:]
+        expected = new_model()(ids[:, left:]).logits
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+
 def test_qwen3_5_compiled_direct_padding():
     mx.random.seed(12)
     arch, config = regression_config(model_case("qwen3_5"))
@@ -9789,22 +9823,31 @@ def test_qwen3_5_compiled_training_mask(objective):
     model.train()
     model.vision_tower.freeze()
     ids = mx.array([[1, 5, 4, 3, 2]])
-    batch = dict(input_ids=ids, attention_mask=mx.ones_like(ids))
+    padded = mx.array([[1, 5, 4, 9, 9]] if objective == "sft" else [[9, 9, 1, 5, 4]])
+
+    def batch(tokens):
+        return dict(input_ids=tokens, attention_mask=(tokens != 9).astype(mx.int32))
 
     def loss(m, b):
         if objective == "sft":
             return vlm_sft_loss(m, b)[0]
-        return -completion_logps(m, b, 2).mean()
+        return -completion_logps(m, b, b["input_ids"].shape[1] - 3).mean()
 
     grad = nn.value_and_grad(model, loss)
     step = mx.compile(
         lambda b: grad(model, b), inputs=[model.state], outputs=[model.state]
     )
-    value, grads = step(batch)
-    mx.eval(value, grads)
-    np.testing.assert_allclose(value, loss(model, batch), atol=1e-5)
-    leaves = tree_flatten(grads)
-    assert leaves and all(mx.all(mx.isfinite(g)) for _, g in leaves)
+    for tokens, ref in ((ids, ids), (padded, ids[:, :3])):
+        value, grads = step(batch(tokens))
+        mx.eval(value, grads)
+        expected, ref_grads = grad(model, batch(ref))
+        np.testing.assert_allclose(value, expected, atol=1e-5)
+        actual = dict(tree_flatten(grads))
+        target = dict(tree_flatten(ref_grads))
+        assert actual and actual.keys() == target.keys()
+        for name, g in actual.items():
+            assert mx.all(mx.isfinite(g))
+            np.testing.assert_allclose(g, target[name], atol=2e-5, err_msg=name)
 
 
 def test_qwen3_5_rotary_applies_yarn_from_rope_parameters():
