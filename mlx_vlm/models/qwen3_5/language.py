@@ -1254,7 +1254,11 @@ class Qwen3_5GatedDeltaNet(nn.Module):
 class Qwen3_5DecoderLayer(nn.Module):
     def __init__(self, args: TextConfig, layer_idx: int):
         super().__init__()
-        self.is_linear = (layer_idx + 1) % args.full_attention_interval != 0
+        layer_types = getattr(args, "layer_types", None)
+        if layer_types:
+            self.is_linear = layer_types[layer_idx] == "linear_attention"
+        else:
+            self.is_linear = (layer_idx + 1) % args.full_attention_interval != 0
         if self.is_linear:
             self.linear_attn = Qwen3_5GatedDeltaNet(args)
         else:
@@ -1303,7 +1307,11 @@ class Qwen3_5Model(nn.Module):
         ]
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
         self.ssm_idx = 0
-        self.fa_idx = args.full_attention_interval - 1
+        layer_types = getattr(args, "layer_types", None)
+        if layer_types:
+            self.fa_idx = layer_types.index("full_attention")
+        else:
+            self.fa_idx = args.full_attention_interval - 1
 
     @property
     def execution_layers(self):

@@ -32,6 +32,7 @@ class Qwen3_5MTPDraftModel(nn.Module):
         layer_config = replace(
             text_config,
             num_hidden_layers=mtp_layers,
+            layer_types=None,
             full_attention_interval=1,
         )
         self.fc = nn.Linear(2 * hidden_size, hidden_size, bias=False)

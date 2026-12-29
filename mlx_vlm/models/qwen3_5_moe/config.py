@@ -53,10 +53,18 @@ class TextConfig(BaseModelConfig):
             "partial_rotary_factor": 0.25,
         }
     )
-    full_attention_interval: int = 4
+    full_attention_interval: Optional[int] = 4
+    layer_types: Optional[List[str]] = None
     norm_topk_prob: bool = True
 
     def __post_init__(self):
+        if self.layer_types is not None and len(self.layer_types) != (
+            self.num_hidden_layers
+        ):
+            raise ValueError(
+                f"layer_types has {len(self.layer_types)} entries but "
+                f"num_hidden_layers is {self.num_hidden_layers}"
+            )
         if self.rope_parameters:
             # Normalize rope_parameters keys (accept both 'rope_type' and 'type')
             if (
