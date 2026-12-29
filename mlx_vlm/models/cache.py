@@ -803,6 +803,12 @@ class RotatingKVCache(_BaseCache):
         self.offset = 0
         self.max_size = max_size
         self._idx = 0
+        self._start_offset = 0
+
+    def _written_tokens(self):
+        if self.keys is None:
+            return 0
+        return max(0, self.offset - self._start_offset)
 
     def _trim(self, trim_size, v, append=None):
         to_cat = []
@@ -820,7 +826,7 @@ class RotatingKVCache(_BaseCache):
         """
         if self._idx == v.shape[2]:
             return v
-        elif self._idx < self.offset:
+        elif self._idx < self._written_tokens():
             return mx.concatenate(
                 [
                     v[..., : self.keep, :],
@@ -834,6 +840,7 @@ class RotatingKVCache(_BaseCache):
 
     def _update_concat(self, keys, values):
         if self.keys is None:
+            self._start_offset = self.offset
             self.keys = keys
             self.values = values
         else:
@@ -856,7 +863,9 @@ class RotatingKVCache(_BaseCache):
         # May not have hit the max size yet, so potentially
         # keep growing the cache
         B, n_kv_heads, S, k_head_dim = keys.shape
-        prev = self.offset
+        if self.keys is None:
+            self._start_offset = self.offset
+        prev = self._written_tokens()
         if self.keys is None or (
             prev >= self.keys.shape[2] and self.keys.shape[2] < self.max_size
         ):
@@ -891,8 +900,12 @@ class RotatingKVCache(_BaseCache):
         self._idx += S
 
         # If the buffer is not full, slice off the end
-        if self.offset < self.max_size:
-            return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
+        written = self._written_tokens()
+        if written < self.max_size:
+            return (
+                self.keys[..., :written, :],
+                self.values[..., :written, :],
+            )
         return self.keys, self.values
 
     def update_and_fetch(self, keys, values):
@@ -901,12 +914,16 @@ class RotatingKVCache(_BaseCache):
         return self._update_concat(keys, values)
 
     def size(self):
-        return min(self.offset, self.max_size)
+        return min(self._written_tokens(), self.max_size)
 
     @property
     def state(self):
-        if self.keys is not None and self.offset < self.keys.shape[2]:
-            return self.keys[..., : self.offset, :], self.values[..., : self.offset, :]
+        written = self._written_tokens()
+        if self.keys is not None and written < self.keys.shape[2]:
+            return (
+                self.keys[..., :written, :],
+                self.values[..., :written, :],
+            )
         else:
             return self.keys, self.values
 
@@ -916,14 +933,26 @@ class RotatingKVCache(_BaseCache):
 
     @property
     def meta_state(self):
+        if self._start_offset:
+            return tuple(
+                map(
+                    str,
+                    (
+                        self.keep,
+                        self.max_size,
+                        self.offset,
+                        self._idx,
+                        self._start_offset,
+                    ),
+                )
+            )
         return tuple(map(str, (self.keep, self.max_size, self.offset, self._idx)))
 
     @meta_state.setter
     def meta_state(self, v):
-        self.keep, self.max_size, self.offset, self._idx = map(
-            int,
-            v,
-        )
+        vals = list(map(int, v))
+        self.keep, self.max_size, self.offset, self._idx = vals[:4]
+        self._start_offset = vals[4] if len(vals) > 4 else 0
 
     def prefix_cache_snapshot(self):
         return {"state": (self.keys, self.values), "meta_state": self.meta_state}
@@ -938,10 +967,10 @@ class RotatingKVCache(_BaseCache):
         return None
 
     def is_trimmable(self):
-        return self.offset < self.max_size
+        return self._written_tokens() < self.max_size
 
     def trim(self, n):
-        n = min(self.offset, n)
+        n = min(self._written_tokens(), n)
         self.offset -= n
         self._idx -= n
         return n
@@ -952,9 +981,10 @@ class RotatingKVCache(_BaseCache):
     def make_mask(
         self, N: int, window_size: Optional[int] = None, return_array: bool = False
     ):
+        written = self._written_tokens()
         if N > 1:
             window_size = window_size or self.max_size
-            offset = min(self.max_size - 1, self.offset)
+            offset = min(self.max_size - 1, written)
             if offset + N > window_size or return_array:
                 if self.keep == 0 or window_size != self.max_size:
                     return create_causal_mask(N, offset, window_size=window_size)
@@ -970,12 +1000,12 @@ class RotatingKVCache(_BaseCache):
             if window_size is None:
                 return None
             # May need a mask for when window_size < max_size
-            if self.offset >= window_size and self.max_size > window_size:
+            if written >= window_size and self.max_size > window_size:
                 idx = self._idx
                 if idx >= self.max_size:
                     idx = 0
-                if self.offset < self.max_size:
-                    mask_size = self.offset + 1
+                if written < self.max_size:
+                    mask_size = written + 1
                 else:
                     mask_size = self.max_size
                 mask = mx.arange(mask_size) >= (mask_size - window_size)
@@ -2442,6 +2472,7 @@ class BufferedRotatingKVCache(RotatingKVCache):
         cache = cls(other.max_size, other.keep, buffer_size=buffer_size)
         cache.offset = int(other.offset)
         if other.keys is None:
+            cache.start_position = cache.offset
             return cache
 
         keys = other._temporal_order(other.keys)
@@ -2514,6 +2545,8 @@ class BufferedRotatingKVCache(RotatingKVCache):
         if self.keep:
             return super().update_and_fetch(keys, values)
 
+        if self.keys is None:
+            self.start_position = self.offset
         incoming = int(keys.shape[2])
         drop = self._planned_drop(incoming)
         self._compact(drop)
@@ -2535,6 +2568,11 @@ class BufferedRotatingKVCache(RotatingKVCache):
     def is_trimmable(self):
         return True
 
+    def size(self):
+        if self.keep:
+            return super().size()
+        return min(self._idx, self.max_size)
+
     def make_mask(
         self, N: int, window_size: Optional[int] = None, return_array: bool = False
     ):
@@ -2545,7 +2583,7 @@ class BufferedRotatingKVCache(RotatingKVCache):
 
         window_size = window_size or self.max_size
         drop = self._planned_drop(N)
-        start = self.start_position + drop
+        start = self.offset if self.keys is None else self.start_position + drop
         end = self.offset + N
         key_len = end - start
         if N == 1 and key_len <= window_size and not return_array:
@@ -2592,6 +2630,7 @@ class BufferedRotatingKVCache(RotatingKVCache):
         self.keep, self.max_size, self.offset, self._idx = vals[:4]
         self.start_position = vals[4] if len(vals) > 4 else 0
         self.buffer_size = vals[5] if len(vals) > 5 else 64
+        self._start_offset = 0
 
 
 class BatchQuantizedKVCache(_BaseCache):

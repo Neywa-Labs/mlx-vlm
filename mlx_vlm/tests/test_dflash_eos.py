@@ -246,3 +246,30 @@ def test_dflash_batch_filters_initial_eos_rows_before_verify():
     assert [tokens for tokens, _ in rounds] == [[None, 99]]
     assert cache.filtered == [[1]]
     assert language_model.batch_sizes == [1]
+
+
+def test_position_draft_caches_with_warm_apc_past_sliding_window():
+    """Warm APC hit past RotatingKVCache.max_size must not crash on single-token updates."""
+    from mlx_vlm.models.cache import BufferedRotatingKVCache, RotatingKVCache
+    from mlx_vlm.speculative.dflash import _position_draft_caches
+
+    draft = SimpleNamespace(prefill_context_limit=16)
+    prompt_cache = [SimpleNamespace(offset=3697)]
+    rot = RotatingKVCache(max_size=16, keep=0)
+    buf = BufferedRotatingKVCache(max_size=16, keep=0, buffer_size=4)
+    hidden_rows = [mx.zeros((1, 1, 4))]
+
+    _position_draft_caches(draft, prompt_cache, [[rot, buf]], hidden_rows)
+
+    assert rot.offset == 3696
+    assert buf.offset == 3696
+    assert buf.start_position == 3696
+
+    for step in range(4):
+        kv = mx.full((1, 1, 1, 4), float(step + 1), dtype=mx.float32)
+        rk, _ = rot.update_and_fetch(kv, kv)
+        bk, _ = buf.update_and_fetch(kv, kv)
+        assert rk.shape == (1, 1, step + 1, 4)
+        assert bk.shape == (1, 1, step + 1, 4)
+        assert rot.offset == 3697 + step
+        assert buf.offset == 3697 + step
