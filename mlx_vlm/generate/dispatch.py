@@ -97,6 +97,27 @@ DEFAULT_THINKING_START_TOKEN = "<think>"
 DEFAULT_THINKING_END_TOKEN = "</think>"
 
 
+def _parse_gen_kwargs(value: str) -> Dict[str, Any]:
+    kwargs = json.loads(value)
+    if not isinstance(kwargs, dict):
+        raise argparse.ArgumentTypeError("expected a JSON object")
+
+    # JSON object keys are strings, but MLX indexes logits by integer token ID.
+    bias = kwargs.get("logit_bias")
+    if bias is not None:
+        if not isinstance(bias, dict) or not all(
+            key.isdecimal() and type(weight) in (int, float)
+            for key, weight in bias.items()
+        ):
+            raise argparse.ArgumentTypeError(
+                "logit_bias must map non-negative integer token IDs to numbers"
+            )
+        kwargs["logit_bias"] = {int(key): weight for key, weight in bias.items()}
+        if len(kwargs["logit_bias"]) != len(bias):
+            raise argparse.ArgumentTypeError("logit_bias contains duplicate token IDs")
+    return kwargs
+
+
 def parse_arguments():
     parser = argparse.ArgumentParser(
         description="Generate text, images, video, audio, or 3D with a supported model."
@@ -577,10 +598,10 @@ def parse_arguments():
     )
     parser.add_argument(
         "--gen-kwargs",
-        type=json.loads,
+        type=_parse_gen_kwargs,
         default={},
         help="Extra generation kwargs as JSON. "
-        "Example: --gen-kwargs '{\"custom_arg\": true}'",
+        'Example: --gen-kwargs \'{"logit_bias": {"42": -5.0}}\'',
     )
     parser.add_argument(
         "--prefill-step-size",
