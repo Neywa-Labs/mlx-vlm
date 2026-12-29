@@ -36,12 +36,12 @@ class TextConfig(BaseModelConfig):
     rope_traditional: bool = False
     rope_scaling: Optional[Dict[str, Union[float, str]]] = None
     use_cache: bool = True
-    hidden_act: str = ("silu",)
-    pad_token_id: int = (0,)
-    bos_token_id: int = (1,)
-    eos_token_id: int = (2,)
-    use_bias: bool = (False,)
-    head_dim: int = (128,)
+    hidden_act: str = "silu"
+    pad_token_id: int = 0
+    bos_token_id: int = 1
+    eos_token_id: int = 2
+    use_bias: bool = False
+    head_dim: int = 128
     rope_parameters: Dict = None
     rope_scaling: Dict = field(
         default_factory=lambda: {
@@ -73,21 +73,62 @@ class ModelConfig(BaseModelConfig):
     image_token_id: int = 100295
     video_token_id: int = 100296
     vision_start_token_id: int = 101305
-    vision_end_token_id: int = (101306,)
-    eos_token_id: int = (2,)
+    vision_end_token_id: int = 101306
+    eos_token_id: int = 2
+
+    def __post_init__(self):
+        if isinstance(self.text_config, dict):
+            self.text_config = TextConfig.from_dict(self.text_config)
+        if isinstance(self.vision_config, dict):
+            self.vision_config = VisionConfig.from_dict(self.vision_config)
 
     @classmethod
     def from_dict(cls, params):
-        # Copy text config parameters from root level
-        excluded_keys = {"vision_config"}
-        params["text_config"] = dict(
-            filter(lambda x: x[0] not in excluded_keys, params.items())
+        text_config = params.get("text_config")
+        if isinstance(text_config, dict):
+            # Hugging Face configs keep text fields in a nested dictionary.
+            # Retain those values while allowing older flat fields to fill
+            # any missing entries.
+            text_fields = inspect.signature(TextConfig).parameters
+            flat_text_config = {
+                key: value
+                for key, value in params.items()
+                if key != "vision_config" and key in text_fields
+            }
+            text_config = {**flat_text_config, **text_config}
+        elif not isinstance(text_config, TextConfig):
+            # Legacy MLX configs store text fields at the root.
+            text_config = {
+                key: value
+                for key, value in params.items()
+                if key != "vision_config"
+            }
+
+        # Keep the merged dictionary in params for loaders that refresh module
+        # configs from the original JSON after this method returns.
+        params["text_config"] = text_config
+
+        vision_config = params.get("vision_config")
+        if not isinstance(vision_config, VisionConfig):
+            vision_config = vision_config or {}
+            params["vision_config"] = vision_config
+
+        config_params = dict(params)
+        config_params["text_config"] = (
+            text_config
+            if isinstance(text_config, TextConfig)
+            else TextConfig.from_dict(text_config)
+        )
+        config_params["vision_config"] = (
+            vision_config
+            if isinstance(vision_config, VisionConfig)
+            else VisionConfig.from_dict(vision_config)
         )
 
         return cls(
             **{
                 k: v
-                for k, v in params.items()
+                for k, v in config_params.items()
                 if k in inspect.signature(cls).parameters
             }
         )
