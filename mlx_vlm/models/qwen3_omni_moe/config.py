@@ -231,8 +231,8 @@ class TalkerConfig(BaseModelConfig):
 @dataclass
 class ModelConfig(BaseModelConfig):
     thinker_config: ThinkerConfig
-    talker_config: TalkerConfig
-    code2wav_config: Code2WavConfig
+    talker_config: Optional[TalkerConfig] = None
+    code2wav_config: Optional[Code2WavConfig] = None
     model_type: str = "qwen3_omni_moe"
     dtype: str = "bfloat16"
     enable_audio_output: bool = True
@@ -250,8 +250,13 @@ class ModelConfig(BaseModelConfig):
     def from_dict(cls, params):
         params = dict(params)
         thinker_config = ThinkerConfig.from_dict(params.pop("thinker_config", {}))
-        talker_config = TalkerConfig.from_dict(params.pop("talker_config", {}))
-        code2wav_config = Code2WavConfig.from_dict(params.pop("code2wav_config", {}))
+        # Thinker-only checkpoints (e.g. -Thinking, -Captioner) omit both.
+        talker_config = params.pop("talker_config", None)
+        code2wav_config = params.pop("code2wav_config", None)
+        talker_config = TalkerConfig.from_dict(talker_config) if talker_config else None
+        code2wav_config = (
+            Code2WavConfig.from_dict(code2wav_config) if code2wav_config else None
+        )
 
         return cls(
             thinker_config=thinker_config,

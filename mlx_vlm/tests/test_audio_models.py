@@ -769,6 +769,25 @@ class Qwen3OmniMoeTest(unittest.TestCase):
         }
         assert predicate("thinker.language_model.model.layers.0.self_attn.q_proj", None)
 
+    def test_thinker_only_checkpoint_loads_without_talker(self):
+        from dataclasses import asdict
+
+        # Qwen3-Omni-30B-A3B-Thinking and -Captioner ship only thinker_config.
+        thinker = asdict(_tiny_model().config.thinker_config)
+        for extra in ({}, {"talker_config": {}, "code2wav_config": {}}):
+            config = qwen_omni.ModelConfig.from_dict(
+                {"thinker_config": thinker, "enable_audio_output": False, **extra}
+            )
+            assert config.talker_config is None and config.code2wav_config is None
+
+        model = qwen_omni.Model(config)
+        assert not model.has_talker and model.talker is None
+        with self.assertRaises(ValueError):
+            model.enable_talker()
+        with self.assertRaises(ValueError):
+            model.generate(mx.array([[10, 13, 20, 11, 10, 14]]), return_audio=True)
+        assert model.sanitize({}) == {}
+
 
 def tiny_text_config(hidden_size=24):
     return nemotron.TextConfig(
