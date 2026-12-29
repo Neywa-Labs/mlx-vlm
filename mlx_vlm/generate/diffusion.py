@@ -879,6 +879,7 @@ def stream_diffusion_generate(
                         full_token_ids[:checkpoint_len],
                         kv_cache,
                         extra_hash=int(apc_extra_hash or 0),
+                        is_final=checkpoint_len == checkpoint_lengths[-1],
                     )
                     checkpoint_saved = checkpoint_saved or stored
                     prefill_start = checkpoint_len
