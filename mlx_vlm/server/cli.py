@@ -145,6 +145,15 @@ def main():
         help="Adapter weights to load with the model.",
     )
     parser.add_argument(
+        "--no-vision",
+        action="store_true",
+        default=False,
+        help=(
+            "Skip loading vision encoder/projector weights (text-only mode). "
+            "Saves memory; image and video inputs will be rejected with HTTP 400."
+        ),
+    )
+    parser.add_argument(
         "--vision-cache-size",
         type=int,
         default=20,
@@ -437,6 +446,8 @@ def main():
         os.environ[MODEL_PATHS_ENV] = os.pathsep.join(
             os.path.abspath(os.path.expanduser(path)) for path in args.model_dir
         )
+    if args.no_vision:
+        os.environ["MLX_VLM_NO_VISION"] = "1"
     os.environ["MLX_VLM_VISION_CACHE_SIZE"] = str(args.vision_cache_size)
     if args.draft_model:
         os.environ["MLX_VLM_DRAFT_MODEL"] = args.draft_model
