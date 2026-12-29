@@ -1,7 +1,9 @@
 """Shared speculative generation, drafter, verification, and cache contracts."""
 
+import gc
 import importlib
 import json
+import weakref
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -52,6 +54,7 @@ from mlx_vlm.utils import (
     ThinkingBudgetCriteria,
     get_model_and_args,
     get_model_type,
+    load_model,
 )
 
 parametrize = pytest.mark.parametrize
@@ -3246,6 +3249,23 @@ def test_checkpoint_routing_and_validation(tmp_path, family):
         getattr(config, "text_config", config).hidden_size += 1
     with pytest.raises(ValueError):
         validate_drafter_compatibility(target, drafter, "dflash")
+
+
+def test_lazy_drafter_load_releases_replaced_weights_without_gc(tmp_path):
+    (tmp_path / "config.json").write_text(json.dumps(dflash_config("dflash2")))
+    weights = dict(tree_flatten(dflash_drafter("dflash2").parameters()))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
+        draft = load_model(tmp_path, lazy=True)
+        original = weakref.ref(draft.fc.weight)
+        draft.fc.weight = mx.zeros(draft.fc.weight.shape)
+        assert original() is None
+    finally:
+        if gc_was_enabled:
+            gc.enable()
 
 
 @parametrize("family", ["dflash2", "dspark-qwen"])
