@@ -879,9 +879,9 @@ def stream_generate(
     # Skip special tokens
     skip_special_tokens = kwargs.pop("skip_special_tokens", False)
     skip_special_token_ids = (
-        set(tokenizer.all_special_ids)
-        if skip_special_tokens and hasattr(tokenizer, "all_special_ids")
-        else []
+        set(getattr(tokenizer, "all_special_ids", None) or ())
+        if skip_special_tokens
+        else set()
     )
 
     vision_cache = kwargs.pop("vision_cache", None)
@@ -918,6 +918,16 @@ def stream_generate(
             verbose=verbose,
         )
         return
+
+    if skip_special_tokens:
+        # tokenizer.json can mark added tokens as special without listing them
+        # in all_special_ids. Diffusion processors manage their own tool markers.
+        added_tokens = getattr(tokenizer, "added_tokens_decoder", None) or {}
+        skip_special_token_ids.update(
+            token_id
+            for token_id, token in added_tokens.items()
+            if getattr(token, "special", False)
+        )
 
     vision_time = 0.0
     if pixel_values is not None:

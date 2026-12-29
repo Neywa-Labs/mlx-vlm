@@ -1610,6 +1610,41 @@ def test_stream_generate_budget_follows_default_thinking(override, prompt_ids):
     assert criteria(52) == (100 if enabled else None)
 
 
+@pytest.mark.parametrize("skip_special_tokens", [False, True])
+def test_stream_generate_skips_only_special_added_tokens(
+    mock_model, mock_processor, skip_special_tokens
+):
+    from mlx_vlm.tokenizer_utils import NaiveStreamingDetokenizer
+
+    tokenizer = mock_processor.tokenizer
+    tokenizer.all_special_ids = [1]
+    tokenizer.added_tokens_decoder = {
+        9: SimpleNamespace(special=True),
+        10: SimpleNamespace(special=False),
+    }
+    pieces = {0: "", 1: "<bos>", 9: "<|channel|>", 10: "added", 11: " text"}
+    tokenizer.decode = lambda ids: "".join(pieces[i] for i in ids)
+    mock_processor.detokenizer = NaiveStreamingDetokenizer(tokenizer)
+    tokens = [1, 9, 10, 11, 2]
+    with patch.object(
+        dispatch_module, "generate_step", return_value=((t, None) for t in tokens)
+    ):
+        chunks = list(
+            dispatch_module.stream_generate(
+                mock_model,
+                mock_processor,
+                prompt="",
+                input_ids=mx.array([[3]]),
+                prompt_cache=[],
+                skip_special_tokens=skip_special_tokens,
+            )
+        )
+
+    expected = "added text" if skip_special_tokens else "<bos><|channel|>added text"
+    assert "".join(chunk.text for chunk in chunks) == expected
+    assert chunks[-1].token_ids == tokens
+
+
 @pytest.mark.parametrize("reused_prefix", [0, 1, 2])
 def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
     class FakeStoppingCriteria:
