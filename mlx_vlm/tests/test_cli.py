@@ -24,6 +24,7 @@ from mlx_vlm.models.diffusion_gemma import visualizer
 from mlx_vlm.models.diffusion_visualizer import _CanvasRedrawer
 from mlx_vlm.models.rfdetr import generate as rfdetr
 from mlx_vlm.models.sam3 import generate as sam3
+from mlx_vlm.speculative import drafters
 from mlx_vlm.tests.test_diffusion_models import FakeProcessor, make_diffusion_model
 from mlx_vlm.tests.test_video_generation_models import _result as _video_result
 
@@ -500,6 +501,30 @@ def test_text_cli_media_and_arguments(capsys, mode):
         assert "no native video support" in output and "4 of 6 sampled frames" in output
     else:
         assert output.strip() == "done"
+
+
+@pytest.mark.parametrize("chat_mode", [False, True])
+def test_text_cli_forwards_cache_and_draft_options(chat_mode):
+    args = _args(
+        *("--kv-bits", "4", "--max-kv-size", "128", "--draft-model", "drafter"),
+        *(["--chat"] if chat_mode else []),
+    )
+    drafter = object()
+    with (
+        patch("builtins.input", side_effect=["hi", ""]),
+        patch.object(dispatch, "stream_generate", return_value=[]) as stream,
+        patch.object(drafters, "load_drafter", return_value=(drafter, "dflash")),
+        patch.object(drafters, "validate_drafter_compatibility"),
+        _text_cli(args) as mocks,
+    ):
+        dispatch.main()
+    _assert_fields(
+        (stream if chat_mode else mocks.generate).call_args.kwargs,
+        kv_bits=4,
+        max_kv_size=128,
+        draft_model=drafter,
+        draft_kind="dflash",
+    )
 
 
 @pytest.mark.parametrize("modality", ["image", "video", "3d"])

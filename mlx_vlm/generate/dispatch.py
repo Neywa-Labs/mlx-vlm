@@ -1612,6 +1612,23 @@ def main():
         if args.thinking_start_token is not None:
             kwargs["thinking_start_token"] = args.thinking_start_token
 
+    cache_kwargs = {
+        "max_kv_size": args.max_kv_size,
+        "kv_bits": args.kv_bits,
+        "kv_key_bits": getattr(args, "kv_key_bits", None),
+        "kv_value_bits": getattr(args, "kv_value_bits", None),
+        "kv_key_scheme": getattr(args, "kv_key_scheme", None),
+        "kv_value_scheme": getattr(args, "kv_value_scheme", None),
+        "kv_group_size": args.kv_group_size,
+        "kv_quant_scheme": getattr(args, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME),
+        "quantized_kv_start": args.quantized_kv_start,
+    }
+    if draft_model is not None:
+        cache_kwargs["draft_model"] = draft_model
+        cache_kwargs["draft_kind"] = args.draft_kind
+        if args.draft_block_size is not None:
+            cache_kwargs["draft_block_size"] = args.draft_block_size
+
     if args.chat:
         if args.verbose:
             _enable_verbose_logging()
@@ -1647,6 +1664,7 @@ def main():
                 "frequency_penalty": args.frequency_penalty,
                 "frequency_context_size": args.frequency_context_size,
                 "vision_cache": vision_cache,
+                **cache_kwargs,
                 **_video_sampling_kwargs(args),
                 **kwargs,
             }
@@ -1696,17 +1714,7 @@ def main():
             "frequency_penalty": args.frequency_penalty,
             "frequency_context_size": args.frequency_context_size,
             "verbose": args.verbose,
-            "max_kv_size": args.max_kv_size,
-            "kv_bits": args.kv_bits,
-            "kv_key_bits": getattr(args, "kv_key_bits", None),
-            "kv_value_bits": getattr(args, "kv_value_bits", None),
-            "kv_key_scheme": getattr(args, "kv_key_scheme", None),
-            "kv_value_scheme": getattr(args, "kv_value_scheme", None),
-            "kv_group_size": args.kv_group_size,
-            "kv_quant_scheme": getattr(
-                args, "kv_quant_scheme", DEFAULT_KV_QUANT_SCHEME
-            ),
-            "quantized_kv_start": args.quantized_kv_start,
+            **cache_kwargs,
             **kwargs,
         }
         if args.resize_shape is not None:
@@ -1714,11 +1722,6 @@ def main():
         if args.prefill_step_size is not None:
             gen_kwargs["prefill_step_size"] = args.prefill_step_size
         gen_kwargs.update(diffusion_kwargs_from_args(args, config))
-        if draft_model is not None:
-            gen_kwargs["draft_model"] = draft_model
-            gen_kwargs["draft_kind"] = args.draft_kind
-            if args.draft_block_size is not None:
-                gen_kwargs["draft_block_size"] = args.draft_block_size
 
         if args.verbose:
             _enable_verbose_logging()
