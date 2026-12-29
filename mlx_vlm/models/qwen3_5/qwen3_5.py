@@ -78,6 +78,10 @@ class Model(Qwen3VLModel):
         dtype = self.vision_tower.patch_embed.proj.weight.dtype
         image_mask = input_ids == self.config.image_token_index
         video_mask = input_ids == self.config.video_token_index
+        if mask is not None:
+            valid = mask.astype(mx.bool_)
+            image_mask = image_mask & valid
+            video_mask = video_mask & valid
         visual_mask = image_mask | video_mask
 
         # A caller may supply all visual rows in prompt order. An image-only

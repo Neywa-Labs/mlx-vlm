@@ -9712,6 +9712,144 @@ QWEN3_5_YARN_HF_INV_FREQ = [
 QWEN3_5_YARN_HF_ATTENTION_FACTOR = 1.0693147180559945
 
 
+@pytest.mark.parametrize("image", [False, True])
+@pytest.mark.parametrize("mask_key", ["mask", "attention_mask"])
+def test_qwen3_5_direct_padding_matches_unpadded(image, mask_key):
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.eval()
+    ids = [1, 5, 4, 3, 2]
+    media = {}
+    if image:
+        ids = [1, 30, 29, 29, 29, 29, 31, 2]
+        media = dict(
+            pixel_values=mx.random.normal((16, 1176)),
+            image_grid_thw=mx.array([[1, 4, 4]]),
+        )
+
+    expected = model(mx.array([ids]), **media).logits
+    mask = mx.array([[0, 0] + [1] * len(ids)])
+    for pad in (0, 9, config.image_token_id):
+        padded = mx.array([[pad, pad] + ids])
+        actual = model(padded, **media, **{mask_key: mask}).logits
+        assert mx.allclose(actual[:, 2:], expected, atol=1e-5)
+
+
+def test_qwen3_5_mixed_padding_keeps_causal_attention(monkeypatch):
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.eval()
+    attention = arch.language.scaled_dot_product_attention
+    masks = []
+
+    def record(*args, **kwargs):
+        masks.append(kwargs["mask"])
+        return attention(*args, **kwargs)
+
+    monkeypatch.setattr(arch.language, "scaled_dot_product_attention", record)
+    ids = mx.array([[9, 9, 1, 5, 4], [1, 5, 4, 9, 9], [1, 9, 5, 9, 4]])
+    capture = dict(capture_layer_ids=[0], return_hidden=True)
+    out = model(ids, mask=ids != 9, **capture)
+    assert masks and all(isinstance(m, str) and m == "causal" for m in masks)
+
+    ref = model(mx.array([[1, 5, 4]]), **capture)
+    for row, cols in enumerate(([2, 3, 4], [0, 1, 2], [0, 2, 4])):
+        for actual, expected in zip(out.hidden_states, ref.hidden_states):
+            np.testing.assert_allclose(actual[row, cols], expected[0], atol=1e-5)
+    # A left padding slot must not expose any later token.
+    for state in out.hidden_states:
+        assert mx.all(state[0, :2] == 0)
+
+
+@pytest.mark.parametrize("mask_key", ["mask", "attention_mask"])
+def test_qwen4_cached_chunk_with_full_prompt_mask(mask_key):
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen4"))
+    model = arch.Model(config)
+    model.eval()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    expected = model(ids).logits
+    cache = model.language_model.make_cache()
+    kwargs = {mask_key: mx.ones_like(ids)}
+    first = model(ids[:, :2], cache=cache, **kwargs).logits
+    tail = model.language_model(ids[:, 2:4], cache=cache, **kwargs).logits
+    last = model.language_model(ids[:, 4:], cache=cache).logits
+    actual = mx.concatenate([first, tail, last], axis=1)
+    np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+
+def test_qwen3_5_text_uncached_positions_are_request_local():
+    def new_model():
+        mx.random.seed(12)
+        arch, config = regression_config(model_case("qwen3_5_text"))
+        model = arch.Model(config)
+        model.eval()
+        return model
+
+    model = new_model()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    for left in (2, 1, 0):
+        mask = mx.arange(ids.shape[1])[None, :] >= left if left else None
+        actual = model(ids, mask=mask).logits[:, left:]
+        expected = new_model()(ids[:, left:]).logits
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+
+def test_qwen3_5_compiled_direct_padding():
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.eval()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    forward = mx.compile(lambda tokens, mask: model(tokens, mask=mask).logits)
+
+    for left in (0, 2, 0):
+        mask = (mx.arange(ids.shape[1])[None, :] >= left).astype(mx.int32)
+        actual = forward(ids, mask)[:, left:]
+        expected = model(ids[:, left:]).logits
+        np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize("objective", ["sft", "grpo"])
+def test_qwen3_5_compiled_training_mask(objective):
+    from mlx_vlm.trainer.vlm.cross_entropy.runtime import vlm_sft_loss
+    from mlx_vlm.trainer.vlm.grpo.loss import completion_logps
+
+    mx.random.seed(12)
+    arch, config = regression_config(model_case("qwen3_5"))
+    model = arch.Model(config)
+    model.train()
+    model.vision_tower.freeze()
+    ids = mx.array([[1, 5, 4, 3, 2]])
+    padded = mx.array([[1, 5, 4, 9, 9]] if objective == "sft" else [[9, 9, 1, 5, 4]])
+
+    def batch(tokens):
+        return dict(input_ids=tokens, attention_mask=(tokens != 9).astype(mx.int32))
+
+    def loss(m, b):
+        if objective == "sft":
+            return vlm_sft_loss(m, b)[0]
+        return -completion_logps(m, b, b["input_ids"].shape[1] - 3).mean()
+
+    grad = nn.value_and_grad(model, loss)
+    step = mx.compile(
+        lambda b: grad(model, b), inputs=[model.state], outputs=[model.state]
+    )
+    for tokens, ref in ((ids, ids), (padded, ids[:, :3])):
+        value, grads = step(batch(tokens))
+        mx.eval(value, grads)
+        expected, ref_grads = grad(model, batch(ref))
+        np.testing.assert_allclose(value, expected, atol=1e-5)
+        actual = dict(tree_flatten(grads))
+        target = dict(tree_flatten(ref_grads))
+        assert actual and actual.keys() == target.keys()
+        for name, g in actual.items():
+            assert mx.all(mx.isfinite(g))
+            np.testing.assert_allclose(g, target[name], atol=2e-5, err_msg=name)
+
+
 def test_qwen3_5_rotary_applies_yarn_from_rope_parameters():
     from mlx_vlm.models.qwen3_5.language import Qwen3_5RotaryEmbedding
 

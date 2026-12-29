@@ -1439,7 +1439,30 @@ class Qwen3_5Model(nn.Module):
                         )
                 return mx.concatenate(row_outputs, axis=0)
 
-        fa_mask = _create_qwen3_5_attention_mask(h, cache[self.fa_idx])
+        valid = None
+        if (
+            fa_cache is None
+            and cache[self.ssm_idx] is None
+            and mask is not None
+            and mask.shape == h.shape[:2]
+        ):
+            # Stable partition: trailing pads cannot affect earlier tokens in
+            # either mixer. Keep the causal SDPA fast path even under compile.
+            valid = mask.astype(mx.bool_)
+            order = mx.argsort(~valid, axis=1)
+            rows = mx.arange(h.shape[0])[:, None]
+            h = h[rows, order]
+            if position_ids is not None:
+                indices = order[None] if position_ids.ndim == 3 else order
+                position_ids = mx.take_along_axis(position_ids, indices, axis=-1)
+            slots = mx.maximum(mx.cumsum(valid, axis=1) - 1, 0)
+
+        def restore(x):
+            if valid is None:
+                return x
+            return mx.where(valid[..., None], x[rows, slots], 0)
+
+        fa_mask = _create_qwen3_5_attention_mask(h, fa_cache)
         ssm_mask = _create_qwen3_5_ssm_mask(h, cache[self.ssm_idx])
         decode_left_padding = (
             getattr(cache[self.fa_idx], "_qwen3_5_decode_left_padding", None)
@@ -1469,9 +1492,9 @@ class Qwen3_5Model(nn.Module):
                 position_embeddings=position_embeddings,
             )
             if hidden_sink is not None and i in capture_set:
-                hidden_sink.append(h)
+                hidden_sink.append(restore(h))
 
-        return self.norm(h)
+        return restore(self.norm(h))
 
 
 class LanguageModel(nn.Module):
@@ -1488,6 +1511,11 @@ class LanguageModel(nn.Module):
 
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
+
+    @property
+    def supports_uncached_padding(self):
+        # Qwen4 shares this wrapper, but has its own decoder and mask rules.
+        return isinstance(self.model, Qwen3_5Model)
 
     def chunked_prefill_policy(
         self,
@@ -1784,10 +1812,16 @@ class LanguageModel(nn.Module):
         if mask is not None and mask.shape[-1] != inputs.shape[-1]:
             rope_mask = None
 
+        direct = cache is None and self.supports_uncached_padding
         if position_ids is None and (rope_mask is None or rope_mask.ndim == 2):
             batch_size, seq_length = inputs.shape
 
-            if (
+            if direct:
+                # Saved positions belong to a cached prompt, not a new request.
+                position_ids, _ = self.get_rope_index(
+                    inputs, image_grid_thw, video_grid_thw, rope_mask
+                )
+            elif (
                 (
                     cache is not None
                     and cache[self.model.fa_idx] is not None
@@ -1905,6 +1939,7 @@ class LanguageModel(nn.Module):
         out = self.model(
             inputs,
             cache=cache,
+            mask=rope_mask if direct else None,
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             capture_layer_ids=capture_layer_ids,
