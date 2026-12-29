@@ -161,6 +161,29 @@ def test_cli_boolean_and_thinking_flags(entrypoint, default):
     assert error.value.code == 2
 
 
+def test_text_cli_passes_integer_token_ids_for_logit_bias():
+    args = _args(
+        "--gen-kwargs",
+        '{"logit_bias": {"0": -50, "42": 3.5}, "custom": {"42": "text"}}',
+    )
+    with _text_cli(args) as mocks:
+        dispatch.main()
+    kwargs = mocks.generate.call_args.kwargs
+    assert kwargs["logit_bias"] == {0: -50, 42: 3.5}
+    assert kwargs["custom"] == {"42": "text"}
+
+
+@pytest.mark.parametrize(
+    "bias",
+    [{"word": 1}, {"-1": 1}, {"1": 1, "01": 2}, {"1": "bad"}, {"1": True}, [2.5]],
+)
+def test_cli_rejects_invalid_logit_bias_before_loading_the_model(bias, capsys):
+    with pytest.raises(SystemExit) as error:
+        _args("--gen-kwargs", json.dumps({"logit_bias": bias}))
+    assert error.value.code == 2
+    assert "logit_bias" in capsys.readouterr().err
+
+
 @pytest.mark.parametrize(
     "flag,value",
     [(None, None), ("--enable-thinking", True), ("--no-enable-thinking", False)],
