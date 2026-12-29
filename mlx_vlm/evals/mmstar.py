@@ -26,7 +26,7 @@ def extract_answer(predict, answer):
     answer: Ground truth answer (A, B, C, or D)
     Returns: bool: True if answer matches, False otherwise
     """
-    text = predict.lower().replace("\n", " ").strip()
+    text = predict.replace("\n", " ").strip()
     answer_lower = answer.lower()
 
     general_templates = [
@@ -59,10 +59,13 @@ def extract_answer(predict, answer):
     matches = []
 
     for ans in possible_answers:
+        # A lowercase "a" followed by a word is the English article ("it is a
+        # car"), not option A. Matching is case-insensitive otherwise.
+        option = r"(?!(?-i:a\s+[a-z]))a" if ans == "a" else ans
         for pri, template_list in [(2, concluding_templates), (1, general_templates)]:
             for template in template_list:
-                pattern = template.format(ans)
-                for match in re.finditer(pattern, text):
+                pattern = template.format(option)
+                for match in re.finditer(pattern, text, re.IGNORECASE):
                     matches.append((match.end(), ans, pri))
 
     if not matches:
