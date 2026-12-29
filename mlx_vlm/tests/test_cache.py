@@ -5544,6 +5544,81 @@ def test_qsa_indexed_kernel_attends_the_whole_incomplete_tail(block_size, tail, 
     )
 
 
+@pytest.mark.parametrize("initial_offset", [5, 8, 25, 3697])
+@pytest.mark.parametrize("first_chunk", [1, 3])
+def test_rotating_cache_nonzero_initial_offset(initial_offset, first_chunk):
+    """Advancing offset on an empty RotatingKVCache (e.g. warm APC hit in DFlash)
+    must not allocate negative buffer sizes or leak uninitialized slots."""
+    max_size = 8
+    cache = RotatingKVCache(max_size=max_size, keep=0)
+    cache.offset = initial_offset
+
+    # Exercise single-token in-place growth, multi-token concat, and wraparound.
+    expected = []
+    token_id = initial_offset
+    for chunk in [first_chunk, 1, 1, 2, 1, max_size + 2, 1]:
+        kv = mx.arange(token_id, token_id + chunk, dtype=mx.float32).reshape(
+            1, 1, chunk, 1
+        )
+        keys, values = cache.update_and_fetch(kv, kv)
+        for t in range(token_id, token_id + chunk):
+            expected.append(t)
+        if chunk == 1 and len(expected) > max_size:
+            expected = expected[-max_size:]
+        elif chunk > 1 and len(expected) > max_size + chunk - 1:
+            expected = expected[-(max_size + chunk - 1) :]
+        token_id += chunk
+
+        assert cache.offset == token_id
+        assert cache.size() == min(len(expected), max_size)
+        assert sorted(keys[0, 0, :, 0].tolist()) == expected
+        assert sorted(values[0, 0, :, 0].tolist()) == expected
+
+    # Snapshot / restore preserves both logical offset and stored count.
+    restored = RotatingKVCache.from_state(cache.state, cache.meta_state)
+    assert restored.offset == cache.offset
+    assert restored.size() == cache.size()
+    kv = mx.array([[[[float(token_id)]]]], dtype=mx.float32)
+    k_orig, _ = cache.update_and_fetch(kv, kv)
+    k_rest, _ = restored.update_and_fetch(kv, kv)
+    assert mx.array_equal(k_orig, k_rest)
+
+
+def test_rotating_cache_trim_with_nonzero_initial_offset():
+    cache = RotatingKVCache(max_size=8, keep=0)
+    cache.offset = 3000
+    kv = mx.ones((1, 1, 1, 2), dtype=mx.float32)
+    keys, _ = cache.update_and_fetch(kv, kv)
+    assert keys.shape == (1, 1, 1, 2)
+    assert cache.is_trimmable()
+    assert cache.trim(5) == 1
+    assert cache.offset == 3000
+    assert cache.size() == 0
+    assert cache.state[0].shape == (1, 1, 0, 2)
+
+
+def test_buffered_rotating_cache_nonzero_initial_offset():
+    cache = BufferedRotatingKVCache(max_size=8, keep=0, buffer_size=4)
+    cache.offset = 3696
+    assert cache.size() == 0
+    assert cache.make_mask(1) is None
+
+    kv = mx.ones((1, 1, 1, 2), dtype=mx.float32)
+    keys, _ = cache.update_and_fetch(kv, kv)
+    assert keys.shape == (1, 1, 1, 2)
+    assert cache.start_position == 3696
+    assert cache.offset == 3697
+    assert cache.size() == 1
+    assert cache.make_mask(1) is None
+
+    empty_rot = RotatingKVCache(max_size=8, keep=0)
+    empty_rot.offset = 3696
+    converted = BufferedRotatingKVCache.from_cache(empty_rot, buffer_size=4)
+    assert converted.offset == 3696
+    assert converted.start_position == 3696
+    assert converted.make_mask(1) is None
+
+
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
 @pytest.mark.parametrize("original_format", [False, True])
 def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoint):

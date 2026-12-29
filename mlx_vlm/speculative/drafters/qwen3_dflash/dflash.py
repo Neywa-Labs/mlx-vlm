@@ -88,6 +88,12 @@ class DFlashAttention(nn.Module):
                     )
                 S = x_ctx.shape[1]
                 cache.offset += skip
+                if hasattr(cache, "_start_offset"):
+                    cache._start_offset += skip
+                if getattr(cache, "keys", None) is None and hasattr(
+                    cache, "start_position"
+                ):
+                    cache.start_position += skip
 
         # Project context and proposal separately so only context KV
         queries = self.q_proj(x)

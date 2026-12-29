@@ -331,6 +331,10 @@ def _position_draft_caches(draft, prompt_cache, draft_caches, hidden_rows):
         start = max(0, length - row.shape[1])
         for entry in cache:
             entry.offset = start
+            if getattr(entry, "keys", None) is None and hasattr(
+                entry, "start_position"
+            ):
+                entry.start_position = start
 
 
 class DFlashBatch:

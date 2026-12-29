@@ -191,6 +191,12 @@ class DFlash2DraftModel(DFlashDraftModel):
         skip = hidden.shape[1] - self.prefill_context_limit
         for entry in cache:
             entry.offset += skip
+            if hasattr(entry, "_start_offset"):
+                entry._start_offset += skip
+            if getattr(entry, "keys", None) is None and hasattr(
+                entry, "start_position"
+            ):
+                entry.start_position += skip
         return hidden[:, skip:]
 
     def validate_target_compatibility(self, target_model) -> None:
