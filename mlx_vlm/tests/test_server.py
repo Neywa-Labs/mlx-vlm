@@ -36,6 +36,7 @@ import pytest
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
 from huggingface_hub import scan_cache_dir
+from jinja2.exceptions import TemplateError
 from PIL import Image
 from transformers.utils.chat_parsing import ResponseParser, parse_response
 
@@ -5771,6 +5772,66 @@ class TestCompaction:
         assert mocked.generate.call_count == 1
         assert "Conversation handoff" not in mocked.generate.call_args.kwargs["prompt"]
 
+    @pytest.mark.parametrize("exchanges", [2, 3])
+    def test_chat_overflow_tool_groups_require_user(
+        self, mocked, client, monkeypatch, exchanges
+    ):
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", 2048)
+
+        def render(processor, config, messages, **kw):
+            if not any(item["role"] == "user" for item in messages):
+                raise TemplateError("No user query found in messages.")
+            return json.dumps(messages)
+
+        mocked.template.side_effect = render
+        history = [_msg("Inspect the forecast.")]
+        for i in range(exchanges):
+            call = dict(
+                id=f"call_{i}",
+                type="function",
+                function=dict(name="get_weather", arguments="{}"),
+            )
+            history.append(_msg("", "assistant", tool_calls=[call]))
+            history.append(_msg("forecast " * 500, "tool", tool_call_id=call["id"]))
+
+        response = _post(client, messages=history, tools=[_tool()], max_tokens=64)
+        assert response.status_code == 200, response.text
+        prompt = mocked.generate.call_args.kwargs["prompt"]
+        messages = json.loads(prompt)
+        assert [m for m in messages if m["role"] == "user"] == history[:1]
+        assert "Conversation handoff" in prompt
+        assert messages[-2]["tool_calls"][0]["id"] == history[-1]["tool_call_id"]
+        assert messages[-1]["content"] == history[-1]["content"]
+        assert len(prompt) // 4 + 64 <= 2048
+
+    @pytest.mark.parametrize("fits", [True, False])
+    def test_chat_compaction_template_requires_alternating_roles(
+        self, mocked, client, monkeypatch, fits
+    ):
+        monkeypatch.setattr(server.runtime.config, "max_kv_size", 1024)
+
+        def render(processor, config, messages, **kw):
+            for i, message in enumerate(messages):
+                if message["role"] != ("user" if i % 2 == 0 else "assistant"):
+                    raise TemplateError("Conversation roles must alternate")
+            return json.dumps(messages)
+
+        mocked.template.side_effect = render
+        history = [
+            _msg("x" * (3300 if fits else 4800)),
+            _msg("Noted.", "assistant"),
+            _msg("Continue"),
+        ]
+        response = _post(client, messages=history, max_tokens=64)
+        if fits:
+            assert response.status_code == 200, response.text
+            mocked.generate.assert_called_once()
+            assert json.loads(mocked.generate.call_args.kwargs["prompt"]) == history
+        else:
+            assert response.status_code == 400, response.text
+            assert "chat template" in response.json()["detail"]
+            mocked.generate.assert_not_called()
+
     def test_distributed_chat_never_restores_rank_local_compaction_cache(
         self, mocked, client, monkeypatch
     ):
@@ -6448,7 +6509,8 @@ class TestCompaction:
                         for _ in range(240):
                             assert process.poll() is None, log_path.read_text()
                             try:
-                                if client.get("/health", timeout=1).is_success:
+                                health = client.get("/health", timeout=1)
+                                if health.is_success and health.json()["model_ready"]:
                                     break
                             except httpx2.TransportError:
                                 pass
@@ -6503,19 +6565,24 @@ class TestCompaction:
             )
         ]
 
-    @pytest.mark.parametrize("real_server", [4096, 8192], indirect=True)
-    def test_real_oversized_tool_recovery_and_unload(self, real_server):
+    @pytest.mark.parametrize(
+        "real_server, sizes",
+        [(4096, [10000]), (8192, [10000]), (8192, [2500, 2500])],
+        indirect=["real_server"],
+    )
+    def test_real_oversized_tool_recovery_and_unload(self, real_server, sizes):
         with real_server() as client:
             messages = [
                 _msg(
                     "Project ORCHID. Read this tool output and repeat the project code."
                 )
             ]
-            messages += _response_items_to_chat(
-                _function_result(
-                    "OCR evidence " * 10000, name="get_weather", call_id="page"
-                )
-            )[0]
+            for i, size in enumerate(sizes):
+                messages += _response_items_to_chat(
+                    _function_result(
+                        "OCR evidence " * size, name="get_weather", call_id=f"page{i}"
+                    )
+                )[0]
             payload = dict(
                 model=client.model,
                 messages=messages,
