@@ -34,17 +34,19 @@ class Model(Qwen3VLModel):
         pixel_values: Optional[mx.array] = None,
         image_grid_thw: Optional[mx.array] = None,
         video_grid_thw: Optional[mx.array] = None,
+        pixel_values_videos: Optional[mx.array] = None,
     ) -> mx.array:
         features = self.get_input_embeddings(
             input_ids=input_ids,
             pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
             mask=attention_mask,
         )
 
         language_model = self.language_model
-        if pixel_values is not None:
+        if pixel_values is not None or pixel_values_videos is not None:
             language_model._rope_deltas = None
             language_model._position_ids = None
 
@@ -97,12 +99,14 @@ class Model(Qwen3VLModel):
         pixel_values: Optional[mx.array] = None,
         image_grid_thw: Optional[mx.array] = None,
         video_grid_thw: Optional[mx.array] = None,
+        pixel_values_videos: Optional[mx.array] = None,
         **kwargs,
     ) -> EmbeddingOutput:
         hidden_states = self._last_hidden_state(
             input_ids,
             attention_mask=attention_mask,
             pixel_values=pixel_values,
+            pixel_values_videos=pixel_values_videos,
             image_grid_thw=image_grid_thw,
             video_grid_thw=video_grid_thw,
         )
