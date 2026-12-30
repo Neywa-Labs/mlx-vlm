@@ -37,6 +37,7 @@ async def response(request):
         AudioTranscriptionRequest,
         _audio_analysis_events,
         _form_bool,
+        _form_hotwords,
         _form_transcript_mode,
     )
 
@@ -65,6 +66,7 @@ async def response(request):
         model=model,
         language=form.get("language"),
         prompt=form.get("prompt"),
+        hotwords=_form_hotwords(form),
         transcript_mode=_form_transcript_mode(form),
         word_timestamps=True,
         stream=False,
