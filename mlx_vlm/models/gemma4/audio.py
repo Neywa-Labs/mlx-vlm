@@ -267,25 +267,7 @@ class AudioAttention(nn.Module):
         self.q_scale = (self.head_dim**-0.5) / math.log(2)
         self.k_scale = math.log(1 + math.e) / math.log(2)
 
-        # Relative position embedding internals (reusing AudioRelativePositionEmbedding logic)
-        self._rel_pos = AudioRelativePositionEmbedding.__new__(
-            AudioRelativePositionEmbedding
-        )
-        self._rel_pos.num_heads = self.num_heads
-        self._rel_pos.channels = self.hidden_size
-        self._rel_pos.head_dim = self.head_dim
-        self._rel_pos.max_backward = self.max_past_horizon
-        self._rel_pos.max_forward = self.max_future_horizon
-        min_timescale = 1.0
-        max_timescale = 10000.0
-        num_timescales = self.hidden_size // 2
-        log_timescale_increment = math.log(max_timescale / min_timescale) / max(
-            num_timescales - 1, 1
-        )
-        inv_timescales = min_timescale * mx.exp(
-            mx.arange(num_timescales) * -log_timescale_increment
-        )
-        self._rel_pos._inv_timescales = inv_timescales.reshape(1, 1, num_timescales)
+        self._rel_pos = AudioRelativePositionEmbedding(config)
         # Override pos_proj to use our relative_k_proj
         self._rel_pos.pos_proj = self.relative_k_proj
 

@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from mlx_vlm import load
 from mlx_vlm.apc_coordinator import PrefillMemoryPlan
@@ -122,6 +123,15 @@ def test_gemma4_audio_causal_mask_matches_transformers_predicate():
             for q in range(chunk_size)
         ]
         assert mask.tolist() == expected, (chunk_size, context_left, context_right)
+
+
+def test_gemma4_audio_encoder_can_be_frozen_for_training():
+    from mlx_vlm.models.gemma4.audio import AudioEncoder
+    from mlx_vlm.models.gemma4.config import AudioConfig
+
+    encoder = AudioEncoder(AudioConfig(num_hidden_layers=1))
+    encoder.freeze()
+    assert not tree_flatten(encoder.trainable_parameters())
 
 
 class TestMiniCPMOTTS(unittest.TestCase):
