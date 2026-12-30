@@ -20,9 +20,9 @@ def _get_llama_4_attn_scale(size, offset, beta: float, max_position_embeddings: 
     if isinstance(offset, mx.array) and offset.ndim > 0:
         offset = offset[:, None]
 
-    scaling = 1 + beta * mx.log(
-        1 + mx.floor((mx.arange(size) + offset) / max_position_embeddings)
-    )
+    # Left padding has negative positions, where the log would be -inf.
+    positions = mx.maximum(mx.arange(size) + offset, 0)
+    scaling = 1 + beta * mx.log(1 + mx.floor(positions / max_position_embeddings))
     if scaling.ndim == 2:
         return scaling[:, None, :, None]
     else:

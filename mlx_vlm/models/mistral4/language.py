@@ -4,17 +4,9 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ..base import create_attention_mask, scaled_dot_product_attention
+from ..ministral3.language import _get_llama_4_attn_scale
 from ..rope_utils import initialize_rope
 from ..switch_layers import SwitchGLU
-
-
-def _get_llama_4_attn_scale(
-    start: int, stop: int, beta: float, max_position_embeddings: int
-):
-    scaling = 1 + beta * mx.log(
-        1 + mx.floor(mx.arange(start, stop) / max_position_embeddings)
-    )
-    return scaling[:, None]
 
 
 class Mistral4Attention(nn.Module):
@@ -260,22 +252,14 @@ class Mistral4Model(nn.Module):
             cache = [None] * len(self.layers)
 
         # Compute cache offset for attention scaling
-        cache_offset = 0
-        if cache[0] is not None:
-            offset = cache[0].offset
-            if isinstance(offset, int):
-                cache_offset = offset
-            elif isinstance(offset, mx.array):
-                cache_offset = (offset if offset.ndim == 0 else offset[0]).item()
-            else:
-                raise ValueError(f"Unexpected cache offset type: {type(offset)}")
+        offset = cache[0].offset if cache[0] is not None else 0
 
         mask = create_attention_mask(h, cache[0])
 
         # Llama-4 position-dependent attention scaling
         attn_scale = _get_llama_4_attn_scale(
-            cache_offset,
-            cache_offset + h.shape[1],
+            h.shape[1],
+            offset,
             self.config.rope_parameters["llama_4_scaling_beta"],
             self.config.rope_parameters["original_max_position_embeddings"],
         ).astype(h.dtype)

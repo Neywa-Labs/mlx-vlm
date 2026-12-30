@@ -3188,6 +3188,31 @@ def test_flint_padded_batch_matches_individual_decoding(flint_model):
         )
 
 
+@pytest.mark.parametrize("name", ["ministral3", "mistral4"])
+def test_mistral_padded_batch_matches_individual_prefill(name):
+    from mlx_vlm.models.cache import BatchKVCache
+
+    case = model_case(f"TestModels.{name}")
+    text = case["config"]["text_config"]
+    text.update(hidden_size=64, num_hidden_layers=2, vocab_size=64)
+    text.update(intermediate_size=64, num_attention_heads=4, num_key_value_heads=4)
+    text["rope_parameters"]["original_max_position_embeddings"] = 4
+    if name == "ministral3":
+        text["head_dim"] = 16
+    module = importlib.import_module("mlx_vlm.models.mistral3")
+    mx.random.seed(0)
+    model = module.LanguageModel(build_config(module, text, "TextConfig"))
+
+    ids = mx.array([[0, 0, 0, 1, 2], [3, 4, 5, 6, 7]])
+    cache = [BatchKVCache([3, 0]) for _ in model.layers]
+    actual = model(ids, cache=cache).logits[:, -1]
+    for row, pad in enumerate([3, 0]):
+        expected = model(ids[row : row + 1, pad:]).logits[:, -1]
+        np.testing.assert_allclose(
+            np.array(actual[row : row + 1]), np.array(expected), atol=1e-4
+        )
+
+
 @pytest.mark.parametrize("with_bias", [False, True])
 @pytest.mark.parametrize("quantized", [False, True])
 def test_flint_checkpoint_strict_loading_and_roundtrip(
