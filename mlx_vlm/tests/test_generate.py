@@ -2504,6 +2504,61 @@ def test_mixed_apc_batch_zero_fills_media_kwargs_for_text_only_rows():
     ]
 
 
+def test_mixed_apc_batch_zero_fills_mm_token_type_ids_for_warm_text_only_row():
+    bg = object.__new__(BatchGenerator)
+    bg.apc_manager = object()
+    bg.model = SimpleNamespace(layers=[object()])
+    bg.prefill_step_size = None
+    bg.kv_bits = None
+    bg.kv_group_size = 64
+    bg.kv_quant_scheme = "affine"
+    bg._wire_stack = None
+
+    captured = {}
+
+    def fake_prompt_batch(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    sequences = [
+        (1, list(range(6)), 1, {"inputs_embeds": mx.ones((1, 6, 4))}, [], None),
+        (
+            2,
+            list(range(4)),
+            1,
+            {
+                "inputs_embeds": mx.ones((1, 4, 4)),
+                "mm_token_type_ids": mx.array([[0, 1, 1, 0]], dtype=mx.int32),
+            },
+            [],
+            None,
+        ),
+    ]
+    picks = [
+        {
+            "matched_blocks": [],
+            "prefix_len": 4,
+            "extra_hash": 7,
+            "full_input_ids": list(range(6)),
+        },
+        None,
+    ]
+
+    with (
+        patch.object(BatchGenerator, "_apc_pick_for", side_effect=picks),
+        patch.object(
+            ar_module._apc, "make_warm_batch_kv_cache_multi", return_value=([], 4)
+        ),
+        patch.object(generate_module, "PromptProcessingBatch", fake_prompt_batch),
+    ):
+        bg._build_mixed_prompt_batch(sequences)
+
+    assert captured["prompt_kwargs"]["mm_token_type_ids"].tolist() == [
+        [0, 0, 0, 0],
+        [0, 1, 1, 0],
+    ]
+
+
 def test_apc_pick_rejects_image_tokens_and_releases_blocks():
     block_size = 4
     image_token_id = 99
