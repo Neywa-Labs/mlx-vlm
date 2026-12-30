@@ -1278,23 +1278,25 @@ class ShardedEmbedding(nn.Module):
         host_indices = [int(index) for index in flat.tolist()]
         if not host_indices:
             return self.shards[0](flat).reshape(*indices.shape, self.dims)
-        if any(index < 0 or index >= self.shard_offsets[-1] for index in host_indices):
-            raise IndexError("embedding index is outside the sharded vocabulary")
 
-        shard_indices = [
-            bisect_right(self.shard_offsets, index) - 1 for index in host_indices
-        ]
+        shard_offsets = self.shard_offsets
+        vocab_size = shard_offsets[-1]
+        buckets: dict[int, tuple[list[int], list[int]]] = {}
+        for position, index in enumerate(host_indices):
+            if index < 0 or index >= vocab_size:
+                raise IndexError("embedding index is outside the sharded vocabulary")
+            shard_index = bisect_right(shard_offsets, index) - 1
+            local_index = index - shard_offsets[shard_index]
+            bucket = buckets.get(shard_index)
+            if bucket is None:
+                buckets[shard_index] = ([position], [local_index])
+            else:
+                bucket[0].append(position)
+                bucket[1].append(local_index)
+
         result = None
-        for shard_index in sorted(set(shard_indices)):
-            positions_list = [
-                position
-                for position, current_shard in enumerate(shard_indices)
-                if current_shard == shard_index
-            ]
-            local_indices = [
-                host_indices[position] - self.shard_offsets[shard_index]
-                for position in positions_list
-            ]
+        for shard_index in sorted(buckets):
+            positions_list, local_indices = buckets[shard_index]
             positions = mx.array(positions_list, dtype=mx.int32)
             values = self.shards[shard_index](mx.array(local_indices, dtype=mx.int32))
             if result is None:

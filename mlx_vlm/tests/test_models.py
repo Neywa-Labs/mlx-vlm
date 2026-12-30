@@ -11303,6 +11303,115 @@ def test_qwen4_ngram_offloading_validates_shape(tmp_path):
         load_model(tmp_path)
 
 
+@pytest.mark.parametrize("quantized", [False, True], ids=["dense", "affine4_g32"])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_qwen4_sharded_embedding_lookup_and_empty(quantized, dtype):
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    table = ShardedEmbedding(10, 32, 3)
+    assert table.shard_sizes == (4, 3, 3)
+    full = (
+        mx.arange(10 * 32, dtype=mx.float32).reshape(10, 32) * 0.03125 - 2.0
+    ).astype(dtype)
+    for shard, start, stop in zip(
+        table.shards, table.shard_offsets[:-1], table.shard_offsets[1:]
+    ):
+        shard.weight = full[start:stop]
+    if quantized:
+        nn.quantize(table, group_size=32, bits=4, mode="affine")
+        assert all(isinstance(shard, nn.QuantizedEmbedding) for shard in table.shards)
+
+    oracle = mx.concatenate(
+        [
+            shard(mx.arange(size, dtype=mx.int32))
+            for shard, size in zip(table.shards, table.shard_sizes)
+        ],
+        axis=0,
+    )
+
+    ids = mx.array([[9, 4, 0, 9, 3, 6], [7, 4, 0, 7, 9, 3]], dtype=mx.int32)
+    actual = table(ids)
+    assert actual.shape == (2, 6, 32)
+    assert actual.dtype == oracle.dtype
+    assert mx.array_equal(actual, oracle[ids])
+
+    strided = ids[:, ::2].T
+    actual_strided = table(strided)
+    assert actual_strided.shape == (*strided.shape, 32)
+    assert actual_strided.dtype == oracle.dtype
+    assert mx.array_equal(actual_strided, oracle[strided])
+
+    singleton = mx.array([6], dtype=mx.int32)
+    actual_singleton = table(singleton)
+    assert actual_singleton.shape == (1, 32)
+    assert actual_singleton.dtype == oracle.dtype
+    assert mx.array_equal(actual_singleton, oracle[singleton])
+
+    empty_1d = mx.array([], dtype=mx.int32)
+    actual_empty_1d = table(empty_1d)
+    assert actual_empty_1d.shape == (0, 32)
+    assert actual_empty_1d.dtype == oracle.dtype
+
+    empty_3d = mx.zeros((2, 0, 3), dtype=mx.int32)
+    actual_empty_3d = table(empty_3d)
+    assert actual_empty_3d.shape == (2, 0, 3, 32)
+    assert actual_empty_3d.dtype == oracle.dtype
+
+
+def test_qwen4_sharded_embedding_invalid_before_gather_and_rebind():
+    from mlx_vlm.models.qwen4_exp.language import ShardedEmbedding
+
+    table = ShardedEmbedding(7, 8, 3)
+    calls = []
+
+    class _RecordingShard(nn.Module):
+        def __init__(self, idx, shard):
+            super().__init__()
+            self.idx = idx
+            self.shard = shard
+
+        def __call__(self, x):
+            calls.append(self.idx)
+            return self.shard(x)
+
+    table.shards = [_RecordingShard(i, shard) for i, shard in enumerate(table.shards)]
+
+    invalid_inputs = [
+        mx.array([0, -1, 6], dtype=mx.int32),
+        mx.array([6, 7], dtype=mx.int32),
+        mx.array([0, (1 << 32) + 1], dtype=mx.int64),
+        mx.array(np.array([0, (1 << 63) + 1], dtype=np.uint64)),
+    ]
+    for bad in invalid_inputs:
+        with pytest.raises(
+            IndexError, match="embedding index is outside the sharded vocabulary"
+        ):
+            table(bad)
+    assert calls == []
+
+    _ = table(mx.array([6, 0, 5, 2], dtype=mx.int32))
+    assert calls == [0, 2]
+
+    rebound_sizes = (1, 5, 2)
+    rebound_offsets = (0, 1, 6, 8)
+    rebound_full = mx.arange(8 * 8, dtype=mx.float32).reshape(8, 8)
+    rebound_shards = []
+    for start, stop in zip(rebound_offsets[:-1], rebound_offsets[1:]):
+        shard = nn.Embedding(stop - start, 8)
+        shard.weight = rebound_full[start:stop]
+        rebound_shards.append(shard)
+    table.shard_sizes = rebound_sizes
+    table.shard_offsets = rebound_offsets
+    table.shards = rebound_shards
+
+    ids = mx.array([[7, 0, 5, 1, 6, 5]], dtype=mx.int32)
+    assert mx.array_equal(table(ids), rebound_full[ids])
+    with pytest.raises(
+        IndexError, match="embedding index is outside the sharded vocabulary"
+    ):
+        table(mx.array([0, 8], dtype=mx.int32))
+
+
 @pytest.mark.parametrize("case", regression_cases("qwen4"), ids=lambda c: c["id"])
 def test_qwen4_rope_and_gate_defaults(case):
     module = importlib.import_module("mlx_vlm.models." + case["module"])
