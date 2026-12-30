@@ -214,6 +214,10 @@ class Resampler(nn.Module):
 
 
 class Model(nn.Module):
+    # 50 speech tokens are two seconds.
+    min_speech_tokens = 50
+    speech_end_tokens = ("<|tts_eos|>",)
+
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
@@ -557,7 +561,7 @@ class Model(nn.Module):
     ) -> tuple[int, int]:
         ids = _to_numpy(input_ids).reshape(-1)
         start_positions = np.where(ids == tts_start_id)[0]
-        end_positions = np.where(ids == tts_end_id)[0]
+        end_positions = np.where(np.isin(ids, tts_end_id))[0]
         if len(start_positions) == 0:
             raise ValueError(
                 "Could not find <|tts_bos|> in the generated "
@@ -645,7 +649,7 @@ class Model(nn.Module):
             inputs_embeds=inputs_embeds,
             eos_token=self.tts.config.num_audio_tokens - 1,
             # Suppress early EOS, while respecting a smaller generation budget.
-            min_new_token=min(50, tts_max_new_token),
+            min_new_token=min(self.min_speech_tokens, tts_max_new_token),
             max_new_token=tts_max_new_token,
             sampling_params=tts_sampling_params,
         )
@@ -673,7 +677,7 @@ class Model(nn.Module):
     def validate_audio_generation(self, *, audio=None, ref_audio_path=None):
         if not self.supports_audio_generation:
             raise ValueError(
-                "This MiniCPM-o checkpoint has no TTS weights. Convert openbmb/MiniCPM-o-4_5 with the current converter."
+                "This MiniCPM-o checkpoint has no TTS weights. Convert the original openbmb model with the current converter."
             )
         reference = self._ref_audio_path(audio, ref_audio_path)
         if reference is None:
@@ -736,7 +740,12 @@ class Model(nn.Module):
         tts_bound = self.find_tts_bound(
             full_input_ids,
             self._token_id(tokenizer, "tts_start_id", "<|tts_bos|>"),
-            self._token_id(tokenizer, "tts_end_id", "<|tts_eos|>"),
+            [
+                self._token_id(
+                    tokenizer, "tts_end_id" if token == "<|tts_eos|>" else "", token
+                )
+                for token in self.speech_end_tokens
+            ],
         )
         if tts_bound[0] < input_ids.shape[1]:
             raise ValueError(

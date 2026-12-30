@@ -66,6 +66,7 @@ MODEL_CONFIG = {
     "qwen4_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_omni_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpmo": MessageFormat.IMAGE_TOKEN,
+    "minicpmo5_5": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpmv4_6": MessageFormat.IMAGE_TOKEN_WRAPPED,
     "minicpmv4_7": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpm_ocr": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -375,7 +376,10 @@ class MessageFormatter:
             explicit_images = _content_media_count(
                 prompt, ("image", "image_url", "input_image")
             )
-            if not explicit_images:
+            if not explicit_images and not (
+                self.model_name == "minicpmo5_5"
+                and _content_media_count(prompt, _AUDIO_PARTS)
+            ):
                 prompt = extract_text_from_content(prompt)
             elif role == "user" and not skip_image_token:
                 num_images = max(num_images, explicit_images)
@@ -503,9 +507,11 @@ class MessageFormatter:
         )
 
     @staticmethod
-    def _content_parts(prompt, text_builder, image_builder, include_images):
+    def _content_parts(
+        prompt, text_builder, image_builder, include_images, audio_builder=None
+    ):
         """Render content directly with the model's text and image markers."""
-        if not isinstance(prompt, list) or not include_images:
+        if not isinstance(prompt, list) or not (include_images or audio_builder):
             return [text_builder(extract_text_from_content(prompt))], 0
         parts, image_count = [], 0
         for item in prompt:
@@ -515,6 +521,8 @@ class MessageFormatter:
             if kind in ("image", "image_url", "input_image"):
                 parts.append(image_builder(image_count))
                 image_count += 1
+            elif audio_builder and kind in _AUDIO_PARTS:
+                parts.append(audio_builder())
             elif kind in ("text", "input_text", "output_text"):
                 text = item.get("text") or item.get("content", "")
                 if text:
@@ -544,7 +552,17 @@ class MessageFormatter:
             MessageBuilder.text_message,
             lambda _: image_builder(),
             role == "user" and not skip_image_token,
+            # This family keeps each recording next to the text that describes it.
+            (
+                MessageBuilder.audio_message
+                if self.model_name == "minicpmo5_5"
+                and role == "user"
+                and not skip_audio_token
+                and _content_media_count(prompt, _AUDIO_PARTS) <= num_audios
+                else None
+            ),
         )
+        num_audios -= sum(part.get("type") == "audio" for part in content)
 
         if role == "user" and not skip_image_token and num_images > 0:
             image_tokens = [image_builder()] * (num_images - explicit_images)
@@ -552,7 +570,7 @@ class MessageFormatter:
 
         if role == "user" and not skip_audio_token and num_audios > 0:
             audio_tokens = [MessageBuilder.audio_message()] * num_audios
-            if self.model_name in ("lfm3_audio", "lfm3_omni"):
+            if self.model_name in ("lfm3_audio", "lfm3_omni", "minicpmo5_5"):
                 # Keep audio before trailing text, or after all media when
                 # there is no trailing text. Images may be interleaved with text.
                 split = len(content)
@@ -1098,7 +1116,7 @@ def apply_chat_template(
     model_type = config["model_type"]
     if "UnlimitedSVGForCausalLM" in (config.get("architectures") or ()):
         model_type = "unlimited_svg"
-    elif model_type.lower() == "deepseek_vl_v2":
+    elif model_type.lower() in ("deepseek_vl_v2", "minicpmo"):
         from .utils import get_model_type
 
         model_type = get_model_type(config)

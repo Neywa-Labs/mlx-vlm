@@ -34,8 +34,9 @@ class CanvasRoPE:
             self.config.slice_end_id,
             self.config.image_start_id,
             self.config.image_end_id,
-            self.config.newline_id,
         )
+        # A newline may stand between two frames, but it is text, not part of one.
+        gap_markers = (*markers, self.config.newline_id)
         slice_start_id = markers[0]
         seq_len = len(input_ids)
         groups = []
@@ -55,7 +56,7 @@ class CanvasRoPE:
                 frame = (modality, crop[0], crop[1], open_slices)
                 gap = input_ids[previous_end_idx : crop[0] - 1]
                 adjacent = bool(groups) and all(
-                    (token_id in markers for token_id in gap)
+                    (token_id in gap_markers for token_id in gap)
                 )
                 if adjacent:
                     groups[-1][1].append(frame)

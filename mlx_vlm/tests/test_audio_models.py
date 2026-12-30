@@ -19,6 +19,7 @@ from unittest.mock import Mock, patch
 import mlx.core as mx
 import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from mlx_vlm import load
 from mlx_vlm.apc_coordinator import PrefillMemoryPlan
@@ -1885,3 +1886,248 @@ def test_omni_mixed_warm_and_cold_cache_matches_full_prompt(prefix):
     np.testing.assert_allclose(
         _host(sampled_logprobs[0]), _host(expected), atol=0.005, rtol=0.001
     )
+
+
+def _minicpmo5_5_config(**overrides):
+    from mlx_vlm.tests.test_models import model_case
+
+    return {**model_case("minicpmo5_5")["config"], **overrides}
+
+
+def _minicpmo5_5_model():
+    from mlx_vlm.utils import get_model_and_args
+
+    config = _minicpmo5_5_config()
+    module, _ = get_model_and_args(config)
+    return module, module.Model(module.ModelConfig.from_dict(config))
+
+
+def test_minicpmo_checkpoints_dispatch_by_text_model_type():
+    from mlx_vlm.utils import get_model_type
+
+    assert get_model_type({"model_type": "minicpmo"}) == "minicpmo"
+    assert (
+        get_model_type(
+            {"model_type": "minicpmo", "text_model_type": "qwen3_5_moe_text"}
+        )
+        == "minicpmo5_5"
+    )
+
+
+def test_minicpmo5_5_sanitize_maps_checkpoint_names_and_is_idempotent():
+    _, model = _minicpmo5_5_model()
+    expected = dict(tree_flatten(model.parameters()))
+    names = {
+        "language_model.model.": "llm.model.",
+        "language_model.lm_head.": "llm.lm_head.",
+        "vision_tower.": "vpm.",
+        "merger.": "resampler.",
+        "audio_tower.": "apm.",
+    }
+    source = {}
+    for key, value in expected.items():
+        if ".switch_mlp." in key:
+            continue
+        if key.endswith("linear_attn.conv1d.weight"):
+            value = value.moveaxis(1, 2)
+        if key.startswith("audio_tower.conv"):
+            value = value.transpose(0, 2, 1) if key.endswith("weight") else value
+        for target, prefix in names.items():
+            if key.startswith(target):
+                key = prefix + key[len(target) :]
+                break
+        source[key] = value
+    for layer in range(2):
+        experts = f"language_model.model.layers.{layer}.mlp.switch_mlp"
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            for index, value in enumerate(expected[f"{experts}.{name}.weight"]):
+                source[
+                    f"llm.model.layers.{layer}.mlp.experts.{index}.{name}.weight"
+                ] = value
+    # Present in the checkpoint, unused by its own inference code.
+    source["tts.projector_spk_norm.weight"] = mx.zeros((16,))
+
+    converted = model.sanitize(source)
+    assert {k: v.shape for k, v in converted.items()} == {
+        k: v.shape for k, v in expected.items()
+    }
+    # Checkpoint RMSNorm weights are stored around zero.
+    norm = "language_model.model.layers.0.input_layernorm.weight"
+    assert mx.allclose(converted[norm], expected[norm] + 1).item()
+    again = model.sanitize(dict(converted))
+    assert again.keys() == converted.keys()
+    assert all(mx.array_equal(again[k], converted[k]).item() for k in converted)
+
+
+def test_minicpmo5_5_audio_encoder_sees_only_current_and_past_chunks():
+    _, model = _minicpmo5_5_model()
+    assert model.config.audio_config.chunk_frames == 50
+    mx.eval(model.parameters())
+    mel = mx.random.normal((1, 8, 200))
+    changed = mx.concatenate([mel[:, :, :104], mel[:, :, 104:] + 3], axis=-1)
+    lengths = mx.array([200])
+    first, second = (model.audio_tower(x, lengths) for x in (mel, changed))
+    assert mx.allclose(first[:, :50], second[:, :50], atol=1e-5).item()
+    assert not mx.allclose(first[:, 60:], second[:, 60:], atol=1e-3).item()
+
+
+def test_minicpmo5_5_merges_audio_into_its_placeholders():
+    _, model = _minicpmo5_5_model()
+    mx.eval(model.parameters())
+    ids = mx.arange(1, 25)[None]
+    audio = {
+        "audio_features": mx.random.normal((1, 8, 100)),
+        "audio_feature_lens": [[100]],
+        "audio_bounds": [np.array([[4, 14]])],
+    }
+    text = model.get_input_embeddings(ids).inputs_embeds
+    mixed = model.get_input_embeddings(ids, **audio).inputs_embeds
+    same = mx.all(text == mixed, axis=-1)[0].tolist()
+    assert [i for i, equal in enumerate(same) if not equal] == list(range(4, 14))
+    assert model(ids, **audio).logits.shape == (1, 24, 64)
+
+    audio["audio_bounds"] = [np.array([[4, 13]])]
+    with pytest.raises(ValueError, match="placeholders"):
+        model.get_input_embeddings(ids, **audio)
+
+
+def test_minicpmo5_5_keeps_audio_and_speech_unquantized():
+    _, model = _minicpmo5_5_model()
+    predicate = model.quant_predicate
+    assert not predicate("tts.model.layers.0.mlp.up_proj", None)
+    assert not predicate("audio_tower.layers.0.fc1", None)
+    assert predicate("language_model.model.layers.0.mlp.switch_mlp.up_proj", None)
+
+
+def test_minicpmo5_5_prompt_parts_follow_the_checkpoint_template():
+    from mlx_vlm.prompt_utils import apply_chat_template
+
+    config = {"model_type": "minicpmo", "text_model_type": "qwen3_5_moe_text"}
+    [message] = apply_chat_template(
+        None, config, "Hi", num_images=1, num_audios=1, return_messages=True
+    )
+    assert [part["type"] for part in message["content"]] == ["image", "audio", "text"]
+
+
+def test_minicpmo5_5_newline_after_an_image_is_text():
+    from types import SimpleNamespace
+
+    from mlx_vlm.models.minicpmv4_7.rope import CanvasRoPE
+
+    ids = SimpleNamespace(
+        slice_start_id=1,
+        slice_end_id=2,
+        image_start_id=3,
+        image_end_id=4,
+        newline_id=5,
+    )
+    # <image> x x </image> \n <image> x x </image> \n text
+    input_ids = [3, 9, 9, 4, 5, 3, 9, 9, 4, 5, 8]
+    kinds = [0, 1, 1, 0, 0, 0, 1, 1, 0, 0, 0]
+    [(start, end, frames)] = CanvasRoPE(ids)._group_visual_frames(input_ids, kinds)
+    assert (start, end) == (0, 9)
+    assert [frame[3] for frame in frames] == [4, 9]
+
+
+def test_minicpmo5_5_short_spoken_answers_are_not_stretched():
+    from mlx_vlm.models.minicpmo5_5.minicpmo5_5 import Model as MiniCPMO5_5
+    from mlx_vlm.models.minicpmo.minicpmo import Model as MiniCPMO4_5
+
+    assert (MiniCPMO4_5.min_speech_tokens, MiniCPMO5_5.min_speech_tokens) == (50, 0)
+
+
+def test_minicpmo5_5_keeps_recordings_next_to_their_labels():
+    from mlx_vlm.prompt_utils import apply_chat_template
+
+    config = {"model_type": "minicpmo", "text_model_type": "qwen3_5_moe_text"}
+    content = [
+        {"type": "image"},
+        {"type": "text", "text": "A:"},
+        {"type": "audio"},
+        {"type": "text", "text": "B:"},
+        {"type": "audio"},
+        {"type": "text", "text": "Which is louder?"},
+    ]
+
+    def kinds(content, images, audios):
+        [message] = apply_chat_template(
+            None,
+            config,
+            [{"role": "user", "content": content}],
+            num_images=images,
+            num_audios=audios,
+            return_messages=True,
+        )
+        return [part.get("text") or part["type"] for part in message["content"]]
+
+    assert kinds(content, 1, 2) == [
+        "image", "A:", "audio", "B:", "audio", "Which is louder?",
+    ]  # fmt: skip
+    assert kinds(content[1:], 0, 2) == [
+        "A:", "audio", "B:", "audio", "Which is louder?",
+    ]  # fmt: skip
+    assert kinds(content[-1:], 0, 1) == ["audio", "Which is louder?"]
+
+
+@pytest.mark.parametrize("end", [11, 12, 13])
+def test_minicpmo5_5_spoken_answer_may_end_with_any_stop_token(end):
+    _, model = _minicpmo5_5_model()
+    ids = mx.array([[10, 3, 11, 10, 4, 5, end]])
+    assert model.find_tts_bound(ids, 10, [11, 12, 13]) == (4, 6)
+    with pytest.raises(ValueError, match="incomplete"):
+        model.find_tts_bound(ids[:, :-1], 10, [11, 12, 13])
+
+
+def test_processor_fallback_does_not_allow_remote_code(tmp_path, monkeypatch):
+    import transformers
+
+    from mlx_vlm.models.base import install_auto_processor_patch
+
+    seen = {}
+
+    class Broken:
+        @classmethod
+        def from_pretrained(cls, *args, **kwargs):
+            raise RuntimeError("broken")
+
+    def previous(cls, path, **kwargs):
+        seen.update(kwargs, called=True)
+
+    monkeypatch.setattr(
+        transformers.AutoProcessor, "from_pretrained", classmethod(previous)
+    )
+    (tmp_path / "config.json").write_text('{"model_type": "broken"}')
+    install_auto_processor_patch("broken", Broken)
+    transformers.AutoProcessor.from_pretrained(str(tmp_path))
+    assert seen == {"called": True}
+
+
+@pytest.mark.parametrize("seconds, frames", [(1.0, 50), (0.0, None), (2.0, 100)])
+def test_minicpmo5_5_audio_chunk_survives_loading(seconds, frames):
+    from mlx_vlm.models import minicpmo5_5
+    from mlx_vlm.utils import update_module_configs
+
+    source = _minicpmo5_5_config(audio_chunk_length=seconds)
+    config = minicpmo5_5.ModelConfig.from_dict(source)
+    config = update_module_configs(config, minicpmo5_5, source, ["audio"])
+    assert config.audio_config.chunk_frames == frames
+
+
+@pytest.mark.parametrize("samples", [1, 800, 480_800])
+def test_minicpmo5_5_very_short_audio_gets_one_token(samples):
+    from mlx_vlm.models.minicpmo5_5.processing_minicpmo5_5 import MiniCPMO5_5Processor
+
+    processor = object.__new__(MiniCPMO5_5Processor)
+
+    def extract(piece, **_):
+        frames = math.ceil(len(piece) / 160)
+        return {
+            "input_features": np.zeros((1, 80, 3000), np.float32),
+            "attention_mask": np.arange(3000)[None] < frames,
+        }
+
+    extractor = {"hop_length": 160, "__call__": staticmethod(extract)}
+    processor.feature_extractor = type("Extractor", (), extractor)()
+    _, lengths, counts = processor._audio_inputs([[np.zeros(samples)]])
+    pooled = sum(((n - 1) // 2 + 1) // 5 for n in lengths[0])
+    assert pooled == counts[0][0] == (301 if samples > 480_000 else 1)

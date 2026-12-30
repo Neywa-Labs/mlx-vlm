@@ -224,6 +224,10 @@ def get_model_type(config: dict) -> Optional[str]:
     ):
         model_type = D1_MODEL_TYPES[model_type]
 
+    if model_type == "minicpmo" and config.get("text_model_type") == "qwen3_5_moe_text":
+        # 5.5 keeps the 4.5 model type but moves to the MiniCPM-V 4.7 MoE stack.
+        model_type = "minicpmo5_5"
+
     architectures = set(config.get("architectures") or ())
     dflash_config = config.get("dflash_config")
     if "Lfm2BidirectionalForMaskedLM" in architectures:

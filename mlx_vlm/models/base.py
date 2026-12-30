@@ -844,15 +844,17 @@ def install_auto_processor_patch(target_model_types, processor_cls):
                     cfg = {}
 
             model_type = str(cfg.get("model_type", "")).lower()
-            if model_type in {"deepseek_vl_v2", "deepseekocr"}:
-                # OCR, SVG and VL2 can share a checkpoint type.
+            if model_type in {"deepseek_vl_v2", "deepseekocr", "minicpmo"}:
+                # OCR, SVG and VL2 can share a checkpoint type; so do MiniCPM-o
+                # 4.5 and 5.5.
                 from ..utils import get_model_type
 
                 model_type = get_model_type(cfg)
             if model_type in target_model_types:
-                kwargs.setdefault("trust_remote_code", True)
+                # The in-tree class only. The fallback below keeps the caller's choice.
                 return processor_cls.from_pretrained(
-                    pretrained_model_name_or_path, **kwargs
+                    pretrained_model_name_or_path,
+                    **{"trust_remote_code": True, **kwargs},
                 )
         except Exception:
             # On any failure, fall back to previous behavior

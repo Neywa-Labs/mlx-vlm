@@ -55,10 +55,13 @@ class AudioAttention(nn.Module):
 
         mask = None
         if attention_mask is not None:
-            # attention_mask is boolean [B, L] with True for valid tokens.
+            # attention_mask is boolean with True for visible tokens: [B, L], or
+            # [B, L, L] when the encoder limits its view by chunk.
+            if attention_mask.ndim == 2:
+                attention_mask = attention_mask[:, None, :]
             invalid = mx.logical_not(attention_mask)
             mask = mx.where(
-                invalid[:, None, None, :],
+                invalid[:, None],
                 mx.array(-1e9, dtype=query_states.dtype),
                 mx.array(0.0, dtype=query_states.dtype),
             )
@@ -172,6 +175,17 @@ class AudioModel(nn.Module):
             conv_lengths = ((feature_lengths - 1) // 2) + 1
             token_ids = mx.arange(seq_len, dtype=mx.int32)[None, :]
             attention_mask = token_ids < conv_lengths[:, None]
+
+        chunk_frames = getattr(self.config, "chunk_frames", None)
+        if chunk_frames:
+            # Streaming encoders see their own chunk and everything before it.
+            chunk = mx.arange(seq_len, dtype=mx.int32) // chunk_frames
+            visible = (chunk[None, :] <= chunk[:, None])[None]
+            attention_mask = (
+                visible
+                if attention_mask is None
+                else visible & attention_mask[:, None, :]
+            )
 
         for layer in self.layers:
             hidden_states = layer(hidden_states, attention_mask)

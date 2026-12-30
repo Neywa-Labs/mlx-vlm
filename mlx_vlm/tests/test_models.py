@@ -1528,7 +1528,11 @@ def build_config(module, values, config_type="ModelConfig"):
     fields = copy.deepcopy(values)
     if (
         module.__name__
-        in ("mlx_vlm.models.minicpmv4_7", "mlx_vlm.models.nemotron_h_nano_omni")
+        in (
+            "mlx_vlm.models.minicpmo5_5",
+            "mlx_vlm.models.minicpmv4_7",
+            "mlx_vlm.models.nemotron_h_nano_omni",
+        )
         and config_type == "ModelConfig"
     ):
         # Preserve checkpoint aliases and per-layer text-config dispatch.
