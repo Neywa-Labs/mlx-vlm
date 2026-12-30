@@ -120,7 +120,7 @@ def _mse_score_tiled_kernel(repeat_count: int):
         "        int k_words[DimsPerLane], k_offs[DimsPerLane];",
         "        bool k_spills[DimsPerLane];",
         "        for (int i = 0, d = lane; i < DimsPerLane; i++, d += 32) {",
-        "            int bo = d * Bits;",
+        "            int bo = (d < Dim ? d : 0) * Bits;",
         "            k_words[i] = bo / 32;",
         "            k_offs[i] = bo % 32;",
         "            k_spills[i] = (bo % 32 + Bits) > 32;",
@@ -5194,6 +5194,7 @@ class _TurboQuantAttentionMixin:
         """Fused key+value quantize in 1 dispatch. Returns (key_state, val_state) or (None, None)."""
         if (
             keys.shape[-2] != 1
+            or keys.shape[-1] != values.shape[-1]
             or not isinstance(self.key_codec, _TurboQuantMSECodec)
             or not isinstance(self.value_codec, _TurboQuantMSECodec)
         ):
@@ -5679,6 +5680,7 @@ class _TurboQuantAttentionMixin:
             return None
 
         B, n_q_heads, L, D = queries.shape
+        V = self.value_codec.dim
         n_kv_heads = keys_state.norms.shape[1]
         n_repeats = n_q_heads // n_kv_heads
         T = keys_state.norms.shape[2]
@@ -5689,10 +5691,11 @@ class _TurboQuantAttentionMixin:
         val_bits = int(self.value_codec.bits)
         if val_bits != self.value_codec.bits:
             return None
-        dims_per_lane = (D + 31) // 32
+        k_dims_per_lane = (D + 31) // 32
+        v_dims_per_lane = (V + 31) // 32
 
         val_kernel = _single_tile_value_weighted_sum_kernel(
-            val_bits, n_repeats * L, dims_per_lane
+            val_bits, n_repeats * L, v_dims_per_lane
         )
         if val_kernel is None:
             return None
@@ -5704,7 +5707,7 @@ class _TurboQuantAttentionMixin:
                 self.key_codec.mse_codec.bits,
                 n_repeats,
                 L,
-                dims_per_lane,
+                k_dims_per_lane,
             )
             if mq_score is None:
                 return None
@@ -5766,10 +5769,10 @@ class _TurboQuantAttentionMixin:
         # Softmax + reshape for value kernel: (B*H, R*L, T)
         weights = mx.softmax(scores, axis=-1).reshape(B * n_kv_heads, n_repeats * L, T)
 
-        # Value weighted sum using TG=D kernel
+        # Value weighted sum using TG=V kernel
         tok_tile_size = 1024
         num_tok_tiles = (T + tok_tile_size - 1) // tok_tile_size
-        out_shape = (B * n_kv_heads * num_tok_tiles, n_repeats * L, D)
+        out_shape = (B * n_kv_heads * num_tok_tiles, n_repeats * L, V)
 
         out_tiled = val_kernel(
             inputs=[
@@ -5779,29 +5782,29 @@ class _TurboQuantAttentionMixin:
                 self.value_codec.codebook,
             ],
             template=[
-                ("Dim", D),
+                ("Dim", V),
                 ("RepeatCount", n_repeats * L),
                 ("TokTileSize", tok_tile_size),
-                ("DimsPerLane", dims_per_lane),
+                ("DimsPerLane", v_dims_per_lane),
                 ("PackedWidth", values_state.indices.shape[-1]),
             ],
-            grid=(D, 1, B * n_kv_heads * num_tok_tiles),
-            threadgroup=(D, 1, 1),
+            grid=(V, 1, B * n_kv_heads * num_tok_tiles),
+            threadgroup=(V, 1, 1),
             output_shapes=[out_shape],
             output_dtypes=[mx.float32],
         )[0]
 
         # Reduce across tiles
-        out_tiled = out_tiled.reshape(B * n_kv_heads, num_tok_tiles, n_repeats * L, D)
+        out_tiled = out_tiled.reshape(B * n_kv_heads, num_tok_tiles, n_repeats * L, V)
         if num_tok_tiles > 1:
             out_rotated = mx.sum(out_tiled, axis=1)
         else:
             out_rotated = out_tiled.squeeze(1)
-        out_rotated = out_rotated.reshape(B, n_kv_heads, n_repeats, L, D)
+        out_rotated = out_rotated.reshape(B, n_kv_heads, n_repeats, L, V)
 
         # Rotate values back
         output = self.value_codec._rotate_inverse(out_rotated)
-        return output.reshape(B, n_q_heads, L, D).astype(queries.dtype)
+        return output.reshape(B, n_q_heads, L, V).astype(queries.dtype)
 
     def _separate_score_value_decode(
         self,
@@ -5830,15 +5833,17 @@ class _TurboQuantAttentionMixin:
         B = grouped_queries.shape[0]
         H = grouped_queries.shape[1]
         R = grouped_queries.shape[2]
-        D = grouped_queries.shape[-1]
+        V = self.value_codec.dim
         T = keys_state.norms.shape[2]
 
         val_bits = int(self.value_codec.bits)
         if val_bits != self.value_codec.bits:
             return None
-        dims_per_lane = (D + 31) // 32
+        v_dims_per_lane = (V + 31) // 32
 
-        val_kernel = _single_tile_value_weighted_sum_kernel(val_bits, R, dims_per_lane)
+        val_kernel = _single_tile_value_weighted_sum_kernel(
+            val_bits, R, v_dims_per_lane
+        )
         if val_kernel is None:
             return None
 
@@ -5854,7 +5859,7 @@ class _TurboQuantAttentionMixin:
         # Step 3: Single-tile value weighted sum with precomputed weights
         tok_tile_size = 1024
         num_tok_tiles = (T + tok_tile_size - 1) // tok_tile_size
-        out_shape = (B * H * num_tok_tiles, R, D)
+        out_shape = (B * H * num_tok_tiles, R, V)
 
         out_tiled = val_kernel(
             inputs=[
@@ -5864,25 +5869,25 @@ class _TurboQuantAttentionMixin:
                 self.value_codec.codebook,
             ],
             template=[
-                ("Dim", D),
+                ("Dim", V),
                 ("RepeatCount", R),
                 ("TokTileSize", tok_tile_size),
-                ("DimsPerLane", dims_per_lane),
+                ("DimsPerLane", v_dims_per_lane),
                 ("PackedWidth", values_state.indices.shape[-1]),
             ],
-            grid=(D, 1, B * H * num_tok_tiles),
-            threadgroup=(D, 1, 1),
+            grid=(V, 1, B * H * num_tok_tiles),
+            threadgroup=(V, 1, 1),
             output_shapes=[out_shape],
             output_dtypes=[mx.float32],
         )[0]
 
         # Cross-tile reduction (simple sum since weights are pre-normalized)
-        out_tiled = out_tiled.reshape(B * H, num_tok_tiles, R, D)
+        out_tiled = out_tiled.reshape(B * H, num_tok_tiles, R, V)
         if num_tok_tiles > 1:
             out_rotated = mx.sum(out_tiled, axis=1)
         else:
             out_rotated = out_tiled.squeeze(1)
-        out_rotated = out_rotated.reshape(B, H, R, D)
+        out_rotated = out_rotated.reshape(B, H, R, V)
 
         # Rotate values back to original space
         output = self.value_codec._rotate_inverse(out_rotated)
@@ -5904,6 +5909,8 @@ class _TurboQuantAttentionMixin:
             and isinstance(values_state, TurboQuantSplitState)
             and isinstance(self.key_codec.low_codec, _TurboQuantProdCodec)
             and isinstance(self.value_codec.low_codec, _TurboQuantMSECodec)
+            and self.key_codec.low_codec.dim == self.value_codec.low_codec.dim
+            and self.key_codec.high_codec.dim == self.value_codec.high_codec.dim
         ):
             return None
 
@@ -6027,6 +6034,7 @@ class _TurboQuantAttentionMixin:
             _metal_available()
             and isinstance(self.key_codec, _TurboQuantProdCodec)
             and isinstance(self.value_codec, _TurboQuantMSECodec)
+            and self.key_codec.dim == self.value_codec.dim
             and self.key_codec.mse_codec.bits > 0
             and isinstance(keys_state, TurboQuantProdState)
             and isinstance(values_state, TurboQuantMSEState)
@@ -6282,7 +6290,8 @@ class _TurboQuantAttentionMixin:
         ):
             # Fused quantized SDPA matching MLX architecture.
             if (
-                isinstance(self.key_codec, _TurboQuantMSECodec)
+                D == value_dim
+                and isinstance(self.key_codec, _TurboQuantMSECodec)
                 and isinstance(self.value_codec, _TurboQuantMSECodec)
                 and isinstance(keys_state, TurboQuantMSEState)
                 and isinstance(values_state, TurboQuantMSEState)
@@ -6528,6 +6537,7 @@ class TurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
         """Fused key+value quantize in 1 dispatch. Returns (key_state, val_state) or (None, None)."""
         if (
             keys.shape[-2] != 1
+            or keys.shape[-1] != values.shape[-1]
             or not isinstance(self.key_codec, _TurboQuantMSECodec)
             or not isinstance(self.value_codec, _TurboQuantMSECodec)
         ):

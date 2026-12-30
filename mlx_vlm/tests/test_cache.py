@@ -4453,6 +4453,49 @@ def test_turboquant_mse_prefill_fast_path_matches_dense_reference_on_metal():
     assert mx.max(mx.abs(fast - reference)).item() < 1e-4
 
 
+@pytest.mark.parametrize(
+    "key_dim,value_dim,seq_len",
+    [(192, 128, 32), (128, 192, 32), (80, 64, 32), (192, 128, 2050)],
+)
+def test_turboquant_asymmetric_kv_dims_decode_and_prefill_match_reference(
+    key_dim, value_dim, seq_len
+):
+    keys = mx.random.normal((1, 2, seq_len, key_dim)).astype(mx.float32)
+    values = mx.random.normal((1, 2, seq_len, value_dim)).astype(mx.float32)
+    cache = TurboQuantKVCache(bits=3.5, seed=7)
+    cache.update_and_fetch(keys, values)
+    dequant_k, dequant_v = cache.dequantize()
+    scale = key_dim**-0.5
+
+    q_decode = mx.random.normal((1, 4, 1, key_dim)).astype(mx.float32)
+    got_decode = cache.decode_attention(q_decode, scale=scale)
+    ref_decode = mx.fast.scaled_dot_product_attention(
+        q_decode, dequant_k, dequant_v, scale=scale
+    )
+    assert got_decode.shape == (1, 4, 1, value_dim)
+    assert mx.max(mx.abs(got_decode - ref_decode)).item() < 1e-4
+
+    if seq_len == 32 and tq._metal_available():
+        q_prefill = mx.random.normal((1, 4, 4, key_dim)).astype(mx.float32)
+        got_prefill = cache.prefill_attention(q_prefill, scale=scale, mask=None)
+        ref_prefill = mx.fast.scaled_dot_product_attention(
+            q_prefill, dequant_k, dequant_v, scale=scale
+        )
+        assert got_prefill is not None
+        assert got_prefill.shape == (1, 4, 4, value_dim)
+        assert mx.max(mx.abs(got_prefill - ref_prefill)).item() < 1e-4
+
+
+@pytest.mark.parametrize("n_kv_heads", [1, 2])
+def test_turboquant_asymmetric_kv_dims_single_token_update(n_kv_heads):
+    keys = mx.random.normal((1, n_kv_heads, 1, 192)).astype(mx.float32)
+    values = mx.random.normal((1, n_kv_heads, 1, 96)).astype(mx.float32)
+    cache = TurboQuantKVCache(bits=4.0, seed=0)
+    cache.update_and_fetch(keys, values)
+    expected_v = cache.value_codec.quantize(values)
+    _assert_mse_states_equal(cache.values, expected_v)
+
+
 def test_resolve_kv_bits_validates_overrides():
     with pytest.raises(ValueError):
         resolve_kv_bits(4, 0.5, None)
