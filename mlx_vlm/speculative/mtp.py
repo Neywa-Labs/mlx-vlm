@@ -622,6 +622,19 @@ class _MTPRow:
         )
 
 
+def _select_mtp_inputs(inputs, rows, length=None):
+    """Select rows and remove left padding, keeping the leading MRoPE axis."""
+    tokens = slice(-length, None) if length is not None else slice(None)
+    selected = {}
+    if (embeds := inputs.get("inputs_embeds")) is not None:
+        selected["inputs_embeds"] = embeds[rows, tokens]
+    if (positions := inputs.get("position_ids")) is not None:
+        selected["position_ids"] = positions[..., rows, tokens]
+    if (deltas := inputs.get("rope_deltas")) is not None:
+        selected["rope_deltas"] = deltas[rows]
+    return selected
+
+
 class MTPBatch:
     """Request-owned MTP drafters sharing one target verification batch.
 
@@ -644,6 +657,7 @@ class MTPBatch:
         *,
         shared_kv_states=None,
         prompt_tokens=None,
+        mtp_inputs=None,
         rope_deltas=None,
     ):
         self.model = getattr(model, "language_model", model)
@@ -692,6 +706,7 @@ class MTPBatch:
                     sampler,
                     dtype,
                     **_mtp_draft_kwargs(row_draft, greedy, sampler),
+                    **_select_mtp_inputs(mtp_inputs or {}, slice(i, i + 1), length),
                 )
             row = _MTPRow(
                 row_draft,
@@ -942,6 +957,7 @@ def _mtp_rounds(
     shared_kv_states: dict,
     *,
     prompt_tokens: Optional[mx.array] = None,
+    mtp_inputs=None,
     first_bonus: int,
     max_tokens: int,
     sampler: Callable[[mx.array], mx.array],
@@ -992,6 +1008,7 @@ def _mtp_rounds(
                 first_bonus,
                 sampler,
                 token_dtype,
+                **(mtp_inputs or {}),
                 **_mtp_draft_kwargs(draft_model, greedy_sampling, sampler),
             )
 
@@ -1244,6 +1261,7 @@ def _mtp_rounds_batch(
     shared_kv_states: dict,
     *,
     prompt_tokens: Optional[mx.array] = None,
+    mtp_inputs=None,
     first_bonus: mx.array,
     max_tokens: int,
     sampler: Callable[[mx.array], mx.array],
@@ -1326,6 +1344,7 @@ def _mtp_rounds_batch(
                 first_bonus,
                 sampler,
                 token_dtype,
+                **(mtp_inputs or {}),
                 **prefill_kwargs,
             )
 

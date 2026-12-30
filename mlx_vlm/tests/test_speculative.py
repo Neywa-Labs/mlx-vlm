@@ -2589,6 +2589,70 @@ def test_quantized_linear_and_argmax(mode, bits, size, batch):
     equal(quantized.decode_quantized_argmax(linear, inputs, token_mask=mask), allowed)
 
 
+@parametrize("image,chunk", [(True, None), (True, 3), (False, 3)])
+def test_qwen4_mtp_prompt_inputs(image, chunk, monkeypatch):
+    mx.random.seed(42)
+    arch = module("models.qwen4_exp")
+    mtp_arch = module("speculative.drafters.qwen4_exp_mtp")
+    config = model_case("qwen4_exp")["config"]
+    target = arch.Model(build_config(arch, config))
+    draft = mtp_arch.Model(mtp_arch.ModelConfig.from_dict(config))
+    fuse = Mock(wraps=draft.fuse_inputs)
+    monkeypatch.setattr(draft, "fuse_inputs", fuse)
+    ids = mx.array([[1, 59, 60, 60, 60, 60, 2, 3] if image else list(range(1, 9))])
+    pixels = mx.linspace(-1, 1, 16 * 1176).reshape(16, 1176) if image else None
+    kwargs = dict(image_grid_thw=mx.array([[1, 4, 4]])) if image else {}
+    prompt = target.get_input_embeddings(ids, pixels, **kwargs)
+    result = list(
+        generate_step(
+            ids,
+            target,
+            pixels,
+            None,
+            temperature=0,
+            max_tokens=6,
+            draft_model=draft,
+            draft_kind="mtp",
+            draft_block_size=3,
+            prefill_step_size=chunk,
+            **kwargs,
+        )
+    )
+    bonus = mx.array([[int(result[0][0])]])
+    expected = mx.concatenate(
+        [prompt.inputs_embeds[:, 1:], target.language_model.model.embed_tokens(bonus)],
+        axis=1,
+    )
+    assert mx.array_equal(fuse.call_args_list[0].args[0], expected)
+    positions = draft._cache[0].index_position_ids
+    length = ids.shape[1]
+    assert mx.array_equal(positions[..., :length], prompt.position_ids)
+    assert positions.shape[-1] > length
+    decode = mx.arange(length, positions.shape[-1]) + prompt.rope_deltas
+    assert mx.all(positions[..., length:] == decode)
+
+
+def test_qwen4_mtp_keeps_row_positions_after_filter():
+    arch = module("speculative.drafters.qwen4_exp_mtp")
+    draft = arch.Model(arch.ModelConfig.from_dict(model_case("qwen4_exp")["config"]))
+    draft.reset(NS(embed_tokens=nn.Embedding(64, 32)))
+    draft.set_shared_kv({}, kv_offset=5, kv_valid_len=mx.array([5, 4]))
+    positions = mx.array([[[0, 1, 2, 3, 4], [1, 0, 1, 1, 2]]] * 3)
+    draft.prefill_from_target_hidden(
+        mx.ones((2, 5), mx.int32),
+        mx.ones((2, 5, 64)),
+        mx.array([2, 3]),
+        greedy,
+        greedy=True,
+        position_ids=positions,
+        rope_deltas=mx.array([[0], [-1]]),
+    )
+    assert draft._position_ids().tolist() == [[5], [3]]
+    draft.filter_batch([1])
+    assert draft._position_ids().tolist() == [[3]]
+    assert mx.array_equal(draft._cache[0].index_position_ids, positions[:, 1:])
+
+
 def test_qwen4_cached_decode_captures_with_quantized_head():
     mx.random.seed(2430)
     arch = module("models.qwen4_exp")
