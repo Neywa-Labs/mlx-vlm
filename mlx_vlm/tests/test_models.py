@@ -3460,6 +3460,36 @@ def test_qwen3_vl_sanitize_drops_lm_head_only_when_tied(tied):
     assert model.sanitize(dict(once)).keys() == once.keys()
 
 
+def test_qwen3_vl_embedding_uses_video_patches():
+    from mlx_vlm.models import qwen3_vl_embedding as module
+
+    case = model_case("TestGetInputEmbeddings.qwen3_vl_input_embeddings")
+    config = build_config(module, case["config"])
+    model = module.Model(config)
+    model.eval()
+    vc = config.vision_config
+    grid = mx.array([[1, 4, 4]])
+    patches = mx.random.normal(
+        (16, vc.in_channels * vc.temporal_patch_size * vc.patch_size**2)
+    )
+
+    def tokens(token_id):
+        visual = [token_id] * (16 // vc.spatial_merge_size**2)
+        return mx.array(
+            [[config.vision_start_token_id, *visual, config.vision_end_token_id, 1]]
+        )
+
+    # One temporal patch uses the same vision features and positions as an image.
+    video_ids = tokens(config.video_token_id)
+    video = model(video_ids, pixel_values_videos=patches, video_grid_thw=grid)
+    other = model(video_ids, pixel_values_videos=-patches, video_grid_thw=grid)
+    image = model(
+        tokens(config.image_token_id), pixel_values=patches, image_grid_thw=grid
+    )
+    assert not mx.allclose(video.text_embeds, other.text_embeds).item()
+    np.testing.assert_allclose(video.text_embeds, image.text_embeds, atol=1e-5)
+
+
 @pytest.mark.parametrize("name", ["qwen3_vl", "qwen3_vl_moe"])
 def test_qwen3_vl_patch_embed_is_a_matmul_over_the_patch(monkeypatch, name):
     module = importlib.import_module("mlx_vlm.models." + name)
