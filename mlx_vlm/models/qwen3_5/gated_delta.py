@@ -414,27 +414,29 @@ def _compute_g_beta(A_log, a, b, dt_bias):
     return compute_g(A_log, a, dt_bias), mx.sigmoid(b)
 
 
-def _unstack(x: mx.array, axis: int) -> list:
-    """Split ``x`` along ``axis`` into a list of slices with a single-stack VJP.
+def _unstack(axis: int):
+    """Split an array into its slices along ``axis`` with a single-stack VJP.
 
-    Indexing ``x[:, :, c]`` in a Python loop gives every slice its own VJP that
-    scatters into a full-size zeros array, so backward allocates and sums
-    ``x.shape[axis]`` full copies of ``x``. Here the cotangents are stacked once.
-    """
-    n = x.shape[axis]
+    Indexing slice ``c`` inside a Python loop gives each slice its own VJP,
+    which scatters the cotangent into a full-size zeros array; the backward
+    pass then allocates and sums ``n`` full-size arrays. Here the cotangents
+    are stacked once instead."""
 
     @mx.custom_function
-    def f(x):
-        return [mx.take(x, i, axis=axis) for i in range(n)]
+    def unstack(x):
+        return [mx.take(x, i, axis=axis) for i in range(x.shape[axis])]
 
-    @f.vjp
-    def f_vjp(primals, cotangents, outputs):
+    @unstack.vjp
+    def unstack_vjp(primals, cotangents, outputs):
         return mx.stack(
-            [mx.zeros_like(o) if c is None else c for c, o in zip(cotangents, outputs)],
+            [
+                mx.zeros(o.shape, o.dtype) if c is None else c
+                for c, o in zip(cotangents, outputs)
+            ],
             axis=axis,
         )
 
-    return f(x)
+    return unstack
 
 
 def _invert_unit_lower(Tmat: mx.array, C: int) -> mx.array:
@@ -446,12 +448,12 @@ def _invert_unit_lower(Tmat: mx.array, C: int) -> mx.array:
     O(1) entries — exactly the regime here, since correlated keys give KK
     off-diagonals ~1."""
     X = mx.broadcast_to(mx.eye(C, dtype=mx.float32), Tmat.shape) + mx.zeros_like(Tmat)
-    Xrows, Trows = _unstack(X, -2), _unstack(Tmat, -2)
-    rows = [Xrows[0][..., None, :]]
+    T_rows = _unstack(-2)(Tmat)
+    rows = [X[..., 0:1, :]]
     for i in range(1, C):
-        Tij = Trows[i][..., None, :i]
+        Tij = T_rows[i][..., None, :i]
         Xj = mx.concatenate(rows, axis=-2)
-        rows.append(Xrows[i][..., None, :] - Tij @ Xj)
+        rows.append(X[..., i : i + 1, :] - Tij @ Xj)
     return mx.concatenate(rows, axis=-2)
 
 
@@ -523,8 +525,9 @@ def gated_delta_chunked(q, k, v, g, beta, state, mask=None, C: int = 64):
         if state is not None
         else mx.zeros((B, Hv, Dv, Dk), mx.float32)
     )
+    unstack_chunks = _unstack(2)
     MU0, Qeff, U0, Kt, k, ratio_last, cumg_last = (
-        _unstack(x, 2) for x in (MU0, Qeff, U0, Kt, k, ratio_last, cumg_last)
+        unstack_chunks(x) for x in (MU0, Qeff, U0, Kt, k, ratio_last, cumg_last)
     )
     ys = []
     for c in range(nC):

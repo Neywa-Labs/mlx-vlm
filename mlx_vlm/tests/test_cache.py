@@ -1141,7 +1141,7 @@ def test_qwen3_5_padding_mask_follows_in_place_updates(factory, trigger):
 
 @pytest.mark.parametrize("window", [4, 8, 16])
 @pytest.mark.parametrize("prefix_length", [0, 3, 8, 20])
-@pytest.mark.parametrize("parts", [(3, 1), (1, 1, 1, 1)])
+@pytest.mark.parametrize("parts", [(3, 1), (1, 3), (1, 1, 1, 1)])
 @pytest.mark.parametrize("right_padded", [False, True])
 def test_batch_rotating_masks_match_prefill_and_decode_layouts(
     window, prefix_length, parts, right_padded
@@ -3064,7 +3064,7 @@ def test_consumed_exact_merge_preserves_retained_apc_snapshots(managers):
         same_arrays(result.state, reference.state)
 
 
-@parametrize("kind", ["qsa", "deepseek", "composite", "ring-indexed"])
+@parametrize("kind", ["qsa", "deepseek", "composite", "ring-indexed", "ragged"])
 def test_disk_custom_state(kind, managers, monkeypatch):
     # This checks serialization, not the host-dependent disk admission guard.
     monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
@@ -3087,6 +3087,11 @@ def test_disk_custom_state(kind, managers, monkeypatch):
             (1, 6, 2)
         )
         caches, length = [C.CacheList(rotating, *pools)], 40
+    elif kind == "ragged":
+        caches, length = [
+            sample("RaggedKVCache", 12),
+            sample("RotatingKVCache", 12),
+        ], 12
     elif kind == "composite":
         caches, length = [
             (sample("SimpleKVCache", 12), C.SimpleKVCache()),
@@ -3951,6 +3956,25 @@ def test_hybrid_prefix_generation(prefix_manager, model_name, tier, path):
     assert mx.array_equal(mx.argmax(cold, axis=-1), mx.argmax(warm, axis=-1)).item()
 
 
+def test_legacy_disk_prefix_joins_ragged_batch(managers, monkeypatch):
+    monkeypatch.setenv("APC_DISK_MIN_FREE_RAM_GB", "0")
+    monkeypatch.setenv("APC_EXACT_MIN_TOKENS", "1")
+    # Glimmer used plain KVCache for full attention before per-row rollback.
+    legacy = filled(C.KVCache(), 16)
+    restored, _ = disk_roundtrip(managers, list(range(16)), [legacy])
+    warm, _ = warm_exact([restored], [16])
+    active = filled(C.RaggedKVCache(), 8)
+    live, _ = warm_exact([[active]], [8])
+
+    (merged,) = _extend_cache(live, warm)
+    assert merged.offset.tolist() == [8, 16]
+    same_arrays(merged.extract(0).state, active.state)
+    same_arrays(merged.extract(1).state, legacy.state)
+
+
+@parametrize(
+    "cold_type,warm_idx", [(C.KVCache, 0), (C.RaggedKVCache, 0), (C.RaggedKVCache, 1)]
+)
 @parametrize(
     "kind,bits,split",
     [
@@ -3960,7 +3984,9 @@ def test_hybrid_prefix_generation(prefix_manager, model_name, tier, path):
         ("turbo", 3.5, True),
     ],
 )
-def test_packed_disk_and_batch(kind, bits, split, managers, monkeypatch):
+def test_packed_disk_and_batch(
+    kind, bits, split, cold_type, warm_idx, managers, monkeypatch
+):
     monkeypatch.setenv("APC_EXACT_CACHE_ENTRIES", "0")
     kwargs = {"bits": bits} | ({"key_bits": bits, "value_bits": bits} if split else {})
     source = filled(batch_cache(kind, **kwargs))
@@ -3981,9 +4007,13 @@ def test_packed_disk_and_batch(kind, bits, split, managers, monkeypatch):
     same_arrays(restored[0].state, snapshot[0].state)
     scheme = "uniform" if kind == "uniform" else "turboquant"
     config = dict(group_size=32, scheme=scheme, **kwargs)
-    warm, count = warm_exact([restored, [C.KVCache()]], [32, 0], kv_quant_config=config)
+    rows, lengths = [[cold_type()]], [0]
+    rows.insert(warm_idx, restored)
+    lengths.insert(warm_idx, 32)
+    warm, count = warm_exact(rows, lengths, kv_quant_config=config)
     assert count == 32 and type(warm[0]) is type(source)
-    same_arrays(warm[0].extract(0).state, expected.state)
+    assert warm[0].offset.tolist() == lengths
+    same_arrays(warm[0].extract(warm_idx).state, expected.state)
     if kind == "turbo":
         mx.eval(warm[0].update_and_fetch(*kv(1, batch=2)))
         assert warm[0]._idx == 33
@@ -4067,6 +4097,69 @@ def test_warm_cache_quantization_policy(scheme, merge, managers):
         assert extended[1].offset.shape[0] == 2
         assert isinstance(extended[1], C.BatchQuantizedKVCache)
         assert isinstance(extended[-1], C.BatchKVCache)
+
+
+@parametrize("source", ["matched_blocks", "warm_cache"])
+@parametrize(
+    "prefixes",
+    [(6, 4), (6, 0), (0, 4, 6), (24, 16, 0)],
+    ids=["mixed-lengths", "warm-cold", "cold-first", "unequal-warm-then-cold"],
+)
+def test_warm_blocks_pad_each_tensor_with_its_own_shape(source, prefixes, managers):
+    # (heads, width, dtype) of K and of V per layer. MLA caches a wide latent
+    # as K and a narrow RoPE part as V, and layers need not match each other.
+    layers = [
+        ((1, 12, mx.float32), (1, 4, mx.float32)),
+        ((2, 6, mx.float16), (2, 10, mx.float32)),
+        ((1, 512, mx.float32), (1, 64, mx.float32)),
+        ((4, 128, mx.float32), (4, 96, mx.float32)),
+    ]
+
+    def tensor(length, heads, width, dtype, batch=1):
+        return mx.random.normal((batch, heads, length, width)).astype(dtype)
+
+    block_size = 2
+    manager = managers(block=block_size, blocks=sum(prefixes) // block_size)
+    picks, expected, blocks = [], [], []
+    for row, length in enumerate(prefixes):  # 0 is a cold row
+        if not length:
+            picks.append(None)
+            expected.append(None)
+            continue
+        keys = [tensor(length, *k) for k, _ in layers]
+        values = [tensor(length, *v) for _, v in layers]
+        expected.append((keys, values))
+        if source == "matched_blocks":
+            tokens = [100 * row + i for i in range(length)]
+            warm = manager.store_kv_blocks(tokens, keys, values)
+            assert len(warm) == length // block_size
+            blocks += warm
+        else:
+            warm = [NS(keys=k, values=v) for k, v in zip(keys, values)]
+        picks.append({"prefix_len": length, source: warm})
+
+    caches, max_prefix = warm_blocks(picks, num_layers=len(layers))
+    assert max_prefix == max(prefixes) and len(caches) == len(layers)
+    for layer, cache in enumerate(caches):
+        *merged, offset, left_padding = cache.state
+        assert offset.tolist() == list(prefixes)
+        assert left_padding.tolist() == [max_prefix - n for n in prefixes]
+        for kind, (heads, width, dtype) in enumerate(layers[layer]):
+            assert merged[kind].shape == (len(prefixes), heads, max_prefix, width)
+            assert merged[kind].dtype == dtype
+            for row, length in enumerate(prefixes):
+                pad = max_prefix - length
+                assert not mx.any(merged[kind][row, :, :pad]).item()
+                if length:
+                    same_arrays(
+                        merged[kind][row : row + 1, :, pad:],
+                        expected[row][kind][layer],
+                    )
+        # Every row, cold ones included, can take the suffix prefill.
+        step = [tensor(3, *spec, batch=len(prefixes)) for spec in layers[layer]]
+        grown = cache.update_and_fetch(*step)
+        assert [x.shape[2] for x in grown] == [max_prefix + 3] * 2
+    manager.release(blocks)
 
 
 @parametrize("length, expected", [(16, 0), (32, 16), (33, 32)])
@@ -4276,6 +4369,88 @@ def test_turboquant_prefill_attention_matches_dequantized_attention():
     diff = mx.max(mx.abs(reference - quantized)).item()
     assert quantized.shape == reference.shape
     assert diff < 1e-4
+
+
+def test_turboquant_mse_keys_use_folded_query_prefill_path(monkeypatch):
+    mx.random.seed(7)
+    B, Hkv, Hq, L, T, D = 1, 2, 4, 3, 12, 32
+    keys = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    values = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    queries = mx.random.normal((B, Hq, L, D)).astype(mx.float32)
+    cache = TurboQuantKVCache(bits=4.0)
+    cache.update_and_fetch(keys, values)
+    keys_state, values_state = cache.state
+    assert isinstance(cache.key_codec, tq._TurboQuantMSECodec)
+
+    calls = []
+
+    def fake_mse_score(q_rot, state, bits, codebook):
+        calls.append(tuple(q_rot.shape))
+        assert q_rot.shape == (B, Hkv, (Hq // Hkv) * L, D)
+        indices = tq._unpack_lowbit(state.indices, bits, D).astype(mx.int32)
+        rotated = mx.take(codebook, indices, axis=0)
+        scores = mx.einsum("bhrd,bhtd->bhrt", q_rot, rotated)
+        return mx.expand_dims(
+            scores * state.norms.astype(mx.float32)[:, :, None, :], axis=3
+        )
+
+    def fake_value_kernel(bits, repeat_count, dims_per_lane):
+        assert repeat_count == (Hq // Hkv) * L
+
+        def kernel(
+            *, inputs, template, grid, threadgroup, output_shapes, output_dtypes
+        ):
+            weights, norms, indices, codebook = inputs
+            state = tq.TurboQuantMSEState(norms, indices)
+            dequantized = cache.value_codec.dequantize(state).astype(mx.float32)
+            flat_values = dequantized.reshape(B * Hkv, T, D)
+            out = mx.einsum("brt,btd->brd", weights, flat_values)
+            rotated = cache.value_codec._rotate_forward(out)
+            return [rotated.reshape(output_shapes[0])]
+
+        return kernel
+
+    monkeypatch.setattr(tq, "_metal_mse_score", fake_mse_score)
+    monkeypatch.setattr(tq, "_single_tile_value_weighted_sum_kernel", fake_value_kernel)
+    scale = D**-0.5
+    fast = cache.prefill_attention(queries, scale=scale, mask=None)
+    assert calls == [(B, Hkv, (Hq // Hkv) * L, D)]
+    assert fast is not None and fast.shape == queries.shape
+
+    dequantized_keys, dequantized_values = cache.dequantize(keys_state, values_state)
+    reference = mx.fast.scaled_dot_product_attention(
+        queries,
+        dequantized_keys.astype(queries.dtype),
+        dequantized_values.astype(queries.dtype),
+        scale=scale,
+        mask=None,
+    )
+    assert mx.max(mx.abs(fast - reference)).item() < 1e-4
+
+
+def test_turboquant_mse_prefill_fast_path_matches_dense_reference_on_metal():
+    if not mx.metal.is_available():
+        pytest.skip("Metal kernels are unavailable on this host")
+    mx.random.seed(11)
+    B, Hkv, Hq, L, T, D = 1, 2, 4, 3, 12, 32
+    keys = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    values = mx.random.normal((B, Hkv, T, D)).astype(mx.float32)
+    queries = mx.random.normal((B, Hq, L, D)).astype(mx.float32)
+    cache = TurboQuantKVCache(bits=4.0)
+    cache.update_and_fetch(keys, values)
+    scale = D**-0.5
+    fast = cache.prefill_attention(queries, scale=scale, mask=None)
+    assert fast is not None
+
+    dequantized_keys, dequantized_values = cache.dequantize()
+    reference = mx.fast.scaled_dot_product_attention(
+        queries,
+        dequantized_keys.astype(queries.dtype),
+        dequantized_values.astype(queries.dtype),
+        scale=scale,
+        mask=None,
+    )
+    assert mx.max(mx.abs(fast - reference)).item() < 1e-4
 
 
 def test_resolve_kv_bits_validates_overrides():

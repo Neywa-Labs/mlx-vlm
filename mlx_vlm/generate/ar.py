@@ -56,6 +56,7 @@ from .common import (
     generation_stream,
     maybe_quantize_kv_cache,
     resolve_sampling_defaults,
+    validate_pixel_limits,
     wired_limit,
 )
 from .types import GenerateKwargs, ProcessorLike, Unpack
@@ -853,6 +854,38 @@ def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
     return mx.concatenate(rows, axis=0)
 
 
+# Media masks where multimodal processors such as Gemma3 and Gemma4 use 0 for
+# text. A text-only row batched with image rows lacks these keys, so it gets
+# an all-zeros row. Dropping it would shift every later row. HRM's
+# token_type_ids differ, but HRM sends them on every row.
+_ZERO_FILL_PROMPT_KWARGS = frozenset(
+    {"mm_token_type_ids", "token_type_ids", "visual_pos_masks"}
+)
+
+
+def _align_per_row_prompt_kwargs(
+    key: str, indexed_rows: List[Tuple[int, mx.array]], batch_size: int
+) -> List[mx.array]:
+    """Return one row of ``key`` per batch row, zero-filling missing rows.
+
+    Fills only keys in ``_ZERO_FILL_PROMPT_KWARGS``. Returns other keys'
+    rows unchanged.
+    """
+    rows = [row for _, row in indexed_rows]
+    if len(rows) == batch_size or key not in _ZERO_FILL_PROMPT_KWARGS:
+        return rows
+    shapes = [row.shape for row in rows]
+    if any(shape != shapes[0] for shape in shapes):
+        raise ValueError(
+            f"Cannot zero-fill {key!r} for missing batch rows: present rows "
+            f"have different shapes {shapes}"
+        )
+    aligned: List[Optional[mx.array]] = [None] * batch_size
+    for row_index, row in indexed_rows:
+        aligned[row_index] = row
+    return [row if row is not None else mx.zeros_like(rows[0]) for row in aligned]
+
+
 def _merge_prefill_prompt_kwargs(
     prompt_kwargs_list: List[Optional[dict]],
     input_ids: List[List[int]],
@@ -894,11 +927,13 @@ def _merge_prefill_prompt_kwargs(
                     row_v = _pad_sequence_aligned_prompt_kwarg(
                         k, row_v, max_length, left=True
                     )
-                per_row_keys.setdefault(k, []).append(row_v)
+                per_row_keys.setdefault(k, []).append((i, row_v))
             elif k not in merged_kwargs:
                 merged_kwargs[k] = v
     for k, vs in per_row_keys.items():
-        merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+        merged_kwargs[k] = _concat_prompt_kwarg_rows(
+            k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+        )
 
     return inputs_embeds, merged_kwargs
 
@@ -1011,6 +1046,8 @@ def _make_cache(
         if isinstance(c, cache.KVCache):
             if kv_bits is not None and quantize:
                 return _make_quant_cache(left_padding)
+            if isinstance(c, cache.RaggedKVCache):
+                return cache.RaggedBatchKVCache(left_padding)
             return cache.BatchKVCache(left_padding)
         elif isinstance(c, cache.ChunkedKVCache):
             if kv_bits is not None and quantize:
@@ -3204,11 +3241,13 @@ class BatchGenerator:
                             max_suffix_len,
                             left=False,
                         )
-                    per_row_keys.setdefault(k, []).append(row_v)
+                    per_row_keys.setdefault(k, []).append((i, row_v))
                 elif k not in merged_kwargs:
                     merged_kwargs[k] = v
         for k, vs in per_row_keys.items():
-            merged_kwargs[k] = _concat_prompt_kwarg_rows(k, vs)
+            merged_kwargs[k] = _concat_prompt_kwarg_rows(
+                k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+            )
 
         apc_mode = getattr(self, "apc_mode", "block")
         # bits + group_size + scheme so warm restore matches live _make_cache
@@ -3788,6 +3827,9 @@ def batch_generate(
        group_by_shape (bool): If ``True``, group same-shaped images for efficient
           batch processing.
        track_image_sizes (bool): If ``True``, track and return original image sizes.
+       min_pixels, max_pixels (int): Optional pixel area bounds per image for
+          this call with native PaddleOCR-VL or Qwen3-VL processors. Both
+          bounds must be positive and min_pixels must not exceed max_pixels.
        kwargs: The remaining options get passed to :obj:`BatchGenerator`.
           See :obj:`BatchGenerator` for more details.
 
@@ -3797,6 +3839,21 @@ def batch_generate(
     from PIL import Image
 
     from ..utils import process_image
+
+    min_pixels = kwargs.get("min_pixels")
+    max_pixels = kwargs.get("max_pixels")
+    if min_pixels is not None or max_pixels is not None:
+        validate_pixel_limits(min_pixels, max_pixels)
+        if not images or audios is not None or videos is not None:
+            raise TypeError("min_pixels and max_pixels require an image-only batch")
+        # A **kwargs processor can pass unknown options to its tokenizer.
+        # Only use explicitly declared pairs, including for custom subclasses.
+        expected = vars(type(processor)).get("batch_pixel_limit_processor")
+        if expected is not type(getattr(processor, "image_processor", None)):
+            raise TypeError(
+                f"{type(processor).__name__} does not support min_pixels or "
+                "max_pixels with this image processor in batch_generate"
+            )
 
     processor.detokenizer.reset()
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
@@ -4026,6 +4083,12 @@ def _generate_batch(
     }
     fps = video_sampling_kwargs.setdefault("fps", 1)
 
+    image_limits = {}
+    for key in ("min_pixels", "max_pixels"):
+        value = kwargs.pop(key, None)
+        if images is not None and value is not None:
+            image_limits[key] = value
+
     num_images_list = [
         1 if i < (len(images) if images is not None else 0) else 0
         for i in range(len(prompts))
@@ -4063,6 +4126,7 @@ def _generate_batch(
         resize_shape=resize_shape,
         add_special_tokens=add_special_tokens,
         **video_sampling_kwargs,
+        **image_limits,
         pad_to_uniform_size=False,  # Since images are pre-grouped by shape, they're already uniform size
     )
     input_ids = inputs.get("input_ids", None)

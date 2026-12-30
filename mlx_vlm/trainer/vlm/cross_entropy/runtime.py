@@ -432,6 +432,7 @@ def iterate_vlm_batches(
     rank: int | None = None,
     world_size: int | None = None,
     seed: int | None = None,
+    start: int = 0,
 ) -> Iterable[dict[str, Any]]:
     """Length-grouped, modality-homogeneous batches, sharded across ranks."""
     if rank is None or world_size is None:
@@ -458,6 +459,7 @@ def iterate_vlm_batches(
         rank=rank,
         world_size=world_size,
         seed=seed,
+        start=start,
     )
     for indices in batches:
         yield collate_vlm_batch(

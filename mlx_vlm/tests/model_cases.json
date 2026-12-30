@@ -2,6 +2,44 @@
   "version": 2,
   "cases": [
     {
+      "id": "dory2",
+      "module": "dory2",
+      "config": {
+        "model_type": "dory2",
+        "vocab_size": 128,
+        "hidden_size": 64,
+        "intermediate_size": 128,
+        "num_hidden_layers": 6,
+        "layer_types": ["linear_attention", "mlp", "linear_attention", "full_attention", "mlp", "full_attention"],
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "linear_num_key_heads": 2,
+        "linear_num_value_heads": 4,
+        "linear_key_head_dim": 32,
+        "linear_value_head_dim": 16,
+        "linear_conv_kernel_dim": 4,
+        "linear_num_householder": 3,
+        "n_input_layers": 2,
+        "n_recurrent_layers": 3,
+        "n_output_layers": 1,
+        "n_recurrent_loops": 2,
+        "loop_conditioning_max_loops": 4,
+        "loop_conditioning_hidden_size": 16,
+        "loop_adapter_rank": 8
+      },
+      "checks": ["language", "input_embeddings", "forward_cache"],
+      "language": {"num_layers": 9},
+      "regression": {"checks": ["padded_batch"]},
+      "invalid_configs": [
+        {"id": "too-many-loops", "config": {"n_recurrent_loops": 5}},
+        {"id": "zero-loops", "config": {"n_recurrent_loops": 0}},
+        {"id": "layout", "config": {"n_output_layers": 2}},
+        {"id": "no-writes", "config": {"linear_num_householder": 0}},
+        {"id": "cache-mode", "config": {"recurrent_kv_cache_mode": "last_loop"}}
+      ]
+    },
+    {
       "id": "nanbeige",
       "module": "nanbeige",
       "config": {
@@ -440,6 +478,44 @@
           6
         ]
       }
+    },
+    {
+      "id": "mistral5",
+      "module": "mistral5",
+      "config": {
+        "text_config": {
+          "hidden_size": 64,
+          "intermediate_size": 128,
+          "vocab_size": 96,
+          "num_attention_heads": 2,
+          "head_dim": 32,
+          "hybrid_layer_pattern": "M-M*",
+          "num_residuals": 3,
+          "max_forget": 0.1,
+          "gdp": {
+            "n_qk_heads": 2,
+            "n_v_heads": 2,
+            "qk_head_dim": 32,
+            "v_head_dim": 16,
+            "conv_kernel_size": 4,
+            "num_householder": 3,
+            "decay": {"lower_bound": null}
+          },
+          "dsa": {"topk": 3, "n_heads": 2, "head_dim": 32, "norm_eps": 1e-6},
+          "moe": {"router_bias_space": "logit"}
+        },
+        "vision_config": {
+          "hidden_size": 32,
+          "intermediate_size": 64,
+          "num_attention_heads": 2,
+          "head_dim": 16,
+          "num_hidden_layers": 1,
+          "patch_size": 4,
+          "image_size": 32
+        }
+      },
+      "checks": ["language", "vision", "input_embeddings", "forward_cache"],
+      "language": {"logits_dtype": "float32"}
     },
     {
       "id": "mistral_large4",
@@ -5044,6 +5120,23 @@
           "selector_rank": 4,
           "selector_top_k": 4,
           "target_layer_ids": [0]
+        },
+        "is_causal": false
+      },
+      "glimmer-dflash2": {
+        "architectures": ["DFlash2DraftModel"],
+        "num_hidden_layers": 2,
+        "layer_types": ["sliding_attention", "sliding_attention"],
+        "sliding_window": 8,
+        "vocab_size": 64,
+        "dflash_config": {
+          "block_size": 4,
+          "conv_group_size": 4,
+          "conv_kernel_size": 2,
+          "mask_token_id": 63,
+          "selector_rank": 4,
+          "selector_top_k": 4,
+          "target_layer_ids": [0, 1]
         },
         "is_causal": false
       },

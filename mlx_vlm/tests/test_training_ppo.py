@@ -91,6 +91,44 @@ def test_rollout_buffer_replays_with_frozen_old_logps(tmp_path):
     assert advantages == pytest.approx([1, -1], abs=1e-3)
 
 
+def test_ppo_resume_replays_saved_rollouts_without_regenerating(tmp_path):
+    from types import SimpleNamespace
+
+    from mlx_vlm.train import restore_trainer_state, save_trainer_state
+    from mlx_vlm.trainer.common.engine import GradientAccumulation
+
+    args = settings(tmp_path, gradient_accumulation_steps=2, ppo_epochs=2)
+    rows = [row()] * 4
+    patcher, calls = patched_generation()
+    with patcher:
+        trainer = Trainer(TinyVLM(), args, processing_class=Tokenizer(), prepared=True)
+        trainer.optimizer = SimpleNamespace(state={}, init=lambda params: None)
+        trainer.accumulation = GradientAccumulation()
+        stream = trainer.task.batches(rows, train=True, seed=0)
+        first_pass = [next(stream), next(stream)]
+        calls_after_first_pass = len(calls)
+        save_trainer_state(trainer, 2, 1)
+
+        resumed = Trainer(TinyVLM(), args, processing_class=Tokenizer(), prepared=True)
+        resumed.optimizer = SimpleNamespace(state={}, init=lambda params: None)
+        resumed.accumulation = GradientAccumulation()
+        restore_trainer_state(resumed, tmp_path / "trainer_state.safetensors")
+        resumed_stream = resumed.task.batches(rows, train=True, seed=0)
+        replay = [next(resumed_stream), next(resumed_stream)]
+
+    # Replaying the second PPO epoch must not sample new rollouts or rerun rewards.
+    assert len(calls) == calls_after_first_pass
+    for original, restored in zip(first_pass, replay):
+        for key in ("batch", "advantage", "old_logps"):
+            left = original["samples"][0][key]
+            right = restored["samples"][0][key]
+            if isinstance(left, dict):
+                for name in left:
+                    assert mx.array_equal(left[name], right[name]).item()
+            else:
+                assert mx.array_equal(left, right).item()
+
+
 @pytest.mark.parametrize("compiled", [False, True])
 def test_trainer_infers_ppo_updates_and_evaluates(tmp_path, compiled):
     model = TinyVLM()

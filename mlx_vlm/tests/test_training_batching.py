@@ -61,6 +61,38 @@ class BatchingTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 list(iterate_batch_indices(5, length_key=lambda i: i, **kwargs))
 
+    def test_start_skips_the_same_prefix_cheaply(self):
+        for world_size, rank in ((1, 0), (2, 1)):
+            options = dict(
+                length_key=lambda i: i,
+                train=True,
+                rank=rank,
+                world_size=world_size,
+                seed=42,
+            )
+            reference = list(
+                itertools.islice(iterate_batch_indices(13, 4, **options), 10)
+            )
+            for start in (0, 1, 6, 10):
+                resumed = list(
+                    itertools.islice(
+                        iterate_batch_indices(13, 4, start=start, **options),
+                        10 - start,
+                    )
+                )
+                self.assertEqual(resumed, reference[start:])
+        evaluation = list(iterate_batch_indices(5, 2, length_key=lambda i: -i))
+        self.assertEqual(
+            list(iterate_batch_indices(5, 2, length_key=lambda i: -i, start=1)),
+            evaluation[1:],
+        )
+        self.assertEqual(
+            list(iterate_batch_indices(5, 2, length_key=lambda i: -i, start=2)),
+            [],
+        )
+        with self.assertRaises(ValueError):
+            list(iterate_batch_indices(5, 2, length_key=lambda i: i, start=-1))
+
 
 if __name__ == "__main__":
     unittest.main()
