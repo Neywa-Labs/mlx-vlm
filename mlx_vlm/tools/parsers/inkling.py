@@ -20,7 +20,11 @@ from typing import Any, List, Optional
 tool_call_start: str = "<|message_model|>"
 tool_call_end: str = "<|end_message|>"
 
-_INVOKE_HEADER = re.compile(r"[^<]*<\|content_invoke_tool_json\|>")
+# Splitting reasoning on <|content_thinking|>/<|end_message|> leaves the thinking
+# message's empty <|message_model|> header in front of the next message.
+_INVOKE_HEADER = re.compile(
+    r"(?:<\|message_model\|>)*[^<]*<\|content_invoke_tool_json\|>"
+)
 
 
 def tool_call_payload(text: str) -> Optional[str]:
