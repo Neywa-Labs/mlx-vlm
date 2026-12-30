@@ -1688,6 +1688,19 @@ keyword argument, including Cohere Transcribe 2 and Nano, support
 `-F transcript_mode=verbatim` to retain them. This also works with
 `response_format=diarized_json`. Omitting the field keeps the model's default.
 
+Repeat `hotwords` to pass a list of terms to models that support it. This also
+works with `response_format=diarized_json`. For Fun-ASR-Nano, omit `prompt` and
+`context` when using hotwords.
+
+```sh
+curl -X POST "http://localhost:8080/v1/audio/transcriptions" \
+  -F model=mlx-community/Fun-ASR-Nano-2512 \
+  -F file=@/path/to/audio.mp3 \
+  -F language=zh \
+  -F hotwords=MLX \
+  -F 'hotwords=Apple Silicon'
+```
+
 Models with instruction-based audio tasks can also receive `task`, `prompt`, and
 `system_prompt` as multipart fields. For example, with Nemotron Transcribe support
 installed in `mlx-audio`:

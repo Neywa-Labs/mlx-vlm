@@ -10265,6 +10265,18 @@ def test_audio_speech_stream_bad_model_returns_error_before_headers(
         ("translations", {}, "Translated transcript.", {"task": "translate"}),
         (
             "transcriptions",
+            {"hotwords": ["MLX", "Apple Silicon"]},
+            "MLX transcription.",
+            {"hotwords": ["MLX", "Apple Silicon"]},
+        ),
+        (
+            "transcriptions",
+            {"hotwords[]": ["MLX", "Apple Silicon"], "context": "Product names"},
+            "MLX transcription.",
+            {"hotwords": ["MLX", "Apple Silicon"], "context": "Product names"},
+        ),
+        (
+            "transcriptions",
             {"transcript_mode": "clean", "word_timestamps": "true"},
             "Hello.",
             {"transcript_mode": "clean", "word_timestamps": True},
@@ -10280,6 +10292,8 @@ def test_audio_speech_stream_bad_model_returns_error_before_headers(
         "transcription-json",
         "transcription-text",
         "translation",
+        "repeated-hotwords",
+        "hotwords-alias-with-context",
         "clean",
         "verbatim",
     ],
@@ -10492,6 +10506,25 @@ def test_audio_prompt_uses_explicit_parameter(generate, options, expected):
         NS(generate=generate), request, translate=False
     )
     assert generate("audio.wav", **kwargs) == expected
+
+
+@pytest.mark.parametrize(
+    "generate, expected",
+    [
+        (lambda audio, *, context=None, hotwords=None: hotwords, ["MLX"]),
+        (lambda audio, *, context=None: context, None),
+    ],
+    ids=["context-and-hotwords", "context-only"],
+)
+def test_audio_hotwords_respect_backend_signature(generate, expected):
+    request = server_audio.AudioTranscriptionRequest(
+        model="test", context="Product names", hotwords=["MLX"]
+    )
+    kwargs = server_audio._build_stt_generate_kwargs(
+        NS(generate=generate), request, translate=False
+    )
+    assert kwargs["context"] == "Product names"
+    assert kwargs.get("hotwords") == expected
 
 
 @pytest.mark.usefixtures("reset_audio_runtime")
@@ -11994,6 +12027,7 @@ def test_diarized_transcription_openai_contract_and_global_speakers(
         calls.append("transcription")
         assert calls[0] == "diarization"
         assert transcript_mode == "clean"
+        assert kwargs["hotwords"] == ["MLX", "Apple Silicon"]
         rate, window = read(path)
         assert rate == 16000
         windows.append(window)
@@ -12026,6 +12060,7 @@ def test_diarized_transcription_openai_contract_and_global_speakers(
         response_format="diarized_json",
         stream=str(stream).lower(),
         chunking_strategy="auto",
+        hotwords=["MLX", "Apple Silicon"],
         transcript_mode="clean",
         **{"include[]": "diarization"},
     )

@@ -70,6 +70,10 @@ def _form_transcript_mode(form) -> Optional[TranscriptMode]:
     return value
 
 
+def _form_hotwords(form) -> Optional[List[str]]:
+    return _form_list(form, "hotwords") or _form_list(form, "hotwords[]") or None
+
+
 class AudioTranscriptionRequest(FlexibleBaseModel):
     model: str
     task: Optional[str] = None
@@ -84,6 +88,7 @@ class AudioTranscriptionRequest(FlexibleBaseModel):
     frame_threshold: int = 25
     stream: bool = False
     context: Optional[str] = None
+    hotwords: Optional[List[str]] = None
     prefill_step_size: int = 2048
     text: Optional[str] = None
     transcript_mode: Optional[TranscriptMode] = None
@@ -532,6 +537,7 @@ async def _parse_transcription_request(
         frame_threshold=_form_int(form.get("frame_threshold"), default=25),
         stream=_form_bool(form.get("stream"), default=False),
         context=_clean_form_value(form.get("context")),
+        hotwords=_form_hotwords(form),
         prefill_step_size=_form_int(form.get("prefill_step_size"), default=2048),
         text=_clean_form_value(form.get("text")),
         transcript_mode=_form_transcript_mode(form),
