@@ -17,7 +17,9 @@ import mlx.nn as nn
 from tqdm import tqdm
 
 from .. import apc as _apc
+from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
+from ..kv_quant import kv_bits_for_model
 from ..models import cache
 from ..prompt_utils import apply_chat_template
 from ..sample_utils import (
@@ -54,6 +56,7 @@ from .common import (
     generation_stream,
     maybe_quantize_kv_cache,
     resolve_sampling_defaults,
+    validate_pixel_limits,
     wired_limit,
 )
 from .types import GenerateKwargs, ProcessorLike, Unpack
@@ -73,6 +76,25 @@ def _get_batch_cache_eval_interval() -> int:
     except ValueError:
         logger.warning("Ignoring invalid MLX_VLM_BATCH_CACHE_EVAL_INTERVAL=%r", raw)
         return DEFAULT_CACHE_EVAL_INTERVAL
+
+
+def _prepare_image_prefill(model, input_ids, prefill_kwargs, left_padding=None):
+    """Set the forward's modality hint and return image spans in padded batch columns."""
+    token = getattr(model, "bidirectional_image_token_id", None)
+    if not isinstance(token, int):
+        return ()
+    rows = input_ids.tolist() if isinstance(input_ids, mx.array) else input_ids
+    spans = []
+    for i, row in enumerate(rows):
+        pad = left_padding[i] if left_padding is not None else 0
+        for start, end in _apc.media_token_spans(row, {token}):
+            spans.append((pad + start, pad + end))
+    prefill_kwargs["has_image_tokens"] = bool(spans)
+    return spans
+
+
+def _can_split_prefill(spans, column):
+    return not any(start < column < end for start, end in spans)
 
 
 def _position_seed(seed: int, row_id: int, position: int) -> int:
@@ -168,6 +190,7 @@ def normalize_resize_shape(values):
     return (values[0], values[0]) if len(values) == 1 else tuple(values)
 
 
+@on_generation_stream
 def generate_step(
     input_ids: mx.array,
     model: nn.Module,
@@ -276,7 +299,7 @@ def generate_step(
         _generate_module_override("maybe_quantize_kv_cache", maybe_quantize_kv_cache),
         quantized_kv_start=quantized_kv_start,
         kv_group_size=kv_group_size,
-        kv_bits=kv_bits,
+        kv_bits=kv_bits_for_model(model, kv_bits),
         kv_quant_scheme=kv_quant_scheme,
         kv_key_bits=kv_key_bits,
         kv_value_bits=kv_value_bits,
@@ -429,12 +452,24 @@ def generate_step(
             for key in ("position_ids", "rope_deltas")
             if kwargs.get(key) is not None
         }
-        # Get input embeddings (handles both multimodal and text-only)
+        # Some embedding helpers need to distinguish a fresh prompt from
+        # the uncached suffix of a prompt supplied with a raw KV cache.
+        cache_kwargs = {}
+        if getattr(model, "uses_prompt_cache_for_embeddings", False):
+            cache_kwargs["prompt_cache"] = prompt_cache
         embedding_output = model.get_input_embeddings(
-            input_ids, pixel_values, mask=mask, **kwargs
+            input_ids, pixel_values, mask=mask, **cache_kwargs, **kwargs
         )
 
         inputs_embeds = embedding_output.inputs_embeds
+        padding_mask = None
+        if mask is not None and getattr(
+            model.language_model, "uses_token_padding_mask", False
+        ):
+            padding_mask = mask[:, -inputs_embeds.shape[1] :]
+            # Check once per prompt so unpadded chunks can use causal SDPA.
+            if mx.all(padding_mask).item():
+                padding_mask = None
 
         kwargs.update(
             {
@@ -444,6 +479,7 @@ def generate_step(
             }
         )
         kwargs.update(explicit_prompt_metadata)
+        image_spans = _prepare_image_prefill(model.language_model, input_ids, kwargs)
         policy_kwargs = kwargs
         if speculative_prefill_capture_kwargs:
             policy_kwargs = {**kwargs, **speculative_prefill_capture_kwargs}
@@ -466,17 +502,18 @@ def generate_step(
         checkpoint_lengths = sorted(
             int(n)
             for n in checkpoint_lengths
-            if prompt_cache_checkpoint is not None and 0 < n < inputs_embeds.shape[1]
+            if prompt_cache_checkpoint is not None
+            and 0 < n < inputs_embeds.shape[1]
+            and _can_split_prefill(image_spans, n)
         )
-        # Chunk whenever there is more than one prompt token left to process.
-        # The chunk loop discards its output, so the [B, N, vocab] logits are
-        # never evaluated; the unchunked path feeds the whole prompt to _step,
-        # which reads logits[:, -1, :] and so materializes every row. Gating on
-        # prefill_step_size made short prompts peak higher than long ones.
-        should_chunk = (
-            prefill_step_size is not None and inputs_embeds.shape[1] > 1
-        ) or bool(checkpoint_lengths)
-        if prefill_step_size is not None and should_chunk:
+        # Models requiring a single image prefill may still checkpoint at safe
+        # boundaries. Leave the remaining suffix intact after the last checkpoint.
+        checkpoint_only = (
+            prefill_step_size is None and bool(image_spans) and draft_model is None
+        )
+        if (prefill_step_size is not None and inputs_embeds.shape[1] > 1) or (
+            checkpoint_only and checkpoint_lengths
+        ):
             # Chunked prefill with embeddings
             total_tokens = inputs_embeds.shape[1]
             processed_tokens = 0
@@ -484,7 +521,12 @@ def generate_step(
                 total=total_tokens, desc="Prefill", unit="tok", disable=not verbose
             ) as pbar:
                 while inputs_embeds.shape[1] > 1:
-                    n_to_process = min(prefill_step_size, inputs_embeds.shape[1] - 1)
+                    if checkpoint_only and not checkpoint_lengths:
+                        break
+                    n_to_process = min(
+                        prefill_step_size or inputs_embeds.shape[1],
+                        inputs_embeds.shape[1] - 1,
+                    )
                     if (
                         checkpoint_lengths
                         and processed_tokens + n_to_process > checkpoint_lengths[0]
@@ -495,6 +537,9 @@ def generate_step(
                         **speculative_prefill.kwargs,
                         "logits_to_keep": 1,
                     }
+                    if padding_mask is not None:
+                        chunk_kwargs["mask"] = padding_mask[:, :n_to_process]
+                        padding_mask = padding_mask[:, n_to_process:]
                     chunk_output = model.language_model(
                         inputs=input_ids[:, :n_to_process],
                         inputs_embeds=inputs_embeds[:, :n_to_process],
@@ -515,8 +560,11 @@ def generate_step(
                     mx.clear_cache()
                     pbar.update(n_to_process)
 
-            input_ids = input_ids[:, -1:]
+            if not checkpoint_only:
+                input_ids = input_ids[:, -1:]
 
+        if padding_mask is not None:
+            kwargs["mask"] = padding_mask
         y, logprobs = _step(input_ids, inputs_embeds=inputs_embeds)
 
     mx.async_eval(y, logprobs)
@@ -806,17 +854,36 @@ def _concat_prompt_kwarg_rows(key: str, rows: List[mx.array]) -> mx.array:
     return mx.concatenate(rows, axis=0)
 
 
-# Sequence-aligned kwargs where an all-zero row means "text only".
-_ZERO_FILL_PROMPT_KWARGS = {"mm_token_type_ids", "token_type_ids", "visual_pos_masks"}
+# Media masks where multimodal processors such as Gemma3 and Gemma4 use 0 for
+# text. A text-only row batched with image rows lacks these keys, so it gets
+# an all-zeros row. Dropping it would shift every later row. HRM's
+# token_type_ids differ, but HRM sends them on every row.
+_ZERO_FILL_PROMPT_KWARGS = frozenset(
+    {"mm_token_type_ids", "token_type_ids", "visual_pos_masks"}
+)
 
 
-def _stack_prompt_kwarg_rows(key: str, rows: dict, batch_size: int) -> mx.array:
-    """Stack ``{row_idx: row}`` kwargs, zero-filling rows that lack a mask key."""
-    if key in _ZERO_FILL_PROMPT_KWARGS and len(rows) < batch_size:
-        ref = next(iter(rows.values()))
-        filler = mx.zeros(ref.shape, dtype=ref.dtype)
-        rows = {i: rows.get(i, filler) for i in range(batch_size)}
-    return _concat_prompt_kwarg_rows(key, [rows[i] for i in sorted(rows)])
+def _align_per_row_prompt_kwargs(
+    key: str, indexed_rows: List[Tuple[int, mx.array]], batch_size: int
+) -> List[mx.array]:
+    """Return one row of ``key`` per batch row, zero-filling missing rows.
+
+    Fills only keys in ``_ZERO_FILL_PROMPT_KWARGS``. Returns other keys'
+    rows unchanged.
+    """
+    rows = [row for _, row in indexed_rows]
+    if len(rows) == batch_size or key not in _ZERO_FILL_PROMPT_KWARGS:
+        return rows
+    shapes = [row.shape for row in rows]
+    if any(shape != shapes[0] for shape in shapes):
+        raise ValueError(
+            f"Cannot zero-fill {key!r} for missing batch rows: present rows "
+            f"have different shapes {shapes}"
+        )
+    aligned: List[Optional[mx.array]] = [None] * batch_size
+    for row_index, row in indexed_rows:
+        aligned[row_index] = row
+    return [row if row is not None else mx.zeros_like(rows[0]) for row in aligned]
 
 
 def _merge_prefill_prompt_kwargs(
@@ -860,11 +927,13 @@ def _merge_prefill_prompt_kwargs(
                     row_v = _pad_sequence_aligned_prompt_kwarg(
                         k, row_v, max_length, left=True
                     )
-                per_row_keys.setdefault(k, {})[i] = row_v
+                per_row_keys.setdefault(k, []).append((i, row_v))
             elif k not in merged_kwargs:
                 merged_kwargs[k] = v
     for k, vs in per_row_keys.items():
-        merged_kwargs[k] = _stack_prompt_kwarg_rows(k, vs, batch_size)
+        merged_kwargs[k] = _concat_prompt_kwarg_rows(
+            k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+        )
 
     return inputs_embeds, merged_kwargs
 
@@ -927,6 +996,7 @@ def _make_cache(
     Quantized continuous batching with these caches raises
     ``NotImplementedError``.
     """
+    kv_bits = kv_bits_for_model(model, kv_bits)
     _batch_policy = kv_quant_from_legacy(
         kv_bits,
         kv_quant_scheme,
@@ -971,9 +1041,13 @@ def _make_cache(
                     "disable KV quantization for continuous batching"
                 )
             return c.to_batch(left_padding)
+        if isinstance(c, cache.AttentionSinkKVCache) and c.max_size is not None:
+            return cache.BatchRotatingKVCache(c.max_size, left_padding)
         if isinstance(c, cache.KVCache):
             if kv_bits is not None and quantize:
                 return _make_quant_cache(left_padding)
+            if isinstance(c, cache.RaggedKVCache):
+                return cache.RaggedBatchKVCache(left_padding)
             return cache.BatchKVCache(left_padding)
         elif isinstance(c, cache.ChunkedKVCache):
             if kv_bits is not None and quantize:
@@ -2045,7 +2119,7 @@ class PromptProcessingBatch:
             else []
         )
         self._inputs_embeds = inputs_embeds
-        self._prompt_kwargs = prompt_kwargs or {}
+        self._prompt_kwargs = dict(prompt_kwargs or {})
         self._prompt_length_aware_keys: List[str] = []
         if self._prompt_kwargs and self._inputs_embeds is not None:
             prompt_batch = self._inputs_embeds.shape[0]
@@ -2060,6 +2134,23 @@ class PromptProcessingBatch:
 
         # APC metadata used for post-prefill block harvest (per-row).
         self._apc_meta = apc_meta or []
+        self._image_spans = _prepare_image_prefill(
+            model, input_ids, self._prompt_kwargs, left_padding
+        )
+        # A checkpoint picked for one row can fall inside another row's image.
+        if self._image_spans:
+            for i, meta in enumerate(self._apc_meta):
+                if meta is None:
+                    continue
+                offset = left_padding[i] - int(meta.get("prefix_len") or 0)
+                checkpoints = meta.get("checkpoint_lengths")
+                if checkpoints is None:
+                    checkpoints = [meta.get("checkpoint_len") or 0]
+                meta["checkpoint_lengths"] = [
+                    n
+                    for n in checkpoints
+                    if n > 0 and _can_split_prefill(self._image_spans, n + offset)
+                ]
         self._apc_manager = apc_manager
         self._apc_coordinator = apc_coordinator
         self._prefill_extra_reserve_bytes = (
@@ -2133,8 +2224,7 @@ class PromptProcessingBatch:
             for c in self.prompt_cache:
                 prepare = getattr(c, "prepare", None)
                 if not callable(prepare):
-                    self._apc_harvest_enabled = False
-                    self._release_apc_meta_blocks()
+                    # The admitting engine still owns the picks if construction fails.
                     raise RuntimeError(
                         "APC mixed prefill requires a prompt cache with prepare()"
                     )
@@ -2193,10 +2283,8 @@ class PromptProcessingBatch:
             list(self._finished_prompt_logits.values()),
             self._speculative_prefill.chunks,
         )
-        if self._apc_manager is not None and self._apc_meta:
-            meta = self._apc_meta[idx]
-            if meta is not None:
-                self._apc_manager.release(meta.get("apc_blocks", []))
+        if self._apc_meta:
+            self._release_apc_row(self._apc_meta[idx])
 
         for rows in (
             self.uids,
@@ -2233,12 +2321,15 @@ class PromptProcessingBatch:
                 axis = 1 if _is_mrope_position_ids_prompt_kwarg(key, value) else 0
                 self._prompt_kwargs[key] = mx.take(value, keep_arr, axis=axis)
 
+    def _release_apc_row(self, meta):
+        if self._apc_manager is not None and meta is not None:
+            blocks = meta.pop("apc_blocks", None)
+            if blocks:
+                self._apc_manager.release(blocks)
+
     def _release_apc_meta_blocks(self):
-        if self._apc_manager is None:
-            return
         for meta in self._apc_meta:
-            if meta is not None:
-                self._apc_manager.release(meta.get("apc_blocks", []))
+            self._release_apc_row(meta)
 
     def _apc_uses_checkpoints(self) -> bool:
         coordinator = getattr(self, "_apc_coordinator", None)
@@ -2379,21 +2470,33 @@ class PromptProcessingBatch:
         # Finish shorter right-padded rows at a chunk boundary so we can keep
         # their last real token's logits before subsequent chunks consume pad.
         # Some models only return the final column's logits during prefill.
-        finished_rows = []
+        start = self._processed_prompt_columns
         if self._right_pad_per_row is not None:
-            start = self._processed_prompt_columns
-            pending_ends = [length for length in self._suffix_lens if length > start]
+            pending_ends = [
+                length
+                for length in self._suffix_lens
+                if length > start and _can_split_prefill(self._image_spans, length)
+            ]
             if pending_ends:
                 n = min(n, min(pending_ends) - start)
         checkpoint_col = self._next_apc_checkpoint_column()
         if checkpoint_col is not None:
-            n = min(n, checkpoint_col - self._processed_prompt_columns)
+            n = min(n, checkpoint_col - start)
         if n <= 0:
             return 0
+        end = start + n
+        # A shorter row may end inside a peer's image block. Keep that row's
+        # last real logits when the entire block finishes.
+        finished_rows = [
+            i
+            for i, length in enumerate(self._suffix_lens)
+            if self._right_pad_per_row is not None and start < length <= end
+        ]
         prompt_kwargs = {
             **self._prompt_kwargs_for_step(n),
             **self._speculative_prefill.kwargs,
-            "logits_to_keep": 1,
+            "logits_to_keep": 1
+            + max((end - self._suffix_lens[i] for i in finished_rows), default=0),
         }
         output = self.model(
             self._input_ids[:, :n],
@@ -2403,16 +2506,15 @@ class PromptProcessingBatch:
             **prompt_kwargs,
         )
         self._speculative_prefill.append(output)
-        if self._right_pad_per_row is not None:
-            end = self._processed_prompt_columns + n
-            finished_rows = [
-                i for i, length in enumerate(self._suffix_lens) if length == end
-            ]
+        if finished_rows:
             logits = output.logits if hasattr(output, "logits") else output
             for i in finished_rows:
                 self._finished_prompt_logits[self.uids[i]] = mx.contiguous(
-                    mx.array(logits[i, -1])
+                    mx.array(logits[i, self._suffix_lens[i] - end - 1])
                 )
+            del logits
+        # Unused lazy logits can retain previous KV buffers during admission.
+        del output
         eval_targets = [c.state for c in self.prompt_cache]
         eval_targets.extend(
             self._finished_prompt_logits[self.uids[i]] for i in finished_rows
@@ -2647,7 +2749,7 @@ class PromptProcessingBatch:
                         # A third, full-prompt copy would evict the intermediate
                         # checkpoint from the default two-entry LRU. The guard
                         # checkpoint also serves conversation extensions.
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                        self._release_apc_row(meta)
                         continue
                     coordinator = getattr(self, "_apc_coordinator", None)
                     if coordinator is not None:
@@ -2657,7 +2759,6 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
                         )
                     elif self._apc_mode == "exact":
                         prompt_cache = self._apc_prompt_cache_for_store(batch_idx)
@@ -2667,7 +2768,6 @@ class PromptProcessingBatch:
                                 prompt_cache,
                                 extra_hash=meta.get("extra_hash", 0),
                             )
-                        self._apc_manager.release(meta.get("apc_blocks", []))
                     else:
                         _apc.commit_prefix_blocks(
                             self._apc_manager,
@@ -2676,14 +2776,12 @@ class PromptProcessingBatch:
                             batch_idx=batch_idx,
                             extra_hash=meta.get("extra_hash", 0),
                             skip_first_n_tokens=meta.get("prefix_len", 0),
-                            blocks_in_use=meta.get("apc_blocks", []),
                         )
+                    self._release_apc_row(meta)
             except Exception as e:
                 logger.warning("APC harvest failed during batched prefill: %s", e)
                 # Best effort — release any acquired prefix blocks.
-                for meta in self._apc_meta:
-                    if meta is not None:
-                        self._apc_manager.release(meta.get("apc_blocks", []))
+                self._release_apc_meta_blocks()
 
         self.uids = []
         self.prompt_cache = []
@@ -2789,7 +2887,7 @@ class BatchGenerator:
         self.model = model
         self.max_tokens = max_tokens
         self.processor = processor
-        self.kv_bits = kv_bits
+        self.kv_bits = kv_bits_for_model(model, kv_bits)
         self.kv_key_bits = kv_key_bits
         self.kv_value_bits = kv_value_bits
         self.kv_key_scheme = kv_key_scheme
@@ -2878,6 +2976,7 @@ class BatchGenerator:
             media={
                 "audio": prompt_kwargs.get("input_features"),
                 "video": prompt_kwargs.get("pixel_values_videos"),
+                "second_per_grid_ts": _apc.video_timing_key(prompt_kwargs),
                 "embeddings": prompt_kwargs.get("inputs_embeds"),
                 "masks": prompt_kwargs.get("attention_mask"),
             },
@@ -2887,9 +2986,11 @@ class BatchGenerator:
 
     def _apc_media_token_ids(self) -> set[int]:
         config = getattr(self.model, "config", None)
-        if config is None:
-            return set()
-        return _apc.multimodal_token_ids_from_config(config)
+        ids = _apc.multimodal_token_ids_from_config(config)
+        image_token = getattr(self.model, "bidirectional_image_token_id", None)
+        if isinstance(image_token, int):
+            ids.add(image_token)
+        return ids
 
     def _apc_safe_prefix_lookup_min(self, ids_list: List[int]) -> int:
         safe_min = _apc.media_safe_prefix_min(ids_list, self._apc_media_token_ids())
@@ -3140,11 +3241,13 @@ class BatchGenerator:
                             max_suffix_len,
                             left=False,
                         )
-                    per_row_keys.setdefault(k, {})[i] = row_v
+                    per_row_keys.setdefault(k, []).append((i, row_v))
                 elif k not in merged_kwargs:
                     merged_kwargs[k] = v
         for k, vs in per_row_keys.items():
-            merged_kwargs[k] = _stack_prompt_kwarg_rows(k, vs, batch_size)
+            merged_kwargs[k] = _concat_prompt_kwarg_rows(
+                k, _align_per_row_prompt_kwargs(k, vs, batch_size)
+            )
 
         apc_mode = getattr(self, "apc_mode", "block")
         # bits + group_size + scheme so warm restore matches live _make_cache
@@ -3282,6 +3385,12 @@ class BatchGenerator:
         return self._stream
 
     def close(self):
+        # A failed prefill may still own warm-prefix leases. Releasing them
+        # must not evaluate the failed prompt's MLX arrays.
+        prompt_batch = getattr(self, "_prompt_batch", None)
+        if prompt_batch is not None and getattr(self, "apc_manager", None) is not None:
+            prompt_batch._release_apc_meta_blocks()
+            self._prompt_batch = None
         if self._wire_stack is not None:
             self._wire_stack.close()
             self._wire_stack = None
@@ -3718,6 +3827,9 @@ def batch_generate(
        group_by_shape (bool): If ``True``, group same-shaped images for efficient
           batch processing.
        track_image_sizes (bool): If ``True``, track and return original image sizes.
+       min_pixels, max_pixels (int): Optional pixel area bounds per image for
+          this call with native PaddleOCR-VL or Qwen3-VL processors. Both
+          bounds must be positive and min_pixels must not exceed max_pixels.
        kwargs: The remaining options get passed to :obj:`BatchGenerator`.
           See :obj:`BatchGenerator` for more details.
 
@@ -3727,6 +3839,21 @@ def batch_generate(
     from PIL import Image
 
     from ..utils import process_image
+
+    min_pixels = kwargs.get("min_pixels")
+    max_pixels = kwargs.get("max_pixels")
+    if min_pixels is not None or max_pixels is not None:
+        validate_pixel_limits(min_pixels, max_pixels)
+        if not images or audios is not None or videos is not None:
+            raise TypeError("min_pixels and max_pixels require an image-only batch")
+        # A **kwargs processor can pass unknown options to its tokenizer.
+        # Only use explicitly declared pairs, including for custom subclasses.
+        expected = vars(type(processor)).get("batch_pixel_limit_processor")
+        if expected is not type(getattr(processor, "image_processor", None)):
+            raise TypeError(
+                f"{type(processor).__name__} does not support min_pixels or "
+                "max_pixels with this image processor in batch_generate"
+            )
 
     processor.detokenizer.reset()
     tokenizer = processor.tokenizer if hasattr(processor, "tokenizer") else processor
@@ -3956,6 +4083,12 @@ def _generate_batch(
     }
     fps = video_sampling_kwargs.setdefault("fps", 1)
 
+    image_limits = {}
+    for key in ("min_pixels", "max_pixels"):
+        value = kwargs.pop(key, None)
+        if images is not None and value is not None:
+            image_limits[key] = value
+
     num_images_list = [
         1 if i < (len(images) if images is not None else 0) else 0
         for i in range(len(prompts))
@@ -3993,6 +4126,7 @@ def _generate_batch(
         resize_shape=resize_shape,
         add_special_tokens=add_special_tokens,
         **video_sampling_kwargs,
+        **image_limits,
         pad_to_uniform_size=False,  # Since images are pre-grouped by shape, they're already uniform size
     )
     input_ids = inputs.get("input_ids", None)

@@ -46,13 +46,15 @@ class GenerateKwargs(TypedDict, total=False):
     input_ids: mx.array
     pixel_values: Any
     mask: Any
+    min_pixels: int | None
+    max_pixels: int | None
     resize_shape: tuple[int, int] | None
     eos_tokens: list[int] | list[str] | None
     stopping_criteria: Any
     thinking_budget: int | None
     thinking_end_token: str
     thinking_start_token: str | None
-    enable_thinking: bool
+    enable_thinking: bool | None
     skip_special_tokens: bool
     vision_cache: Any
     prompt_cache_state: Any

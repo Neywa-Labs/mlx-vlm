@@ -10,8 +10,8 @@ from typing import Any, Iterable
 import mlx.core as mx
 
 from mlx_vlm.trainer.common.utils import iterate_batch_indices
-from mlx_vlm.trainer.vlm.sft.dataset import VisionDataset
-from mlx_vlm.trainer.vlm.sft.runtime import (
+from mlx_vlm.trainer.vlm.cross_entropy.dataset import VisionDataset
+from mlx_vlm.trainer.vlm.cross_entropy.runtime import (
     _image_token_id,
     _sample_signature,
     collate_vlm_batch,
@@ -198,6 +198,7 @@ def iterate_vlm_preference_batches(
     rank: int | None = None,
     world_size: int | None = None,
     seed: int | None = None,
+    start: int = 0,
 ) -> Iterable[dict[str, dict[str, Any]]]:
     """Use the same homogeneous, distributed batching as supervised VLMs."""
     if rank is None or world_size is None:
@@ -227,6 +228,7 @@ def iterate_vlm_preference_batches(
         rank=rank,
         world_size=world_size,
         seed=seed,
+        start=start,
     )
     for indices in batches:
         rows = [dataset[index] for index in indices]

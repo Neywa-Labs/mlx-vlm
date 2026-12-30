@@ -8,6 +8,10 @@ from ..qwen3_dflash.dflash import DFlashDecoderLayer, DFlashDraftModel
 from .config import DFlash2Config
 
 
+def _no_rope(x, offset=0):
+    return x
+
+
 def _grouped_dynamic_convolve(
     hidden: mx.array,
     dynamic: mx.array,
@@ -65,6 +69,7 @@ class GroupedDynamicCausalConv(nn.Module):
 class DFlash2DecoderLayer(DFlashDecoderLayer):
     def __init__(self, config: DFlash2Config, layer_idx: int):
         super().__init__(config, layer_idx)
+        self.use_rope = layer_idx not in config.no_rope_layers
         self.attention_conv = GroupedDynamicCausalConv(
             config.hidden_size, config.conv_kernel_size, config.conv_group_size
         )
@@ -73,11 +78,31 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         )
 
     def __call__(self, x, x_ctx, rope, cache, projected_context=None):
+        if not self.use_rope:
+            rope = _no_rope
+        return self._forward(
+            x, lambda h: self.self_attn(h, x_ctx, rope, cache, projected_context)
+        )
+
+    def forward_batch(self, x, contexts, rope, caches, projected_contexts):
+        if not self.use_rope:
+            rope = _no_rope
+        return self._forward(
+            x,
+            lambda h: mx.concatenate(
+                [
+                    self.self_attn(h[row : row + 1], context, rope, cache, projected)
+                    for row, (context, cache, projected) in enumerate(
+                        zip(contexts, caches, projected_contexts)
+                    )
+                ]
+            ),
+        )
+
+    def _forward(self, x, attend):
         residual = x
         x, kernel = self.attention_conv.prepare(self.input_layernorm(x))
-        x = residual + self.attention_conv.finish(
-            self.self_attn(x, x_ctx, rope, cache, projected_context), kernel
-        )
+        x = residual + self.attention_conv.finish(attend(x), kernel)
         residual = x
         x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(x))
         return residual + self.mlp_conv.finish(self.mlp(x), kernel)
@@ -137,6 +162,36 @@ class DFlash2DraftModel(DFlashDraftModel):
     def __init__(self, config: DFlash2Config):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(config)
+        self.prefill_context_limit = (
+            config.sliding_window - 1
+            if all(t == "sliding_attention" for t in config.layer_types)
+            else None
+        )
+
+    def choose_batch_block_ceiling(self, batch_size, ceiling):
+        # The Glimmer 1.5 assistant shares the target's output projection.
+        # Crossing 32 flattened rows adds another NVFP4 matrix tile on Metal.
+        if (
+            self.prefill_context_limit is not None
+            and getattr(self.lm_head, "mode", None) == "nvfp4"
+            and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
+        ):
+            return min(ceiling, max(self.dflash_min_block_size, 32 // batch_size))
+        return ceiling
+
+    def _window_context(self, hidden, cache):
+        # Glimmer 1.5 uses sliding attention in every draft layer. Project only
+        # the context those layers will keep, preserving absolute RoPE positions.
+        if (
+            self.prefill_context_limit is None
+            or hidden.shape[1] <= self.prefill_context_limit
+        ):
+            return hidden
+        skip = hidden.shape[1] - self.prefill_context_limit
+        for entry in cache:
+            entry.offset += skip
+        return hidden[:, skip:]
 
     def validate_target_compatibility(self, target_model) -> None:
         validate_dflash_target(self.config, target_model, "DFlash2")
@@ -159,6 +214,47 @@ class DFlash2DraftModel(DFlashDraftModel):
             softcap = self.config.final_logit_softcapping
             logits = mx.tanh(logits / softcap) * softcap
         return logits
+
+    def draft_batch(self, anchors, hidden, caches, block_size, sampler, token_dtype):
+        """Share dense draft work while retaining each request's attention cache."""
+        if len(anchors) == 1:
+            return self.draft_block(
+                anchors[0], hidden[0], caches[0], block_size, sampler, token_dtype
+            )
+        count = int(block_size) - 1
+        if count <= 0:
+            return mx.zeros((len(anchors), 0), dtype=token_dtype)
+        anchor = mx.array(anchors, dtype=token_dtype)
+        masks = mx.full(
+            (len(anchors), count), int(self.config.mask_token_id), dtype=token_dtype
+        )
+        x = self._embed_input_tokens(mx.concatenate([anchor[:, None], masks], axis=1))
+        hidden = [self._window_context(h, c) for h, c in zip(hidden, caches)]
+        context = self.hidden_norm(self.fc(mx.concatenate(hidden, axis=1)))
+        boundaries, offset = [], 0
+        for segment in hidden[:-1]:
+            offset += segment.shape[1]
+            boundaries.append(offset)
+        contexts = mx.split(context, boundaries, axis=1)
+        projected = self._project_context_kv(context)
+        for index, layer in enumerate(self.layers):
+            if projected is None:
+                layer_contexts = [None] * len(anchors)
+            else:
+                layer_contexts = list(
+                    zip(*(mx.split(v, boundaries, axis=1) for v in projected[index]))
+                )
+            x = layer.forward_batch(
+                x,
+                contexts,
+                self.rope,
+                [cache[index] for cache in caches],
+                layer_contexts,
+            )
+        x = self.norm(x)[:, 1:]
+        return self.candidate_selector.select(
+            x, self._logits(x), anchor, sampler
+        ).astype(token_dtype)
 
     def draft_block(
         self,
@@ -184,6 +280,7 @@ class DFlash2DraftModel(DFlashDraftModel):
             dtype=token_dtype,
         )
         draft_inputs = mx.concatenate([anchor[:, None], masks], axis=1)
+        hidden = self._window_context(hidden, cache)
         draft_hidden = self._hidden(draft_inputs, hidden, cache)[:, 1:]
         return self.candidate_selector.select(
             draft_hidden,
@@ -191,6 +288,27 @@ class DFlash2DraftModel(DFlashDraftModel):
             anchor,
             sampler,
         ).astype(token_dtype)
+
+    def draft_block_greedy(
+        self,
+        last_bonus,
+        hidden: mx.array,
+        cache,
+        block_size: int,
+        sampler: Callable[[mx.array], mx.array],
+        token_dtype: mx.Dtype = mx.int32,
+    ) -> mx.array:
+        # The candidate selector is the drafter; its codebook-scored path must
+        # run under greedy decoding too. The inherited DFlash greedy shortcut
+        # argmaxes per-position logits and would bypass the selector entirely.
+        return self.draft_block(
+            last_bonus,
+            hidden,
+            cache,
+            block_size,
+            sampler,
+            token_dtype,
+        )
 
     def sanitize(self, weights: Mapping[str, mx.array]) -> dict[str, mx.array]:
         normalized = {}

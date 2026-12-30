@@ -25,6 +25,7 @@ def _dflash_next_block_size(
     requested_block_total: int,
     remaining_budget: int,
     initial_block_size: Optional[int] = None,
+    batch_size: int = 1,
 ) -> int:
     """Choose the next DFlash verify block size from recent acceptance.
 
@@ -38,6 +39,11 @@ def _dflash_next_block_size(
         return block_total
     if getattr(draft_model, "prefer_requested_block_size", False):
         return block_total
+
+    # Recompute after continuous batch admission or removal.
+    choose_ceiling = getattr(draft_model, "choose_batch_block_ceiling", None)
+    if batch_size > 1 and callable(choose_ceiling):
+        block_total = choose_ceiling(batch_size, block_total)
 
     accept_lens = getattr(draft_model, "accept_lens", None) or []
     draft_lens = getattr(draft_model, "draft_lens", None) or []
@@ -307,6 +313,26 @@ def unpad_hidden(hidden, cache):
     ]
 
 
+def _position_draft_caches(draft, prompt_cache, draft_caches, hidden_rows):
+    """Keep absolute positions when prefill retained only a draft window."""
+    if getattr(draft, "prefill_context_limit", None) is None:
+        return
+    offsets = next(
+        (c.offset for c in prompt_cache if getattr(c, "offset", None) is not None), None
+    )
+    if offsets is None:
+        return
+    lengths = (
+        offsets.reshape(-1).tolist()
+        if isinstance(offsets, mx.array)
+        else [offsets] * len(draft_caches)
+    )
+    for row, cache, length in zip(hidden_rows, draft_caches, lengths):
+        start = max(0, length - row.shape[1])
+        for entry in cache:
+            entry.offset = start
+
+
 class DFlashBatch:
     """Own each request's draft state and one shared, mutable target batch.
 
@@ -343,6 +369,7 @@ class DFlashBatch:
             draft, enabled=not greedy and not self.positioned_sampling
         )
         self.draft_caches = [draft.make_cache() for _ in self.bonus]
+        _position_draft_caches(draft, cache, self.draft_caches, self.hidden)
 
     @property
     def state(self):
@@ -408,7 +435,11 @@ class DFlashBatch:
         if not budgets or min(budgets) <= 0:
             raise ValueError("Only live requests with remaining tokens can decode")
         block_size = _dflash_next_block_size(
-            self.draft, self.block_size, max(budgets) + 1, self.initial_block_size
+            self.draft,
+            self.block_size,
+            max(budgets) + 1,
+            self.initial_block_size,
+            batch_size=len(budgets),
         )
         sampler = self.sampler
         row_ids = [0] * len(budgets)
@@ -418,7 +449,9 @@ class DFlashBatch:
             )
 
         def draft_rows():
-            draft_batch = getattr(self.draft, "draft_batch", None)
+            draft_batch = (
+                getattr(self.draft, "draft_batch_greedy", None) if self.greedy else None
+            ) or getattr(self.draft, "draft_batch", None)
             if callable(draft_batch):
                 return draft_batch(
                     self.bonus,
@@ -496,7 +529,9 @@ class DFlashBatch:
                 self.sampler_rng.target_sampled(sync_draft=not self.positioned_sampling)
             # A clipped final round must never commit past the emitted prefix.
             accepted = [min(n, len(row) - 1) for n, row in zip(accepted, tokens)]
-            uniform = _requires_uniform_batch_acceptance(self.draft, self.model)
+            uniform = _requires_uniform_batch_acceptance(
+                self.draft, self.model, self.cache
+            )
             if uniform:
                 count = min(accepted)
                 tokens = [row[: count + 1] for row in tokens]
@@ -535,6 +570,7 @@ def _dflash_rounds(
     use_model_initial_block_size: bool = True,
     greedy_sampling: bool = True,
     thinking_budget_criteria: Optional[Any] = None,
+    eos_token_ids: Optional[set] = None,
 ) -> Generator[Tuple[int, None], None, None]:
     """DFlash speculative-decoding **round loop**.
 
@@ -556,6 +592,7 @@ def _dflash_rounds(
             int(hidden.shape[1]), block_total
         )
     draft_cache = draft_model.reset(model)
+    _position_draft_caches(draft_model, prompt_cache, [draft_cache], [hidden])
     with mx.stream(generation_stream):
         _reserve_dflash_target_cache(prompt_cache, block_total)
     positioned_sampling = _supports_positioned_target_sampling(sampler)
@@ -573,6 +610,8 @@ def _dflash_rounds(
         thinking_budget_criteria(first_bonus)
     b = first_bonus
     emitted = 1  # the first bonus has already been yielded by the caller
+    if eos_token_ids is not None and b in eos_token_ids:
+        return
 
     while emitted < max_tokens:
         bs = _dflash_next_block_size(
@@ -678,7 +717,9 @@ def _dflash_rounds(
         for tok in new_tokens:
             yield tok, None
             emitted += 1
-            if emitted >= max_tokens:
+            if emitted >= max_tokens or (
+                eos_token_ids is not None and tok in eos_token_ids
+            ):
                 return
 
         verify_out = None
@@ -699,6 +740,7 @@ def _dflash_rounds_batch(
     greedy_sampling: bool = True,
     row_ids: Optional[List[int]] = None,
     thinking_budget_criteria: Optional[List[Any]] = None,
+    eos_token_ids: Optional[set] = None,
 ) -> Generator[Tuple[List[Optional[int]], None], None, None]:
     """Batch DFlash speculative-decoding round loop (B > 1).
 
@@ -745,10 +787,12 @@ def _dflash_rounds_batch(
         if state is not None:
             state(token)
     emitted = [1] * B
-    finished = [False] * B
-    active_idx = list(range(B))  # maps active-slot → original-index
+    finished = [eos_token_ids is not None and token in eos_token_ids for token in b]
+    active_idx = [i for i in range(B) if not finished[i]]
     hidden_by_orig = [hidden[i : i + 1] for i in range(B)]
-    draft_batch = getattr(draft_model, "draft_batch", None)
+    draft_batch = (
+        getattr(draft_model, "draft_batch_greedy", None) if greedy_sampling else None
+    ) or getattr(draft_model, "draft_batch", None)
     if callable(draft_batch):
         offsets = getattr(prompt_cache[0], "offset", None)
         if isinstance(offsets, mx.array) and offsets.size == B:
@@ -756,6 +800,14 @@ def _dflash_rounds_batch(
             hidden_by_orig = [
                 h[:, -min(h.shape[1], n) :] for h, n in zip(hidden_by_orig, lengths)
             ]
+
+    _position_draft_caches(draft_model, prompt_cache, draft_caches, hidden_by_orig)
+    if 0 < len(active_idx) < B:
+        keep_mx = mx.array(active_idx, dtype=mx.int32)
+        for c in prompt_cache:
+            if hasattr(c, "filter"):
+                c.filter(keep_mx)
+        _filter_rope_deltas(lm, keep_mx, B)
 
     total_emitted = sum(emitted)
 
@@ -769,6 +821,7 @@ def _dflash_rounds_batch(
             block_total,
             min(remaining),
             initial_block_size,
+            batch_size=len(active_idx),
         )
         if bs <= 1:
             break
@@ -865,11 +918,8 @@ def _dflash_rounds_batch(
                 )
                 sampler_rng.target_sampled(sync_draft=not positioned_sampling)
 
-            if (
-                n_active > 1
-                and _requires_uniform_batch_acceptance(draft_model, lm)
-                and len(set(accepted_list)) > 1
-            ):
+            clamp = _requires_uniform_batch_acceptance(draft_model, lm, prompt_cache)
+            if n_active > 1 and clamp and len(set(accepted_list)) > 1:
                 uniform = min(len(nt) - 1 for nt in new_tokens_list)
                 new_tokens_list = [nt[: uniform + 1] for nt in new_tokens_list]
                 accepted_list = [uniform] * n_active
@@ -879,7 +929,7 @@ def _dflash_rounds_batch(
                 new_tokens_list,
                 thinking_budget_criteria,
                 active_idx,
-                uniform=_requires_uniform_batch_acceptance(draft_model, lm),
+                uniform=clamp,
             )
             hidden_segments = _dflash_committed_hidden_segments(
                 hidden_full, new_tokens_list
@@ -912,6 +962,8 @@ def _dflash_rounds_batch(
                     tokens_out[orig] = tok
                     emitted[orig] += 1
                     if emitted[orig] >= max_tokens:
+                        finished[orig] = True
+                    if eos_token_ids is not None and tok in eos_token_ids:
                         finished[orig] = True
                     if stop_check is not None and stop_check(orig, tok):
                         finished[orig] = True

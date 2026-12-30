@@ -24,6 +24,7 @@ from mlx_vlm.generate import (
     BatchResponse,
     BatchStats,
     GenerationBatch,
+    PromptCacheState,
     PromptProcessingBatch,
     SpeculativeGenerationBatch,
     _left_pad_prompts,
@@ -191,6 +192,24 @@ def test_batch_generator_apc_media_token_ids_handles_text_only_model(mock_proces
     )
 
     assert generator._apc_media_token_ids() == set()
+
+
+def test_batch_generator_apc_key_includes_per_video_timing(mock_model, mock_processor):
+    generator = BatchGenerator(
+        mock_model,
+        mock_processor,
+        apc_manager=apc_module.APCManager(num_blocks=1),
+        manage_wired_limit=False,
+    )
+    pixels = mx.zeros((8, 4))
+    keys = [
+        generator._apc_extra_hash(
+            {"pixel_values_videos": pixels, "second_per_grid_ts": seconds}
+        )
+        for seconds in ([1.0, 0.5], mx.array([1.0, 0.5]), [0.5, 1.0])
+    ]
+    assert keys[0] == keys[1]
+    assert keys[0] != keys[2]
 
 
 class TestGenerationBatch:
@@ -1273,6 +1292,51 @@ def test_batch_generate_rejects_unsupported_audio_batch(mock_model, mock_process
         )
 
 
+@pytest.mark.parametrize(
+    "options, message",
+    [
+        ({"max_pixels": 0}, "max_pixels must be positive"),
+        ({"min_pixels": -1}, "min_pixels must be positive"),
+        ({"min_pixels": 4096, "max_pixels": 1024}, "min_pixels must not exceed"),
+    ],
+)
+def test_batch_generate_rejects_invalid_pixel_limits(
+    mock_model, mock_processor, options, message
+):
+    with pytest.raises(ValueError, match=message):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"],
+            **options,
+        )
+
+
+@pytest.mark.parametrize("media", [{}, {"audios": ["a"]}, {"videos": ["v"]}])
+def test_batch_generate_pixel_limits_require_images(mock_model, mock_processor, media):
+    with pytest.raises(TypeError, match="image-only batch"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"] if media else None,
+            max_pixels=4096,
+            **media,
+        )
+
+
+def test_batch_generate_rejects_unsupported_pixel_limits(mock_model, mock_processor):
+    with pytest.raises(TypeError, match="does not support min_pixels"):
+        ar_module.batch_generate(
+            mock_model,
+            mock_processor,
+            prompts=["OCR:"],
+            images=["unused.png"],
+            max_pixels=4096,
+        )
+
+
 class TestBatchGenerate:
     """Tests for the batch_generate function."""
 
@@ -1497,6 +1561,55 @@ class TestThinkingBudgetCriteria:
         assert criteria.pop_forced_token_id() is None
 
 
+@pytest.mark.parametrize(
+    "override",
+    [
+        {},
+        {"enable_thinking": None},
+        {"enable_thinking": True},
+        {"enable_thinking": False},
+    ],
+)
+@pytest.mark.parametrize("prompt_ids", [[1, 99], [99, 50, 100, 1], [1, 2]])
+def test_stream_generate_budget_follows_default_thinking(override, prompt_ids):
+    tokenizer = FakeTokenizer()
+    model = SimpleNamespace(config=MockConfig(), language_model=SimpleNamespace())
+    with (
+        patch.object(
+            dispatch_module, "wired_limit", return_value=contextlib.nullcontext()
+        ),
+        patch.object(dispatch_module, "make_streaming_detokenizer"),
+        patch.object(
+            dispatch_module, "generate_step", return_value=iter(())
+        ) as generate,
+    ):
+        list(
+            dispatch_module.stream_generate(
+                model,
+                tokenizer,
+                prompt="",
+                input_ids=mx.array([prompt_ids]),
+                pixel_values=None,
+                mask=None,
+                prompt_cache=[],
+                thinking_budget=1,
+                **override,
+            )
+        )
+
+    criteria = generate.call_args.kwargs["thinking_budget_criteria"]
+    enabled = override.get("enable_thinking") is not False
+    assert criteria.in_thinking is (enabled and prompt_ids[-1] == 99)
+    if prompt_ids[-1] != 99:
+        # Ordinary answer tokens and closed blocks must not consume the budget.
+        assert criteria(50) is None
+        assert criteria.thinking_token_count == 0
+        criteria(99)  # The model can open a thinking block itself.
+    assert criteria(50) is None
+    assert criteria(51) == (10 if enabled else None)
+    assert criteria(52) == (100 if enabled else None)
+
+
 @pytest.mark.parametrize("reused_prefix", [0, 1, 2])
 def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
     class FakeStoppingCriteria:
@@ -1569,6 +1682,51 @@ def test_stream_generate_stores_checkpoint_only_before_decode(reused_prefix):
     ]
     assert all(call.args[1] == prompt_cache for call in calls)
     assert all(call.kwargs == {"extra_hash": 0} for call in calls)
+
+
+def test_stream_generate_counts_route_resolution_in_prompt_time(monkeypatch):
+    now = 1.0
+
+    def resolve(ids, pixels, mask, kwargs):
+        nonlocal now
+        now += 2.0
+        return ids, mask
+
+    def decode(*args, **kwargs):
+        nonlocal now
+        now += 1.0
+        yield 7, mx.zeros((4,))
+
+    def stop(token):
+        nonlocal now
+        now += 1.0
+        return True
+
+    model = SimpleNamespace(config=MockConfig(), resolve_generation_inputs=resolve)
+    processor = SimpleNamespace(stopping_criteria=stop)
+    monkeypatch.setattr(
+        dispatch_module, "time", SimpleNamespace(perf_counter=lambda: now)
+    )
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    monkeypatch.setattr(
+        dispatch_module,
+        "make_streaming_detokenizer",
+        lambda _: MagicMock(last_segment=""),
+    )
+    monkeypatch.setattr(dispatch_module, "generate_step", decode)
+    result = list(
+        dispatch_module.stream_generate(
+            model,
+            processor,
+            "",
+            input_ids=mx.array([[1, 2, 3]]),
+            pixel_values=mx.zeros((1,)),
+            prompt_cache=[],
+        )
+    )[-1]
+    assert result.prompt_tps == pytest.approx(1.0)
 
 
 @pytest.mark.parametrize(
@@ -1674,6 +1832,165 @@ def test_cached_prefix_rope_forwards_full_prompt_metadata():
     assert bool(mx.array_equal(kwargs["rope_deltas"], rope_deltas))
     assert bool(mx.array_equal(language_model._position_ids, position_ids))
     assert bool(mx.array_equal(language_model._rope_deltas, rope_deltas))
+
+
+def test_cached_prefix_rope_forwards_video_timing_when_supported():
+    # PR #2760 regression: Qwen2.5-VL's get_rope_index scales video temporal
+    # positions by second_per_grid_ts, so priming without it produced a
+    # different _rope_deltas than prefill and corrupted APC prefix reuse.
+    seen = {}
+    position_ids = mx.array([[0, 1, 2]], dtype=mx.int32)
+    rope_deltas = mx.array([[9]], dtype=mx.int32)
+
+    class VideoRopeLanguageModel:
+        _position_ids = None
+        _rope_deltas = None
+
+        @staticmethod
+        def get_rope_index(
+            input_ids,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+            second_per_grid_ts=None,
+        ):
+            seen["second_per_grid_ts"] = second_per_grid_ts
+            return position_ids, rope_deltas
+
+    seconds = mx.array([0.5, 1.0])
+    kwargs = {
+        "video_grid_thw": mx.array([[2, 4, 4]]),
+        "second_per_grid_ts": seconds,
+    }
+
+    ok = _prime_cached_prefix_rope_state(
+        SimpleNamespace(language_model=VideoRopeLanguageModel()),
+        mx.array([[1, 2, 3]], dtype=mx.int32),
+        None,
+        kwargs,
+    )
+
+    assert ok is True
+    assert seen["second_per_grid_ts"] is seconds
+    assert bool(mx.array_equal(kwargs["rope_deltas"], rope_deltas))
+
+
+@pytest.mark.parametrize("cache_kind", ["apc", "per_turn"])
+def test_video_prefix_reuse_requires_matching_timing(
+    cache_kind, mock_processor, monkeypatch
+):
+    from mlx_vlm.models import qwen2_5_vl
+    from mlx_vlm.tests.test_models import build_config, model_case
+
+    case = model_case("TestGetInputEmbeddings.qwen2_5_vl_input_embeddings")
+    config = build_config(qwen2_5_vl, case["config"])
+    config.vision_start_token_id, config.video_token_id = 27, 28
+    config.vision_config.window_size = 56
+    model = qwen2_5_vl.Model(config)
+    pixels = mx.random.normal((8, 1176))
+    if cache_kind == "apc":
+        monkeypatch.setenv("APC_LAYER_MAJOR_MEMORY_MIN_TOKENS", "4")
+        cache_kwargs = {
+            "apc_manager": apc_module.APCManager(num_blocks=8, block_size=4)
+        }
+    else:
+        cache_kwargs = {"prompt_cache_state": PromptCacheState()}
+
+    def run(seconds, suffix, **kwargs):
+        return list(
+            dispatch_module.stream_generate(
+                model,
+                mock_processor,
+                prompt="",
+                max_tokens=1,
+                input_ids=mx.array([[27, 28, 28] + [5] * 17 + [suffix]]),
+                pixel_values_videos=pixels,
+                video_grid_thw=mx.array([[2, 2, 2]]),
+                second_per_grid_ts=seconds,
+                **kwargs,
+            )
+        )[-1]
+
+    assert run([1.0], 6, **cache_kwargs).cached_tokens == 0
+    assert run(mx.array([1.0]), 7, **cache_kwargs).cached_tokens == 20
+    changed = run(mx.array([0.75]), 8, **cache_kwargs)
+    assert changed.cached_tokens == 0
+    assert mx.array_equal(changed.logprobs, run([0.75], 8).logprobs)
+
+
+def test_inkling_audio_prefix_reuse_with_text_only_suffix(mock_processor, monkeypatch):
+    from mlx_vlm.models import inkling
+    from mlx_vlm.tests.test_models import build_config, model_case
+
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    config = build_config(inkling, model_case("inkling")["config"])
+    config.audio_token_id = 51
+    model = inkling.Model(config)
+    audio = {
+        "audio_input_ids": mx.zeros((1, 3, config.audio_config.n_mel_bins), mx.int32),
+        "audio_input_ids_mask": mx.array([[True, True, False]]),
+    }
+
+    def follow_up(keep_audio):
+        state = PromptCacheState()
+
+        def run(ids, **kwargs):
+            return list(
+                dispatch_module.stream_generate(
+                    model,
+                    mock_processor,
+                    prompt="",
+                    max_tokens=1,
+                    temperature=0,
+                    input_ids=mx.array([ids]),
+                    prompt_cache_state=state,
+                    **kwargs,
+                )
+            )[-1]
+
+        run([1, 51, 51, 2, 3], **audio)
+        prefix = state.token_ids
+        result = run(prefix + [12], **(audio if keep_audio else {}))
+        assert result.cached_tokens == len(prefix)
+        return result.logprobs
+
+    # The processor can still supply audio for the already cached prefix.
+    assert mx.array_equal(follow_up(True), follow_up(False)).item()
+
+
+def test_cached_prefix_rope_keeps_legacy_signature_working():
+    seen = {}
+    position_ids = mx.array([[0, 1, 2]], dtype=mx.int32)
+    rope_deltas = mx.array([[0]], dtype=mx.int32)
+
+    class LegacyRopeLanguageModel:
+        _position_ids = None
+        _rope_deltas = None
+
+        @staticmethod
+        def get_rope_index(
+            input_ids,
+            image_grid_thw=None,
+            video_grid_thw=None,
+            attention_mask=None,
+        ):
+            seen["called"] = True
+            return position_ids, rope_deltas
+
+    kwargs = {"second_per_grid_ts": mx.array([0.5])}
+
+    ok = _prime_cached_prefix_rope_state(
+        SimpleNamespace(language_model=LegacyRopeLanguageModel()),
+        mx.array([[1, 2, 3]], dtype=mx.int32),
+        None,
+        kwargs,
+    )
+
+    assert ok is True
+    assert seen["called"] is True
+    assert bool(mx.array_equal(kwargs["position_ids"], position_ids))
 
 
 class TestPrefixCacheReuseTrim:
@@ -1787,6 +2104,43 @@ def test_prompt_processing_requests_only_required_trailing_logits(
     expected_keep = 1 if not right_padded or batch_size == 1 or chunks is None else 3
     assert final_kwargs["logits_to_keep"] == expected_keep
     assert gen_batch._next_tokens.tolist() == [row[-1] for row in input_ids]
+
+
+def test_failed_prefill_close_returns_block_leases(mock_model, mock_processor):
+    manager = apc_module.APCManager(num_blocks=2, block_size=4)
+    manager._memory_headroom = lambda: 1 << 40
+    prefix = list(range(8))
+    kv = [mx.ones((1, 1, len(prefix), 2)) for _ in mock_model.make_cache()]
+    blocks = manager.store_kv_blocks(prefix, kv, kv, extra_hash=42)
+    manager.release(blocks)
+    engine = BatchGenerator(
+        mock_model, mock_processor, apc_manager=manager, manage_wired_limit=False
+    )
+    (uid,) = engine.insert(
+        [list(range(12))],
+        prompt_kwargs=[
+            {"_apc_semantic_hash": 42, "inputs_embeds": mx.ones((1, 12, 4))}
+        ],
+    )
+    with (
+        patch.object(
+            ar_module.PromptProcessingBatch,
+            "prompt_step",
+            side_effect=RuntimeError("prefill failed"),
+        ),
+        pytest.raises(RuntimeError, match="prefill failed"),
+    ):
+        engine.prefill_step()
+    assert [block.ref_cnt for block in blocks] == [1, 1]
+    with patch.object(mx, "eval", side_effect=RuntimeError("removal failed")):
+        with pytest.raises(RuntimeError, match="removal failed"):
+            engine.remove(uid)
+        engine.close()
+        engine.close()
+    assert [block.ref_cnt for block in blocks] == [0, 0]
+    replacement = manager.store_kv_blocks(list(range(8, 16)), kv, kv)
+    assert {id(block) for block in replacement} == {id(block) for block in blocks}
+    manager.release(replacement)
 
 
 def test_precomputed_semantic_hash_reuses_actual_growing_apc_prefix():
@@ -1921,6 +2275,69 @@ def test_cold_batch_merges_mixed_text_and_mrope_position_ids():
     assert prompt_kwargs["position_ids"][0, 1].tolist() == [7, 7, 7]
 
 
+@pytest.mark.parametrize("text_first", [True, False])
+def test_cold_batch_zero_fills_media_kwargs_for_text_only_rows(text_first):
+    # Regression for #2448: the text row was dropped from media kwargs,
+    # which moved the image row's values to row 0.
+    image_row = {
+        "inputs_embeds": mx.ones((1, 4, 3)) * 2,
+        "mm_token_type_ids": mx.array([[0, 1, 1, 0]], dtype=mx.int32),
+        "token_type_ids": mx.array([[0, 2, 2, 0]], dtype=mx.int32),
+        "visual_pos_masks": mx.array([[0, 1, 1, 0]], dtype=mx.bool_),
+    }
+    text_row = {"inputs_embeds": mx.ones((1, 2, 3))}
+    rows = [text_row, image_row] if text_first else [image_row, text_row]
+    input_ids = [[1, 2], [3, 4, 5, 6]] if text_first else [[3, 4, 5, 6], [1, 2]]
+
+    _, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(rows, input_ids)
+
+    text_idx, image_idx = (0, 1) if text_first else (1, 0)
+    assert prompt_kwargs["mm_token_type_ids"].shape == (2, 4)
+    assert prompt_kwargs["mm_token_type_ids"][text_idx].tolist() == [0, 0, 0, 0]
+    assert prompt_kwargs["mm_token_type_ids"][image_idx].tolist() == [0, 1, 1, 0]
+    assert prompt_kwargs["token_type_ids"][text_idx].tolist() == [0, 0, 0, 0]
+    assert prompt_kwargs["token_type_ids"][image_idx].tolist() == [0, 2, 2, 0]
+    assert prompt_kwargs["visual_pos_masks"][text_idx].tolist() == [False] * 4
+    assert prompt_kwargs["visual_pos_masks"][image_idx].tolist() == [
+        False,
+        True,
+        True,
+        False,
+    ]
+
+
+def test_cold_batch_zero_fills_longer_text_row_between_image_rows():
+    rows = [
+        {
+            "inputs_embeds": mx.ones((1, 2, 2)),
+            "mm_token_type_ids": mx.array([[1, 1]], dtype=mx.int32),
+        },
+        {"inputs_embeds": mx.ones((1, 4, 2))},
+        {
+            "inputs_embeds": mx.ones((1, 3, 2)),
+            "mm_token_type_ids": mx.array([[0, 2, 2]], dtype=mx.int32),
+        },
+    ]
+
+    _, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(
+        rows, [[1, 2], [3, 4, 5, 6], [7, 8, 9]]
+    )
+
+    assert prompt_kwargs["mm_token_type_ids"].tolist() == [
+        [0, 0, 1, 1],
+        [0, 0, 0, 0],
+        [0, 0, 2, 2],
+    ]
+
+
+def test_align_per_row_prompt_kwargs_rejects_mismatched_shapes():
+    a = mx.zeros((1, 3), dtype=mx.int32)
+    b = mx.zeros((1, 4), dtype=mx.int32)
+
+    with pytest.raises(ValueError, match="mm_token_type_ids"):
+        ar_module._align_per_row_prompt_kwargs("mm_token_type_ids", [(0, a), (2, b)], 3)
+
+
 def test_prompt_processing_batch_slices_native_mrope_position_ids():
     batch = object.__new__(PromptProcessingBatch)
     position_ids = mx.arange(3 * 2 * 5, dtype=mx.int32).reshape(3, 2, 5)
@@ -2006,31 +2423,88 @@ def test_mixed_apc_batch_strips_private_kwargs_before_prefill(budget, chunk_size
     assert captured["prompt_kwargs"]["keep_tensor"].shape == (2, 1)
 
 
-def test_cold_batch_zero_fills_mm_token_type_ids_for_text_only_row():
-    inputs_embeds, prompt_kwargs = ar_module._merge_prefill_prompt_kwargs(
-        [
-            {
-                "inputs_embeds": mx.ones((1, 3, 2)),
-                "mm_token_type_ids": mx.array([[0, 1, 1]], dtype=mx.int32),
-            },
-            {"inputs_embeds": mx.ones((1, 2, 2))},
-            {
-                "inputs_embeds": mx.ones((1, 2, 2)),
-                "mm_token_type_ids": mx.array([[1, 0]], dtype=mx.int32),
-            },
-        ],
-        [[1, 2, 3], [4, 5], [6, 7]],
-    )
+def test_mixed_apc_batch_zero_fills_media_kwargs_for_text_only_rows():
+    # Regression for #2448 in the mixed warm/cold APC prefill.
+    bg = object.__new__(BatchGenerator)
+    bg.apc_manager = object()
+    bg.model = SimpleNamespace(layers=[object()])
+    bg.prefill_step_size = None
+    bg.kv_bits = None
+    bg.kv_group_size = 64
+    bg.kv_quant_scheme = "affine"
+    bg._wire_stack = None
 
-    assert inputs_embeds.shape == (3, 3, 2)
+    captured = {}
+
+    def fake_prompt_batch(**kwargs):
+        captured.update(kwargs)
+        return SimpleNamespace(**kwargs)
+
+    sequences = [
+        (
+            1,
+            list(range(8)),
+            1,
+            {
+                "inputs_embeds": mx.ones((1, 8, 4)),
+                "mm_token_type_ids": mx.array(
+                    [[0, 0, 1, 1, 1, 0, 0, 0]], dtype=mx.int32
+                ),
+                "token_type_ids": mx.array([[0, 0, 2, 2, 2, 0, 0, 0]], dtype=mx.int32),
+                "visual_pos_masks": mx.array(
+                    [[0, 0, 1, 1, 1, 0, 0, 0]], dtype=mx.bool_
+                ),
+            },
+            [],
+            None,
+        ),
+        (
+            2,
+            list(range(6)),
+            1,
+            {"inputs_embeds": mx.ones((1, 6, 4))},
+            [],
+            None,
+        ),
+    ]
+    picks = [
+        {
+            "matched_blocks": [],
+            "prefix_len": 4,
+            "extra_hash": 7,
+            "full_input_ids": list(range(8)),
+        },
+        None,
+    ]
+
+    with (
+        patch.object(BatchGenerator, "_apc_pick_for", side_effect=picks),
+        patch.object(
+            ar_module._apc, "make_warm_batch_kv_cache_multi", return_value=([], 4)
+        ),
+        patch.object(generate_module, "PromptProcessingBatch", fake_prompt_batch),
+    ):
+        batch = bg._build_mixed_prompt_batch(sequences)
+
+    assert batch is not None
+    prompt_kwargs = captured["prompt_kwargs"]
+    # The warm row keeps positions 4 to 7, right-padded to the cold row's
+    # length. The cold text row is all zeros.
     assert prompt_kwargs["mm_token_type_ids"].tolist() == [
-        [0, 1, 1],
-        [0, 0, 0],
-        [0, 1, 0],
+        [1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+    ]
+    assert prompt_kwargs["token_type_ids"].tolist() == [
+        [2, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0],
+    ]
+    assert prompt_kwargs["visual_pos_masks"].tolist() == [
+        [True, False, False, False, False, False],
+        [False] * 6,
     ]
 
 
-def test_mixed_apc_batch_zero_fills_mm_token_type_ids_for_text_only_row():
+def test_mixed_apc_batch_zero_fills_mm_token_type_ids_for_warm_text_only_row():
     bg = object.__new__(BatchGenerator)
     bg.apc_manager = object()
     bg.model = SimpleNamespace(layers=[object()])
@@ -2351,6 +2825,22 @@ def test_sampling_filter_matches_numpy(name, values, reference, tolerance):
     if name == "p_less":
         output = sampling.apply_p_less(mx.array([10.0, 0.0, 0.0, 0.0, 0.0]), 1.0)
         assert (output != -mx.inf).tolist() == [True, False, False, False, False]
+
+
+@pytest.mark.parametrize("special_tokens", [[], [0]])
+@pytest.mark.parametrize("probability", [0.0, 1.0])
+def test_xtc_keeps_the_same_candidates_alone_and_in_a_batch(
+    special_tokens, probability
+):
+    scores = mx.log(
+        mx.array([[0.7, 0.2, 0.1], [0.34, 0.33, 0.33], [0.98, 0.015, 0.005]])
+    )
+    batched = sampling.apply_xtc(scores, probability, 0.1, special_tokens)
+    individual = mx.stack(
+        [sampling.apply_xtc(row, probability, 0.1, special_tokens) for row in scores]
+    )
+    assert mx.array_equal(batched, individual).item()
+    assert mx.all(mx.any(mx.isfinite(batched), axis=-1)).item()
 
 
 @pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
@@ -3301,3 +3791,140 @@ def test_prefill_failure_releases_reservation_after_delivering_last_decode(
         assert error.value.uid == refused
         assert gen.apc.finish_prefill.called
         assert gen.unprocessed_prompts[0][0] == refused
+
+
+def test_ernie55_continuous_batch_matches_single_with_late_arrival():
+    from mlx_vlm.tests.test_models import make_ernie55_model
+
+    model = make_ernie55_model()
+    prompts = [list(range(3)), list(range(11)), list(range(7))]
+    limits = [8, 8, 5]
+    expected = [
+        [
+            int(token)
+            for token, _ in ar_module.generate_step(
+                mx.array([prompt]),
+                model,
+                None,
+                None,
+                max_tokens=limit,
+                temperature=0,
+                prefill_step_size=3,
+            )
+        ]
+        for prompt, limit in zip(prompts, limits)
+    ]
+    processor = MockProcessor()
+    processor.tokenizer.stopping_criteria.eos_token_ids = []
+    generator = BatchGenerator(model, processor, stop_tokens=set(), prefill_step_size=3)
+
+    def insert(indices):
+        return generator.insert(
+            [prompts[i] for i in indices],
+            max_tokens=[limits[i] for i in indices],
+            prompt_kwargs=[
+                {
+                    "inputs_embeds": model.get_input_embeddings(
+                        mx.array([prompts[i]])
+                    ).inputs_embeds
+                }
+                for i in indices
+            ],
+        )
+
+    uids = insert([0, 1])
+    actual = {uid: [] for uid in uids}
+    try:
+        for _ in range(100):
+            _, responses = generator.next()
+            for response in responses:
+                actual[response.uid].append(response.token)
+            if len(uids) == 2 and responses:
+                late_uid = insert([2])[0]
+                uids.append(late_uid)
+                actual[late_uid] = []
+                cancelled = insert([2])[0]
+                assert generator.remove(cancelled)
+            if len(uids) == 3 and all(
+                len(actual[uid]) == limit for uid, limit in zip(uids, limits)
+            ):
+                break
+        assert [actual[uid] for uid in uids] == expected
+    finally:
+        generator.close()
+
+
+@pytest.mark.parametrize("batch_size", [1, 2, 4])
+def test_ernie_echo_batch_padding_completion_and_late_arrival(batch_size):
+    from mlx_vlm.tests.test_speculative import ernie_echo_case
+
+    target, draft = ernie_echo_case()
+    prompts = [list(range(5 + i * 3)) for i in range(batch_size + 1)]
+    limits = [8 + i * 3 for i in range(batch_size + 1)]
+    expected = [
+        [
+            int(t)
+            for t, _ in ar_module.generate_step(
+                mx.array([prompt]), target, None, None, max_tokens=limit, temperature=0
+            )
+        ]
+        for prompt, limit in zip(prompts, limits)
+    ]
+    processor = MockProcessor()
+    processor.tokenizer.stopping_criteria.eos_token_ids = []
+    gen = BatchGenerator(
+        target.language_model,
+        processor,
+        draft_model=draft,
+        draft_kind="mtp",
+        draft_block_size=3,
+        prefill_step_size=3,
+        prefill_batch_size=batch_size,
+        completion_batch_size=batch_size,
+        compute_logprobs=False,
+    )
+
+    def insert(indices):
+        return gen.insert(
+            [prompts[i] for i in indices],
+            [limits[i] for i in indices],
+            prompt_kwargs=[
+                {
+                    "inputs_embeds": target.get_input_embeddings(
+                        mx.array([prompts[i]])
+                    ).inputs_embeds
+                }
+                for i in indices
+            ],
+        )
+
+    uids = insert(range(batch_size))
+    actual = {uid: [] for uid in uids}
+    try:
+        for step in range(200):
+            _, responses = gen.next()
+            for r in responses:
+                actual[r.uid].append(r.token)
+            if responses and len(uids) == batch_size:
+                uids += insert([batch_size])
+                actual[uids[-1]] = []
+                cancelled = insert([batch_size])[0]
+                assert gen.remove(cancelled)
+            if not gen.has_work:
+                break
+        assert [actual[uid] for uid in uids] == expected
+    finally:
+        gen.close()
+
+
+class TestApplyMinPZeroThreshold:
+    def test_zero_threshold_keeps_every_token(self):
+        logprobs = mx.array([[-0.1, -2.5, -8.0, -20.0]], dtype=mx.float32)
+        result = sampling.apply_min_p(logprobs, 0.0)
+        assert mx.array_equal(result, logprobs).item()
+
+    def test_positive_threshold_still_filters(self):
+        logprobs = mx.array([[-0.1, -2.5, -8.0, -20.0]], dtype=mx.float32)
+        filtered = sampling.apply_min_p(logprobs, 0.5)
+        assert filtered[0, 0] == logprobs[0, 0]
+        assert mx.isinf(filtered[0, 1:]).all().item()

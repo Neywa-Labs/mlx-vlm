@@ -1,4 +1,3 @@
-import inspect
 import json
 import warnings
 from enum import Enum
@@ -19,7 +18,9 @@ class MessageFormat(Enum):
     IMAGE_TOKEN_PIPE = "image_token_pipe"
     IMAGE_PATCH_TOKEN = "image_patch_token"
     START_IMAGE_TOKEN = "start_image_token"
+    IMAGE_TOKEN_SPACE = "image_token_space"
     IMAGE_TOKEN_NEWLINE = "image_token_newline"
+    IMAGE_TOKEN_NEWLINE_INLINE = "image_token_newline_inline"
     SINGLE_IMAGE_TOKEN = "single_image_token"
     IMAGE_TOKEN_WRAPPED = "image_token_wrapped"
     NUMBERED_IMAGE_TOKENS = "numbered_image_tokens"
@@ -37,6 +38,7 @@ MODEL_CONFIG = {
     "jvlm": MessageFormat.IMAGE_TOKEN_PIPE,
     "idefics2": MessageFormat.LIST_WITH_IMAGE,
     "idefics3": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "granite_docling": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm2-vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm2_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "lfm3_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -56,15 +58,19 @@ MODEL_CONFIG = {
     "mage_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "llava_onevision2": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "sensenova_loop": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "prism_hadamard_qwen35": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_5_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen4_exp": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "qwen4_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "qwen3_omni_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpmo": MessageFormat.IMAGE_TOKEN,
     "minicpmv4_6": MessageFormat.IMAGE_TOKEN_WRAPPED,
     "minicpmv4_7": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpm_ocr": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral3": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "mistral5": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral_large4": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -98,6 +104,7 @@ MODEL_CONFIG = {
     "mllama": MessageFormat.LIST_WITH_IMAGE,
     "pixtral": MessageFormat.LIST_WITH_IMAGE_TYPE_TEXT,
     "molmo2": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "molmo3": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "molmo_point": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "step3p7": MessageFormat.IMAGE_PATCH_TOKEN,
     "minimax_m3_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -113,13 +120,16 @@ MODEL_CONFIG = {
     "multi_modality": MessageFormat.IMAGE_TOKEN,
     "deepseek_vl_v2": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "deepseekocr_2": MessageFormat.IMAGE_TOKEN_NEWLINE,
-    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE,
+    "deepseekocr": MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE,
+    "unlimited_svg": MessageFormat.IMAGE_TOKEN_SPACE,
     "unlimited-ocr": MessageFormat.SINGLE_IMAGE_TOKEN,
     "phi4-siglip": MessageFormat.IMAGE_TOKEN_NEWLINE,
     "hunyuan_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "youtu_vl": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "inkling_mm_model": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "inkling2": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "inkling2_loop": MessageFormat.LIST_WITH_IMAGE_FIRST,
     # Prompt-only models
     "florence2": MessageFormat.PROMPT_ONLY,
     "plamo2vl": MessageFormat.PROMPT_ONLY,
@@ -132,9 +142,12 @@ MODEL_CONFIG = {
     "nemotron_labs_diffusion": MessageFormat.TEXT_ONLY,
     "deepseek_v4": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "deepseek_v41": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "ernie5_5_moe": MessageFormat.TEXT_ONLY,
     "hrm_text": MessageFormat.TEXT_ONLY,
     "minimax_m3": MessageFormat.TEXT_ONLY,
     "qwen3_5_text": MessageFormat.TEXT_ONLY,
+    "qwen4_text": MessageFormat.TEXT_ONLY,
+    "qwen4_moe_text": MessageFormat.TEXT_ONLY,
     "limite": MessageFormat.TEXT_ONLY,
 }
 
@@ -150,7 +163,7 @@ SINGLE_IMAGE_ONLY_MODELS = {
 }
 
 
-def extract_text_from_content(content: Any) -> str:
+def extract_text_from_content(content: Any, *, strip: bool = True) -> str:
     """
     Extract text from multimodal content.
 
@@ -165,6 +178,7 @@ def extract_text_from_content(content: Any) -> str:
 
     Args:
         content: Either a string or a list of content items
+        strip: Trim surrounding whitespace from joined text parts.
 
     Returns:
         A string containing only the text content
@@ -183,7 +197,8 @@ def extract_text_from_content(content: Any) -> str:
                     if text:
                         text_parts.append(text)
                 # Skip image_url, input_image, input_audio - these are handled separately
-        return " ".join(text_parts).strip() if text_parts else ""
+        text = " ".join(text_parts)
+        return text.strip() if strip else text
 
     # Fallback: convert to string (shouldn't happen in normal usage)
     return str(content) if content else ""
@@ -201,6 +216,10 @@ def _get_role_content(item: Any) -> Union[tuple[str, Any], None]:
     return None
 
 
+_VIDEO_PARTS = ("video", "video_url", "input_video")
+_AUDIO_PARTS = ("audio", "input_audio", "audio_url")
+
+
 def _content_media_count(content: Any, media_types: tuple[str, ...]) -> int:
     if not isinstance(content, list):
         return 0
@@ -212,7 +231,7 @@ def _content_media_count(content: Any, media_types: tuple[str, ...]) -> int:
 
 
 def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
-    """Keep ordered text/image parts, with image payloads carried separately."""
+    """Keep ordered text/media parts, with media payloads carried separately."""
     if not isinstance(content, list):
         return extract_text_from_content(content)
     parts = []
@@ -226,9 +245,22 @@ def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
             text = item.get("text") or item.get("content", "")
             if text:
                 parts.append({"type": "text", "text": text})
-    if any(part["type"] == "image" for part in parts):
+        elif kind in _VIDEO_PARTS:
+            video = item.get("video") or item.get("video_url")
+            if video.get("url") if isinstance(video, dict) else video:
+                parts.append({"type": "video"})
+        elif kind in _AUDIO_PARTS:
+            parts.append({"type": "audio"})
+    if any(part["type"] != "text" for part in parts):
         return parts
     return " ".join(part["text"] for part in parts).strip()
+
+
+def _dots_ocr_role_text(model_type: str, role: str, content: Any) -> Union[str, None]:
+    # The dots.ocr template concatenates these roles directly into the prompt.
+    if model_type.lower() == "dots_ocr" and role in ("system", "assistant"):
+        return extract_text_from_content(content, strip=False)
+    return None
 
 
 def _normalize_tool_message(message: Dict[str, Any]) -> Dict[str, Any]:
@@ -260,6 +292,16 @@ def _normalize_tool_message(message: Dict[str, Any]) -> Dict[str, Any]:
         normalized_calls.append(tool_call)
 
     normalized["tool_calls"] = normalized_calls
+    return normalized
+
+
+def _format_tool_message(message: Dict[str, Any], model_type: str) -> Dict[str, Any]:
+    normalized = _normalize_tool_message(message)
+    text = _dots_ocr_role_text(
+        model_type, normalized.get("role", "user"), normalized.get("content")
+    )
+    if text is not None:
+        normalized["content"] = text
     return normalized
 
 
@@ -325,6 +367,10 @@ class MessageFormatter:
     ) -> Union[str, Dict[str, Any]]:
         """Format a message based on the model type."""
 
+        text = _dots_ocr_role_text(self.model_name, role, prompt)
+        if text is not None:
+            return {"role": role, "content": text}
+
         if isinstance(prompt, list):
             explicit_images = _content_media_count(
                 prompt, ("image", "image_url", "input_image")
@@ -343,6 +389,7 @@ class MessageFormatter:
 
         # Handle video format for specific models
         if self.model_name in [
+            "molmo3",
             "qwen2_vl",
             "qwen2_5_vl",
             "mimo_v2",
@@ -354,6 +401,8 @@ class MessageFormatter:
             "prism_hadamard_qwen35",
             "qwen3_5_moe",
             "qwen4_exp",
+            "qwen4",
+            "qwen4_moe",
             "qwen3_omni_moe",
             "gemma4",
             "gemma4_unified",
@@ -361,6 +410,7 @@ class MessageFormatter:
             "minicpmv4_6",
             "minicpmv4_7",
             "minimax_m3_vl",
+            "muse_glimmer",
             "muse_spark",
             "muse_spark_open",
             "llava_onevision",
@@ -411,8 +461,14 @@ class MessageFormatter:
             MessageFormat.START_IMAGE_TOKEN: partial(
                 self._format_with_token, token="<start_of_image>", image_first=False
             ),
+            MessageFormat.IMAGE_TOKEN_SPACE: partial(
+                self._format_with_token, token="<image> ", preserve_inline_images=True
+            ),
             MessageFormat.IMAGE_TOKEN_NEWLINE: partial(
                 self._format_with_token, token="<image>\n"
+            ),
+            MessageFormat.IMAGE_TOKEN_NEWLINE_INLINE: partial(
+                self._format_with_token, token="<image>\n", preserve_inline_images=True
             ),
             MessageFormat.SINGLE_IMAGE_TOKEN: partial(
                 self._format_with_token, token="<image>", repeat_image_token=False
@@ -581,16 +637,26 @@ class MessageFormatter:
         token: str,
         image_first: bool = True,
         repeat_image_token: bool = True,
+        preserve_inline_images: bool = False,
         **kwargs,
     ) -> Dict[str, Any]:
         """Format with image tokens in the text."""
+        # A literal placeholder can accompany the corresponding image part.
+        inline_images = (
+            extract_text_from_content(prompt).count(token.rstrip())
+            if preserve_inline_images
+            else 0
+        )
         parts, explicit_images = self._content_parts(
             prompt,
             str,
-            lambda i: token if repeat_image_token or i == 0 else "",
+            lambda i: (
+                token if i >= inline_images and (repeat_image_token or i == 0) else ""
+            ),
             role == "user" and not skip_image_token,
         )
         content = "".join(parts)
+        explicit_images = max(explicit_images, inline_images)
 
         if role == "user" and not skip_image_token and num_images > 0:
             missing = num_images - explicit_images
@@ -602,7 +668,10 @@ class MessageFormatter:
             content = f"{prefix}{content}" if image_first else f"{content}{prefix}"
 
         if role == "user" and not skip_audio_token and num_audios > 0:
-            audio_prefix = "".join([f"<|audio_{i+1}|>" for i in range(num_audios)])
+            audio_offset = kwargs.get("audio_offset", 0)
+            audio_prefix = "".join(
+                [f"<|audio_{audio_offset+i+1}|>" for i in range(num_audios)]
+            )
             content = f"{audio_prefix}{content}"
 
         return {"role": role, "content": content}
@@ -624,6 +693,7 @@ class MessageFormatter:
         numbering runs across the whole conversation.
         """
         offset = kwargs.get("image_offset", 0)
+        audio_offset = kwargs.get("audio_offset", 0)
         explicit_images = _content_media_count(
             prompt, ("image", "image_url", "input_image")
         )
@@ -650,7 +720,9 @@ class MessageFormatter:
                 )
             if not skip_audio_token and num_audios > 0:
                 prefix_parts.append(
-                    "".join([f"<|audio_{i+1}|>" for i in range(num_audios)])
+                    "".join(
+                        [f"<|audio_{audio_offset+i+1}|>" for i in range(num_audios)]
+                    )
                 )
             if prefix_parts:
                 content = f"{''.join(prefix_parts)}{content}"
@@ -900,17 +972,6 @@ def get_chat_template(
 
     chat_template_override = kwargs.get("chat_template", None)
 
-    def _supports_template_kw(template_processor: Any, name: str) -> bool:
-        try:
-            signature = inspect.signature(template_processor.apply_chat_template)
-        except (TypeError, ValueError):
-            return False
-
-        return name in signature.parameters or any(
-            parameter.kind == inspect.Parameter.VAR_KEYWORD
-            for parameter in signature.parameters.values()
-        )
-
     def _template_references_kw(template_processor: Any, name: str) -> bool:
         templates = [
             chat_template_override,
@@ -967,16 +1028,17 @@ def get_chat_template(
         if "tools" in template_kwargs:
             # Equivalent schemas must render the same token prefix for APC.
             template_kwargs["tools"] = _sort_tool_schema_keys(template_kwargs["tools"])
-        if "enable_thinking" not in template_kwargs and _supports_template_kw(
-            template_processor, "enable_thinking"
-        ):
-            template_kwargs["enable_thinking"] = False
+        # Omission (or None) preserves both Python and Jinja template defaults.
+        if template_kwargs.get("enable_thinking") is None:
+            template_kwargs.pop("enable_thinking", None)
         if (
             "thinking_mode" not in template_kwargs
-            and template_kwargs.get("enable_thinking") is True
+            and isinstance(template_kwargs.get("enable_thinking"), bool)
             and _template_references_kw(template_processor, "thinking_mode")
         ):
-            template_kwargs["thinking_mode"] = "enabled"
+            template_kwargs["thinking_mode"] = (
+                "enabled" if template_kwargs["enable_thinking"] else "disabled"
+            )
 
         try:
             return template_processor.apply_chat_template(
@@ -1034,6 +1096,12 @@ def apply_chat_template(
 
     config = config if isinstance(config, dict) else config.__dict__
     model_type = config["model_type"]
+    if "UnlimitedSVGForCausalLM" in (config.get("architectures") or ()):
+        model_type = "unlimited_svg"
+    elif model_type.lower() == "deepseek_vl_v2":
+        from .utils import get_model_type
+
+        model_type = get_model_type(config)
 
     # Use standard formatting for text-only models.
     if model_type.lower() not in MODEL_CONFIG:
@@ -1083,7 +1151,7 @@ def apply_chat_template(
         # Single dict prompt
         role = prompt.get("role", "user")
         if "tool_calls" in prompt or "tool_call_id" in prompt or role == "tool":
-            messages.append(_normalize_tool_message(prompt))
+            messages.append(_format_tool_message(prompt, model_type))
         else:
             messages.append(
                 get_message_json(
@@ -1101,6 +1169,8 @@ def apply_chat_template(
         # last user message for backward compatibility.
         last_user_idx = -1
         explicit_image_counts = [0] * len(prompt)
+        explicit_video_counts = [0] * len(prompt)
+        explicit_audio_counts = [0] * len(prompt)
         for i, p in enumerate(prompt):
             if isinstance(p, str):
                 last_user_idx = i
@@ -1116,6 +1186,13 @@ def apply_chat_template(
                     explicit_image_counts[i] = _content_media_count(
                         content, ("image", "image_url", "input_image")
                     )
+                if role == "user" and isinstance(content, list):
+                    explicit_video_counts[i] = _content_media_count(
+                        content, _VIDEO_PARTS
+                    )
+                    explicit_audio_counts[i] = _content_media_count(
+                        content, _AUDIO_PARTS
+                    )
 
         def _allocate_media_counts(explicit_counts, total_count):
             remaining = max(total_count - sum(explicit_counts), 0)
@@ -1125,22 +1202,41 @@ def apply_chat_template(
             return allocated
 
         image_counts = _allocate_media_counts(explicit_image_counts, num_images)
-        audio_counts = [0] * len(prompt)
-        if last_user_idx >= 0:
-            audio_counts[last_user_idx] = num_audios
+        audio_counts = _allocate_media_counts(explicit_audio_counts, num_audios)
+        videos = kwargs.get("video") or []
+        videos = list(videos) if isinstance(videos, (list, tuple)) else [videos]
+        video_counts = _allocate_media_counts(explicit_video_counts, len(videos))
+        fps = kwargs.get("fps")
+        if videos and isinstance(fps, list) and len(fps) != len(videos):
+            raise ValueError(f"Got {len(fps)} fps values for {len(videos)} videos.")
 
+        image_offset = audio_offset = video_offset = 0
         for i, p in enumerate(prompt):
+            # A marker without a matching audio payload must not add a placeholder.
+            audio_count = min(audio_counts[i], num_audios - audio_offset)
+            message_kwargs = {
+                **kwargs,
+                "image_offset": image_offset,
+                "audio_offset": audio_offset,
+            }
+            image_offset += image_counts[i]
+            audio_offset += audio_count
+            if videos:
+                own = slice(video_offset, video_offset + video_counts[i])
+                video_offset += video_counts[i]
+                message_kwargs["video"] = videos[own] or None
+                if isinstance(fps, list):
+                    message_kwargs["fps"] = fps[own]
             if isinstance(p, str):
                 messages.append(
                     get_message_json(
                         model_type,
                         p,
                         skip_image_token=image_counts[i] == 0,
-                        skip_audio_token=audio_counts[i] == 0,
+                        skip_audio_token=audio_count == 0,
                         num_images=image_counts[i],
-                        num_audios=audio_counts[i],
-                        image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        num_audios=audio_count,
+                        **message_kwargs,
                     )
                 )
             elif (role_content := _get_role_content(p)) is not None:
@@ -1151,7 +1247,7 @@ def apply_chat_template(
                     "tool_calls" in p or "tool_call_id" in p or role == "tool"
                 )
                 if has_tool_metadata:
-                    messages.append(_normalize_tool_message(p))
+                    messages.append(_format_tool_message(p, model_type))
                 else:
                     message = get_message_json(
                         model_type,
@@ -1159,12 +1255,11 @@ def apply_chat_template(
                         role,
                         skip_image_token=image_counts[i] == 0
                         or role in ["system", "assistant"],
-                        skip_audio_token=audio_counts[i] == 0
+                        skip_audio_token=audio_count == 0
                         or role in ["system", "assistant"],
                         num_images=image_counts[i],
-                        num_audios=audio_counts[i],
-                        image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        num_audios=audio_count,
+                        **message_kwargs,
                     )
                     if isinstance(p, dict) and isinstance(message, dict):
                         # Templates replay earlier reasoning, e.g. with preserve_thinking
@@ -1177,8 +1272,5 @@ def apply_chat_template(
     # Some models only need the last message
     if model_type in ["paligemma", "florence2", "falcon_ocr"]:
         return messages[-1]
-
-    if model_type == "qwen3_omni_moe" and "enable_thinking" not in kwargs:
-        kwargs["enable_thinking"] = True
 
     return get_chat_template(processor, messages, add_generation_prompt, **kwargs)

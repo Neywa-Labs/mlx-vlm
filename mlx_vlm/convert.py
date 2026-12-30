@@ -2,7 +2,10 @@ import argparse
 import glob
 import json
 import shutil
+import sys
+from functools import wraps
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Optional, Union
 
 import mlx.core as mx
@@ -291,6 +294,25 @@ def _record_conversion_dtype(config: dict, dtype: str) -> None:
                 section[key] = dtype
 
 
+def _record_dequantized_layout(config: dict, model: nn.Module) -> None:
+    # Custom quantized modules may still need their original layout.
+    if any(hasattr(module, "scales") for _, module in model.named_modules()):
+        return
+
+    if (
+        config.get("model_type") == "minimax_m3_vl"
+        and model.config.text_config.nvfp4_experts
+    ):
+        # NVFP4 implies separate shared experts. They stay separate when dense.
+        config["text_config"].update(nvfp4_experts=False, pack_shared_expert=False)
+    elif "quantization" not in config:
+        return
+
+    # Explicit layer overrides force quantization on reload even without scales.
+    config.pop("quantization", None)
+    config.pop("quantization_config", None)
+
+
 def convert(
     hf_path: str,
     mlx_path: str = "mlx_model",
@@ -305,7 +327,7 @@ def convert(
     upload_repo: str = None,
     revision: Optional[str] = None,
     dequantize: bool = False,
-    trust_remote_code: bool = True,
+    trust_remote_code: bool = False,
     quant_predicate: Optional[str] = None,
     mtp: bool = False,
     mtp_output: Optional[str] = None,
@@ -313,18 +335,23 @@ def convert(
     print("[INFO] Loading")
     model_path = get_model_path(hf_path, revision=revision)
     model, config, processor = fetch_from_hub(
-        model_path, lazy=True, trust_remote_code=trust_remote_code
+        model_path,
+        lazy=True,
+        export_quantization=not dequantize,
+        trust_remote_code=trust_remote_code,
     )
 
     model_quant_predicate = getattr(model, "quant_predicate", None)
 
-    def base_quant_predicate(path, module):
+    def base_quant_predicate(path, module, **kwargs):
         if skip_multimodal_module(path):
             return False
         if model_quant_predicate is not None:
-            return model_quant_predicate(path, module)
+            return model_quant_predicate(path, module, **kwargs)
         return True
 
+    if model_quant_predicate is not None:
+        base_quant_predicate = wraps(model_quant_predicate)(base_quant_predicate)
     target = model
 
     if isinstance(quant_predicate, str):
@@ -373,6 +400,9 @@ def convert(
                 calibration_data=calibration_data,
             )
 
+        if quant_method == "qat":
+            from .quant.qat import quantize_qat as quantize_model
+
         print("[INFO] Quantizing")
         config.setdefault("vision_config", {})
         target, config = quantize_model(
@@ -389,6 +419,7 @@ def convert(
 
         print("[INFO] Dequantizing")
         target = dequantize_model(target)
+        _record_dequantized_layout(config, target)
 
     if isinstance(mlx_path, str):
         mlx_path = Path(mlx_path)
@@ -541,9 +572,13 @@ def configure_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--quant-method",
-        help="Weight quantization method.",
+        help=(
+            "Weight quantization method. qat keeps the 4-bit grid of a QAT "
+            "checkpoint such as *-qat-q4_0-unquantized; use it with "
+            "--q-group-size 32."
+        ),
         type=str,
-        choices=["rtn", "awq"],
+        choices=["rtn", "awq", "qat"],
         default="rtn",
     )
     parser.add_argument(
@@ -614,6 +649,20 @@ def main():
     parser = configure_parser()
     args = parser.parse_args()
     convert(**vars(args))
+
+
+class _CallableConversionModule(ModuleType):
+    """Keep the package-level conversion call without hiding this module."""
+
+    @property
+    def __wrapped__(self):
+        return self.convert
+
+    def __call__(self, *args, **kwargs):
+        return self.convert(*args, **kwargs)
+
+
+sys.modules[__name__].__class__ = _CallableConversionModule
 
 
 if __name__ == "__main__":
