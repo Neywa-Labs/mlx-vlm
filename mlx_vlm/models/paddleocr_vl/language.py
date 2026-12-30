@@ -5,6 +5,7 @@ import mlx.nn as nn
 
 from ..base import (
     LanguageModelOutput,
+    cache_position_offset,
     create_attention_mask,
     kv_sequence_length,
     scaled_dot_product_attention,
@@ -361,14 +362,16 @@ class LanguageModel(nn.Module):
         else:
             if attention_mask is not None:
                 position_ids = mx.cumsum(attention_mask.astype(mx.int64), axis=-1) - 1
+                max_position_ids = position_ids.max(axis=-1, keepdims=True)
                 position_ids = mx.where(
                     attention_mask == 0, mx.ones_like(position_ids), position_ids
                 )
-                max_position_ids = position_ids.max(axis=-1, keepdims=True)
                 position_ids = mx.broadcast_to(
                     position_ids[None, :, :], (3, *position_ids.shape)
                 )
-                mrope_position_deltas = max_position_ids + 1 - attention_mask.shape[-1]
+                mrope_position_deltas = (
+                    max_position_ids + 1 - attention_mask.sum(axis=-1, keepdims=True)
+                )
             else:
                 position_ids = mx.arange(input_ids.shape[1]).reshape(1, -1)
                 position_ids = mx.broadcast_to(
@@ -404,13 +407,24 @@ class LanguageModel(nn.Module):
         cache_offsets = None  # per-element offsets for batched caches
         if cache and cache[0] is not None:
             c0 = cache[0]
-            cache_offset = c0._idx if hasattr(c0, "_idx") else c0.offset
-            if (
-                isinstance(c0.offset, mx.array)
-                and c0.offset.ndim > 0
-                and c0.offset.size > 1
-            ):
-                cache_offsets = mx.maximum(c0.offset, 0)
+            cache_offset = cache_position_offset(c0)
+            if isinstance(c0.offset, mx.array):
+                if c0.offset.ndim > 0 and c0.offset.size > 1:
+                    cache_offsets = mx.maximum(c0.offset, 0)
+            # A single-request cache may resume after another prompt has
+            # changed the model's delta. BatchGenerator manages its own rows.
+            elif rope_deltas_kw is not None:
+                c0._paddleocr_rope_deltas = rope_deltas_kw
+            elif cache_offset:
+                self._rope_deltas = getattr(
+                    c0, "_paddleocr_rope_deltas", self._rope_deltas
+                )
+
+        # Single-request generation passes full prompt positions on every
+        # prefill chunk. BatchGenerator already slices them per step.
+        seq_length = inputs.shape[-1]
+        if position_ids is not None and position_ids.shape[-1] > seq_length:
+            position_ids = position_ids[..., cache_offset : cache_offset + seq_length]
 
         # Check if mask shape matches input shape
         rope_mask = mask

@@ -9,6 +9,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_reduce
 
+from .. import _generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
 from ..models import cache
 from ..turboquant import HybridQuantKVCache, TurboQuantKVCache, turboquant_enabled
@@ -31,8 +32,73 @@ DEFAULT_PREFILL_BATCH_SIZE = 8
 DEFAULT_DIFFUSION_MIN_CANVAS_LENGTH = 64
 DEFAULT_DIFFUSION_MAX_DENOISING_STEPS = 48
 
-# A stream on the default device just for generation
-generation_stream = mx.new_thread_local_stream(mx.default_device())
+generation_stream = _generation_stream.generation_stream
+
+
+def validate_pixel_limits(min_pixels: int | None, max_pixels: int | None) -> None:
+    """Check explicit image bounds without changing processor defaults."""
+    if min_pixels is not None and min_pixels <= 0:
+        raise ValueError("min_pixels must be positive")
+    if max_pixels is not None and max_pixels <= 0:
+        raise ValueError("max_pixels must be positive")
+    if min_pixels is not None and max_pixels is not None and min_pixels > max_pixels:
+        raise ValueError("min_pixels must not exceed max_pixels")
+
+
+class DiffusionRNG:
+    """Request-owned PRNG keys using the same split order as MLX's global RNG."""
+
+    def __init__(self, seed=None):
+        if seed is None:
+            seed = int(mx.random.randint(0, 2**31 - 1).item())
+        self.key = mx.random.key(seed)
+
+    def __call__(self):
+        self.key, key = mx.random.split(self.key)
+        return key
+
+
+def consume_generator(iterator):
+    """Drain a generator and return its final value, closing it on failure."""
+    try:
+        while True:
+            try:
+                next(iterator)
+            except StopIteration as done:
+                return done.value
+    finally:
+        iterator.close()
+
+
+def resolve_sampling_defaults(
+    config,
+    *,
+    temperature: Optional[float] = None,
+    top_p: Optional[float] = None,
+    top_k: Optional[int] = None,
+):
+    """Resolve explicit values, then checkpoint defaults, then library defaults.
+
+    ``do_sample=False`` makes the checkpoint's default temperature greedy;
+    an explicit temperature (or a caller-supplied sampler) still takes precedence.
+    Missing and null checkpoint fields both use the library defaults.
+    """
+
+    def config_value(name, default):
+        value = getattr(config, name, None)
+        return default if value is None else value
+
+    if temperature is None:
+        temperature = (
+            0.0
+            if config_value("do_sample", None) is False
+            else config_value("temperature", DEFAULT_TEMPERATURE)
+        )
+    return (
+        temperature,
+        config_value("top_p", DEFAULT_TOP_P) if top_p is None else top_p,
+        config_value("top_k", DEFAULT_TOP_K) if top_k is None else top_k,
+    )
 
 
 def _policy_enabled(policy) -> bool:
@@ -201,15 +267,32 @@ def maybe_quantize_kv_cache(
             prompt_cache[index] = quantize_entry(layer_cache)
         return
 
-    for index, layer_cache in enumerate(prompt_cache):
-        if (
-            hasattr(layer_cache, "to_quantized")
-            and layer_cache.offset >= quantized_kv_start
-        ):
-            prompt_cache[index] = layer_cache.to_quantized(
+    def quantize_uniform(entry):
+        # Hybrid models wrap attention and recurrent state in CacheList. Visit
+        # the attention leaves without replacing bounded windows. Model-specific
+        # to_quantized methods remain responsible for their auxiliary state.
+        if isinstance(entry, (cache.RotatingKVCache, cache.BatchRotatingKVCache)):
+            return entry
+        if isinstance(entry, cache.AttentionSinkKVCache) and entry.max_size is not None:
+            return entry
+        if isinstance(entry, cache.CacheList):
+            entry.caches = tuple(quantize_uniform(sub) for sub in entry.caches)
+            return entry
+        if isinstance(entry, list):
+            for i, sub in enumerate(entry):
+                entry[i] = quantize_uniform(sub)
+            return entry
+        if isinstance(entry, tuple):
+            return tuple(quantize_uniform(sub) for sub in entry)
+        if hasattr(entry, "to_quantized") and entry.offset >= quantized_kv_start:
+            return entry.to_quantized(
                 group_size=kv_group_size,
                 bits=int(kv_bits),
             )
+        return entry
+
+    for index, layer_cache in enumerate(prompt_cache):
+        prompt_cache[index] = quantize_uniform(layer_cache)
 
 
 @contextlib.contextmanager
@@ -278,10 +361,13 @@ class PromptCacheState:
     def __init__(self):
         self.cache: Optional[List[Any]] = None
         self.token_ids: Optional[List[int]] = None
+        self.video_timing: tuple[float, ...] = ()
 
-    def find_prefix_length(self, new_ids: list) -> int:
-        """Return the number of leading tokens that match the cached ids."""
-        if self.token_ids is None:
+    def find_prefix_length(
+        self, new_ids: list, *, video_timing: tuple[float, ...] = ()
+    ) -> int:
+        """Return the matching token prefix when video timing also agrees."""
+        if self.token_ids is None or self.video_timing != video_timing:
             return 0
         max_len = min(len(self.token_ids), len(new_ids))
         for i in range(max_len):
@@ -289,7 +375,10 @@ class PromptCacheState:
                 return i
         return max_len
 
-    def update(self, token_ids: list, kv_cache: list):
+    def update(
+        self, token_ids: list, kv_cache: list, *, video_timing: tuple[float, ...] = ()
+    ):
         """Store the full token sequence and corresponding KV cache."""
         self.token_ids = list(token_ids)
         self.cache = kv_cache
+        self.video_timing = video_timing

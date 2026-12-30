@@ -11,7 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from ...speculative.cache_state import start_speculative_cache
-from ..base import LanguageModelOutput
+from ..base import LanguageModelOutput, cache_position_offset
 from ..cache import (
     ArraysCache,
     BatchKVCache,
@@ -357,8 +357,9 @@ class BatchQSAKVCache:
         return self.kv_cache.make_mask(*args, **kwargs)
 
     def filter(self, batch_indices):
-        min_left = int(self.left_padding[batch_indices].min().item())
+        previous_length = self.kv_cache._idx
         self.kv_cache.filter(batch_indices)
+        trimmed = previous_length - self.kv_cache._idx
         self.clear_index_blocks()
         if self.index_keys is None:
             return
@@ -367,10 +368,10 @@ class BatchQSAKVCache:
             self.index_position_ids = self.index_position_ids[:, batch_indices]
         else:
             self.index_position_ids = self.index_position_ids[batch_indices]
-        if min_left > 0:
-            self.index_keys = self.index_keys[:, min_left:]
-            self.index_position_ids = self.index_position_ids[..., min_left:]
-            self.index_offset -= min_left
+        if trimmed > 0:
+            self.index_keys = self.index_keys[:, trimmed:]
+            self.index_position_ids = self.index_position_ids[..., trimmed:]
+            self.index_offset -= trimmed
 
     @staticmethod
     def _promote_positions(positions, sample_positions):
@@ -1353,10 +1354,16 @@ class Qwen4ExpNGramEmbedding(nn.Module):
             self.ngram_embedding = QuantizedMMapNGramEmbedding(
                 manifest, cache_rows=config.ple_storage.get("cache_rows")
             )
-            if self.ngram_embedding.row_count != padded_vocab_size:
+            # Per-head tables end at the last prime-sized vocabulary. Native
+            # equal-sized shards include padding after that final head.
+            if self.ngram_embedding.row_count not in (
+                total_vocab_size,
+                padded_vocab_size,
+            ):
                 raise ValueError(
                     "external PLE row count does not match model configuration: "
-                    f"{self.ngram_embedding.row_count} != {padded_vocab_size}"
+                    f"got {self.ngram_embedding.row_count}, expected {total_vocab_size} "
+                    f"or {padded_vocab_size} padded rows"
                 )
             row_width = embedding_dim // self.ngram_heads
             if self.ngram_embedding.row_width != row_width:
@@ -1510,6 +1517,8 @@ class Qwen4ExpPLELayer(nn.Module):
 
 
 class Qwen4ExpDecoderLayer(nn.Module):
+    mlp_class = Qwen4ExpSparseMoeBlock
+
     def __init__(self, config: TextConfig, layer_idx: int):
         super().__init__()
         self.layer_type = config.layer_types[layer_idx]
@@ -1518,7 +1527,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
             self.linear_attn = Qwen4ExpGatedDeltaNet(config)
         else:
             self.self_attn = Qwen4ExpAttention(config)
-        self.mlp = Qwen4ExpSparseMoeBlock(config)
+        self.mlp = self.mlp_class(config)
         ple_index = (
             config.ple_layer_ids.index(layer_idx + 1)
             if layer_idx + 1 in config.ple_layer_ids
@@ -1582,12 +1591,14 @@ def _create_qwen4_exp_attention_mask(h: mx.array, cache):
 
 
 class Qwen4ExpModel(nn.Module):
+    decoder_layer_class = Qwen4ExpDecoderLayer
+
     def __init__(self, config: TextConfig):
         super().__init__()
         self.args = config
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
         self.layers = [
-            Qwen4ExpDecoderLayer(config, layer_idx)
+            self.decoder_layer_class(config, layer_idx)
             for layer_idx in range(config.num_hidden_layers)
         ]
         self.hyper_connection_mixer = Qwen4ExpGatedResidual(config, use_combine=False)
@@ -2000,6 +2011,8 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         cache,
         inputs_embeds,
         position_ids,
+        capture_layer_ids=None,
+        hidden_sink=None,
     ):
         hidden = model.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
         hidden = mx.tile(hidden, (1, 1, model.args.hc_count))
@@ -2007,7 +2020,8 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
             cache = [None] * len(model.layers)
         fa_mask = _create_qwen3_5_attention_mask(hidden, cache[model.fa_idx])
         ssm_mask = _create_qwen3_5_ssm_mask(hidden, cache[model.ssm_idx])
-        for layer, layer_cache in zip(model.layers, cache):
+        capture = set(capture_layer_ids or [])
+        for index, (layer, layer_cache) in enumerate(zip(model.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
             hidden = self._layer(
                 layer,
@@ -2018,6 +2032,12 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
                 position_ids,
             )
             mx.async_eval(hidden)
+            if hidden_sink is not None and index in capture:
+                # Same public contract as Qwen4ExpModel: layer captures are the
+                # mixed hidden state, not the hyper-connection streams.
+                hidden_sink.append(
+                    self._hyper_connection(model.hyper_connection_mixer, hidden)
+                )
         return hidden
 
     def __call__(
@@ -2028,29 +2048,38 @@ class Qwen4ExpBatchInvariantForward(Qwen3_5BatchInvariantForward):
         cache=None,
         inputs_embeds=None,
         position_ids=None,
+        capture_layer_ids=None,
+        return_hidden=False,
         skip_logits=False,
     ):
+        hidden_sink = []
         hidden = self._model(
             language_model.model,
             inputs,
             cache,
             inputs_embeds,
             position_ids,
+            capture_layer_ids,
+            hidden_sink,
         )
-        logits_hidden = self._hyper_connection(
-            language_model.model.hyper_connection_mixer, hidden
-        )
-        if skip_logits:
-            logits = None
-        elif language_model.args.tie_word_embeddings:
-            logits = self._embedding_as_linear(
-                language_model.model.embed_tokens, logits_hidden
+        # MTP needs the final pre-mixer state. DFlash requests it after
+        # its mixed layer captures so acceptance uses the target output.
+        if not capture_layer_ids or return_hidden:
+            hidden_sink.append(hidden)
+        logits = None
+        if not skip_logits:
+            logits_hidden = self._hyper_connection(
+                language_model.model.hyper_connection_mixer, hidden
             )
-        else:
-            logits = self._linear(language_model.lm_head, logits_hidden)
+            if language_model.args.tie_word_embeddings:
+                logits = self._embedding_as_linear(
+                    language_model.model.embed_tokens, logits_hidden
+                )
+            else:
+                logits = self._linear(language_model.lm_head, logits_hidden)
         return LanguageModelOutput(
             logits=logits,
-            hidden_states=[hidden],
+            hidden_states=hidden_sink,
             shared_kv_states={},
         )
 
@@ -2061,28 +2090,60 @@ _QWEN4_EXACT_SPECULATIVE_VERIFIER = _QWEN4_BATCH_INVARIANT_FORWARD
 
 
 class LanguageModel(Qwen3_5LanguageModel):
+    model_class = Qwen4ExpModel
+
     def __init__(self, args: TextConfig, config: ModelConfig = None):
         nn.Module.__init__(self)
         self.args = args
         self.config = config
         self.model_type = args.model_type
-        self.model = Qwen4ExpModel(args)
+        self.model = self.model_class(args)
         self._position_ids = None
         self._rope_deltas = None
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
     def __call__(self, inputs, inputs_embeds=None, mask=None, cache=None, **kwargs):
-        return_hidden = bool(kwargs.get("return_hidden", False))
-        if return_hidden and kwargs.get("capture_layer_ids") is None:
+        if kwargs.get("speculative_verify"):
+            # The inherited verifier expects plain Qwen3.5 decoder layers.
+            return _QWEN4_BATCH_INVARIANT_FORWARD.verify(
+                self,
+                inputs,
+                cache=cache,
+                inputs_embeds=inputs_embeds,
+                position_ids=self._verify_position_ids(
+                    inputs, cache, kwargs.get("position_ids"), kwargs.get("rope_deltas")
+                ),
+                capture_layer_ids=kwargs.get("capture_layer_ids"),
+                return_hidden=kwargs.get("return_hidden", False),
+                skip_logits=kwargs.get("skip_logits", False),
+            )
+
+        mtp_hidden = kwargs.get("return_hidden", False) and not kwargs.get(
+            "capture_layer_ids"
+        )
+        if mtp_hidden:
             # Force Qwen4ExpModel to capture its final pre-mixer HC state.  The
             # inherited wrapper also appends the mixed output; keep only the
             # first entry so MTP always sees [B, L, hc_count * hidden_size].
             kwargs["capture_layer_ids"] = []
         output = super().__call__(inputs, inputs_embeds, mask, cache, **kwargs)
-        if return_hidden and output.hidden_states:
-            output.hidden_states = [output.hidden_states[0]]
+        if mtp_hidden and output.hidden_states:
+            output.hidden_states = output.hidden_states[:1]
         return output
+
+    def speculative_verify_dflash_hidden(
+        self, inputs: mx.array, cache, capture_layer_ids: list[int]
+    ):
+        output = self(
+            inputs,
+            cache=cache,
+            capture_layer_ids=capture_layer_ids,
+            speculative_verify=True,
+            return_hidden=True,
+            skip_logits=True,
+        )
+        return output.hidden_states[:-1], output.hidden_states[-1], output.gdn_states
 
     def _batch_invariant_decode(
         self,
@@ -2180,24 +2241,39 @@ class LanguageModel(Qwen3_5LanguageModel):
             raise RuntimeError("masked fused greedy decode became unsupported")
         return mx.argmax(self.speculative_logits_from_hidden(hidden), axis=-1)
 
-    def _speculative_verify(self, inputs: mx.array, cache, sampler=None):
+    def _verify_position_ids(self, inputs, cache, position_ids=None, rope_deltas=None):
         batch, length = inputs.shape
         # Queue any lazy prefix-cache writes before the verifier appends to the
         # same backing buffers. This preserves dependency order without adding
         # a host synchronization point.
-        mx.async_eval([entry.state for entry in cache])
-        cache_entry = cache[self.model.fa_idx]
+        if cache:
+            mx.async_eval([entry.state for entry in cache if entry is not None])
+        cache_entry = cache[self.model.fa_idx] if cache else None
+        if rope_deltas is not None:
+            # Subsequent decode steps must keep the same multimodal offset.
+            self._rope_deltas = rope_deltas
+        if position_ids is not None:
+            if position_ids.shape[-1] > length:
+                start = cache_position_offset(cache_entry)
+                return position_ids[..., start : start + length]
+            return position_ids
+
         cache_offset = getattr(cache_entry, "offset", 0)
         if isinstance(cache_offset, mx.array) and cache_offset.ndim > 0:
             offsets = cache_offset[:batch].astype(mx.int64)
         else:
             offsets = mx.full((batch,), int(cache_offset), dtype=mx.int64)
-        rope_deltas = self._rope_deltas
-        if rope_deltas is not None:
-            offsets = offsets + rope_deltas[:batch].reshape(-1).astype(mx.int64)
+        if self._rope_deltas is not None:
+            offsets = offsets + self._rope_deltas[:batch].reshape(-1).astype(mx.int64)
         position_ids = offsets[:, None] + mx.arange(length, dtype=mx.int64)[None]
-        if self._position_ids is not None and self._position_ids.ndim == 3:
+        if rope_deltas is not None or (
+            self._position_ids is not None and self._position_ids.ndim == 3
+        ):
             position_ids = mx.broadcast_to(position_ids[None], (3, batch, length))
+        return position_ids
+
+    def _speculative_verify(self, inputs: mx.array, cache, sampler=None):
+        position_ids = self._verify_position_ids(inputs, cache)
         transaction = start_speculative_cache(cache, inputs.shape[1])
         try:
             output = _QWEN4_BATCH_INVARIANT_FORWARD(

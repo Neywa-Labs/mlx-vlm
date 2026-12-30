@@ -80,6 +80,8 @@ class DeepseekV2YarnRotaryEmbedding(nn.Module):
         self._freqs = (freq_inter * freq_extra) / (
             freq_inter * freq_mask + freq_extra * (1 - freq_mask)
         )
+        # Private frequencies are skipped when the loader evaluates model.parameters().
+        mx.eval(self._freqs)
 
     def __call__(self, x, offset=0):
         if self.mscale != 1.0:
@@ -319,6 +321,7 @@ class MoEGate(nn.Module):
             flat_scores = scores
             k = self.top_k
             inds = mx.argpartition(flat_scores, kth=-k, axis=-1)[..., -k:]
+            inds = mx.stop_gradient(inds)
             scores_selected = mx.take_along_axis(flat_scores, inds, axis=-1)
 
         elif self.topk_method == "noaux_tc":

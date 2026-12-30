@@ -1,3 +1,4 @@
+from copy import copy
 from typing import Any, Callable, Generator, List, Optional, Tuple
 
 import mlx.core as mx
@@ -13,6 +14,7 @@ from .common import (
     speculative_stats_snapshot,
 )
 from .dflash import (
+    DFlashBatch,
     _dflash_committed_hidden_segments,
     _dflash_next_block_size,
     _dflash_rounds,
@@ -21,6 +23,7 @@ from .dflash import (
 )
 from .eagle3 import _eagle3_capture_layer_ids, _eagle3_rounds, _eagle3_rounds_batch
 from .mtp import (
+    MTPBatch,
     _buffer_mtp_target_cache,
     _effective_mtp_block_size,
     _mtp_draft_block_active,
@@ -59,6 +62,7 @@ __all__ = [
     "_speculative_walk_deferred_greedy",
     "format_speculative_stats",
     "get_speculative_rounds_batch",
+    "make_speculative_batch",
     "make_speculative_prompt_cache",
     "run_speculative_rounds",
     "run_speculative_server_rounds",
@@ -90,6 +94,47 @@ def get_speculative_rounds_batch(draft_kind: str):
         return _dflash_rounds_batch
     raise ValueError(
         f"Unknown draft_kind {draft_kind!r}. Supported: ['dflash', 'eagle3', 'mtp']"
+    )
+
+
+def make_speculative_batch(
+    model: nn.Module,
+    draft_model: nn.Module,
+    prompt_cache: List[Any],
+    hidden: mx.array,
+    *,
+    draft_kind: str,
+    first_bonus: mx.array,
+    sampler: Callable[[mx.array], mx.array],
+    draft_block_size: Optional[int] = None,
+    token_dtype: mx.Dtype = mx.int32,
+    greedy_sampling: bool = False,
+    shared_kv_states: Optional[dict] = None,
+    prompt_tokens: Optional[mx.array] = None,
+    rope_deltas: Optional[mx.array] = None,
+):
+    """Build a decoder that owns per-request state and supports row changes."""
+    batch_type = {"dflash": DFlashBatch, "mtp": MTPBatch}.get(draft_kind)
+    if batch_type is None:
+        raise ValueError(f"Shared speculative batches do not support {draft_kind!r}")
+    options = {}
+    if draft_kind == "mtp":
+        options = dict(
+            shared_kv_states=shared_kv_states,
+            prompt_tokens=prompt_tokens,
+            rope_deltas=rope_deltas,
+        )
+    return batch_type(
+        model=model,
+        draft=draft_model,
+        cache=prompt_cache,
+        hidden=hidden,
+        bonus=first_bonus,
+        block_size=draft_block_size,
+        sampler=sampler,
+        dtype=token_dtype,
+        greedy=greedy_sampling,
+        **options,
     )
 
 
@@ -125,19 +170,48 @@ class SpeculativePrefill:
             else {}
         )
         self.chunks = []
+        self.context_limit = getattr(drafter, "prefill_context_limit", None)
+
+    def _retain(self, hidden):
+        self.chunks.append(hidden)
+        if self.context_limit is None:
+            return
+        # Crop before concatenation. A long prompt can otherwise materialize
+        # tens of GB of features that no sliding draft layer can attend to.
+        remaining = self.context_limit
+        for i in range(len(self.chunks) - 1, -1, -1):
+            chunk = self.chunks[i]
+            length = chunk[0].shape[1]
+            if length >= remaining:
+                if length > remaining:
+                    self.chunks[i] = [h[:, length - remaining :] for h in chunk]
+                del self.chunks[:i]
+                break
+            remaining -= length
 
     def append(self, output):
         if self.kwargs:
             hidden = output.hidden_states
             mx.async_eval(hidden)
-            self.chunks.append(hidden)
+            self._retain(hidden)
+
+    def filter(self, keep: List[int]):
+        if not keep:
+            self.chunks.clear()
+        elif self.chunks:
+            indices = mx.array(keep, dtype=mx.int32)
+            self.chunks = [
+                [hidden[indices] for hidden in chunk] for chunk in self.chunks
+            ]
 
     def finish(self, output):
-        if self.chunks:
-            self.chunks.append(output.hidden_states)
-            output.hidden_states = [
-                mx.concatenate(parts, axis=1) for parts in zip(*self.chunks)
-            ]
+        if self.chunks or self.context_limit is not None:
+            self._retain(output.hidden_states)
+            output.hidden_states = (
+                self.chunks[0]
+                if len(self.chunks) == 1
+                else [mx.concatenate(parts, axis=1) for parts in zip(*self.chunks)]
+            )
             self.chunks.clear()
         return output
 
@@ -175,6 +249,7 @@ def run_speculative_server_rounds(
     eos_token_ids: Optional[set] = None,
     prompt_tokens: Optional[mx.array] = None,
     row_ids: Optional[List[int]] = None,
+    thinking_budget_criteria: Optional[List[Any]] = None,
 ) -> Generator[Tuple[List[Optional[int]], None], None, None]:
     batch_size = int(first_bonus.shape[0]) if first_bonus.ndim > 0 else 1
     _validate_speculative_sampling(draft_model, greedy_sampling)
@@ -189,6 +264,7 @@ def run_speculative_server_rounds(
                     prompt_cache,
                     hidden,
                     prompt_tokens=prompt_tokens,
+                    thinking_budget_criteria=(thinking_budget_criteria or [None])[0],
                     first_bonus=int(first_bonus.reshape(-1).item()),
                     max_tokens=max_tokens,
                     sampler=sampler,
@@ -205,6 +281,7 @@ def run_speculative_server_rounds(
             prompt_cache,
             hidden,
             prompt_tokens=prompt_tokens,
+            thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=first_bonus,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -224,6 +301,7 @@ def run_speculative_server_rounds(
             hidden,
             shared_kv_states,
             prompt_tokens=prompt_tokens,
+            thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=first_bonus,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -243,6 +321,7 @@ def run_speculative_server_rounds(
                 draft_model,
                 prompt_cache,
                 hidden,
+                thinking_budget_criteria=(thinking_budget_criteria or [None])[0],
                 first_bonus=int(first_bonus.reshape(-1).item()),
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -260,6 +339,7 @@ def run_speculative_server_rounds(
             draft_model,
             prompt_cache,
             hidden,
+            thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=first_bonus,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -290,6 +370,7 @@ def run_speculative_rounds(
     sampler: Callable[[mx.array], mx.array],
     draft_block_size: Optional[int] = None,
     sampler_is_greedy: bool = False,
+    thinking_budget_criteria: Optional[Any] = None,
 ) -> Generator[Tuple[Any, mx.array], None, None]:
     B = input_ids.shape[0]
     _validate_speculative_sampling(draft_model, sampler_is_greedy)
@@ -309,6 +390,7 @@ def run_speculative_rounds(
                 hidden,
                 shared_kv_states,
                 prompt_tokens=input_ids,
+                thinking_budget_criteria=thinking_budget_criteria,
                 first_bonus=bonus,
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -336,6 +418,9 @@ def run_speculative_rounds(
                 hidden,
                 shared_kv_states,
                 prompt_tokens=input_ids,
+                thinking_budget_criteria=[
+                    copy(thinking_budget_criteria) for _ in range(B)
+                ],
                 first_bonus=first_bonus,
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -358,6 +443,7 @@ def run_speculative_rounds(
                 prompt_cache,
                 hidden,
                 prompt_tokens=input_ids,
+                thinking_budget_criteria=thinking_budget_criteria,
                 first_bonus=bonus,
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -382,6 +468,9 @@ def run_speculative_rounds(
                 prompt_cache,
                 hidden,
                 prompt_tokens=input_ids,
+                thinking_budget_criteria=[
+                    copy(thinking_budget_criteria) for _ in range(B)
+                ],
                 first_bonus=first_bonus,
                 max_tokens=max_tokens,
                 sampler=sampler,
@@ -398,6 +487,13 @@ def run_speculative_rounds(
         )
 
     hidden = mx.concatenate(last_outputs.hidden_states, axis=-1)
+    eos = getattr(getattr(model, "config", None), "eos_token_id", None)
+    if isinstance(eos, int):
+        eos_set = {eos}
+    elif eos is None:
+        eos_set = None
+    else:
+        eos_set = set(int(x) for x in eos)
     if B == 1:
         mx.eval(first_token)
         bonus = first_token.item()
@@ -407,11 +503,13 @@ def run_speculative_rounds(
             draft_model,
             prompt_cache,
             hidden,
+            thinking_budget_criteria=thinking_budget_criteria,
             first_bonus=bonus,
             max_tokens=max_tokens,
             sampler=sampler,
             draft_block_size=draft_block_size,
             token_dtype=input_ids.dtype,
+            eos_token_ids=eos_set,
             greedy_sampling=sampler_is_greedy,
         )
     else:
@@ -423,10 +521,12 @@ def run_speculative_rounds(
             draft_model,
             prompt_cache,
             hidden,
+            thinking_budget_criteria=[copy(thinking_budget_criteria) for _ in range(B)],
             first_bonus=first_bonus,
             max_tokens=max_tokens,
             sampler=sampler,
             draft_block_size=draft_block_size,
             token_dtype=input_ids.dtype,
+            eos_token_ids=eos_set,
             greedy_sampling=sampler_is_greedy,
         )

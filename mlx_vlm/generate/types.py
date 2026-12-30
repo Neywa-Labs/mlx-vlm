@@ -19,16 +19,16 @@ class ProcessorLike(Protocol):
 
 class GenerateKwargs(TypedDict, total=False):
     max_tokens: int
-    temperature: float
+    temperature: float | None
     repetition_penalty: float | None
     repetition_context_size: int | None
     presence_penalty: float | None
     presence_context_size: int | None
     frequency_penalty: float | None
     frequency_context_size: int | None
-    top_p: float
+    top_p: float | None
     min_p: float
-    top_k: int
+    top_k: int | None
     logit_bias: dict[int, float] | None
     prompt_cache: list[Any] | None
     max_kv_size: int | None
@@ -46,13 +46,15 @@ class GenerateKwargs(TypedDict, total=False):
     input_ids: mx.array
     pixel_values: Any
     mask: Any
+    min_pixels: int | None
+    max_pixels: int | None
     resize_shape: tuple[int, int] | None
     eos_tokens: list[int] | list[str] | None
     stopping_criteria: Any
     thinking_budget: int | None
     thinking_end_token: str
     thinking_start_token: str | None
-    enable_thinking: bool
+    enable_thinking: bool | None
     skip_special_tokens: bool
     vision_cache: Any
     prompt_cache_state: Any

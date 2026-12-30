@@ -11,10 +11,13 @@ if __name__ == "__main__":
         "generate_video",
         "generate_audio",
         "convert",
+        "decide",
         "chat",
         "chat_ui",
         "server",
         "moe_offload",
+        "train",
+        "train_runs",
     }
 
     if len(sys.argv) < 2:

@@ -2,34 +2,12 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
 from ..qwen3_vl import processing_qwen3_vl  # noqa: F401
 from .config import ModelConfig
 from .language import LanguageModel
 from .vision import VisionModel
-
-
-def masked_scatter(
-    final_embedding: mx.array,
-    image_mask_expanded: mx.array,
-    scaled_image_features: mx.array,
-):
-    # Reshape the tensors to 1D
-    final_embedding_shape = final_embedding.shape
-    scaled_image_features_flattened = mx.flatten(scaled_image_features)
-    final_embedding_flattened = mx.flatten(final_embedding)
-    image_mask_expanded_flattened = mx.flatten(image_mask_expanded)
-
-    # Scatter the scaled image features into the special image token positions
-    image_positions = mx.array(np.where(image_mask_expanded_flattened)[0], mx.uint32)
-    final_embedding_flattened[image_positions] = scaled_image_features_flattened
-
-    # Reshape back to the original shape
-    final_embedding = mx.reshape(final_embedding_flattened, final_embedding_shape)
-
-    return final_embedding
 
 
 class Model(nn.Module):
@@ -94,7 +72,8 @@ class Model(nn.Module):
 
         image_mask = image_mask[..., 0]
         visual_pos_masks = image_mask
-        mx.eval(deepstack_visual_embeds)
+        if not self.training:
+            mx.eval(deepstack_visual_embeds)
 
         position_ids, rope_deltas = self.language_model.get_rope_index(
             input_ids, image_grid_thw, video_grid_thw, mask
@@ -165,7 +144,7 @@ class Model(nn.Module):
             if "model" in key:
                 if "model.language_model" in key:
                     key = key.replace("model.language_model", "language_model.model")
-                    if "gate_up_proj" in key:
+                    if key.endswith(".experts.gate_up_proj"):
                         gate_key = key.replace("gate_up_proj", "gate_proj")
                         up_key = key.replace("gate_up_proj", "up_proj")
 
@@ -178,7 +157,7 @@ class Model(nn.Module):
                         )
 
                         continue
-                    if "down_proj" in key:
+                    if key.endswith(".experts.down_proj"):
                         sanitized_weights[key] = value.transpose(0, 2, 1)
                         continue
 

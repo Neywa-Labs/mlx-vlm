@@ -1,5 +1,6 @@
 import argparse
 import codecs
+import inspect
 import json
 import logging
 import sys
@@ -12,7 +13,9 @@ import mlx.nn as nn
 from transformers import PreTrainedTokenizer
 
 from .. import apc as _apc
+from .._generation_stream import on_generation_stream
 from ..kv_quant import from_legacy as kv_quant_from_legacy
+from ..kv_quant import kv_bits_for_model
 from ..models import cache
 from ..prompt_utils import apply_chat_template
 from ..speculative.utils import format_speculative_stats
@@ -24,6 +27,7 @@ from ..utils import (
     prepare_inputs,
     should_add_special_tokens,
 )
+from ..vision_cache import processed_image_key
 from .audio import generate_audio
 from .common import (
     DEFAULT_DIFFUSION_MAX_DENOISING_STEPS,
@@ -40,9 +44,11 @@ from .common import (
     DEFAULT_TOP_P,
     GenerationResult,
     generation_stream,
+    resolve_sampling_defaults,
     wired_limit,
 )
 from .image import DEFAULT_IMAGE_SIZE, DEFAULT_IMAGE_TASK, run_image_generation_cli
+from .three_d import run_3d_generation_cli
 from .video_generation import DEFAULT_VIDEO_STEPS, run_video_generation_cli
 
 logger = logging.getLogger("mlx_vlm.generate")
@@ -93,7 +99,7 @@ DEFAULT_THINKING_END_TOKEN = "</think>"
 
 def parse_arguments():
     parser = argparse.ArgumentParser(
-        description="Generate text, an image, a video, or audio with a supported model."
+        description="Generate text, images, video, audio, or 3D with a supported model."
     )
     parser.add_argument(
         "--model",
@@ -104,18 +110,18 @@ def parse_arguments():
     parser.add_argument(
         "--output-modality",
         type=str,
-        choices=("text", "image", "video", "audio"),
+        choices=("text", "image", "video", "audio", "3d"),
         default="text",
         help=(
             "Generate text with a VLM, an image with a supported image model, "
-            "a video with a supported video model, or speech with an omni model."
+            "a video, speech with an omni model, or 3D Gaussian splats from an image."
         ),
     )
     parser.add_argument(
         "--output",
         type=str,
         default=None,
-        help="Output path for image, video, or audio generation (.wav for audio).",
+        help="Output path for image, video, audio (.wav), or 3D (.ply) generation.",
     )
     parser.add_argument(
         "--ref-audio",
@@ -145,7 +151,7 @@ def parse_arguments():
         type=int,
         default=None,
         help=(
-            "Number of inference steps. Uses the model default for images "
+            "Number of inference steps. Uses the model default for images and 3D "
             f"and {DEFAULT_VIDEO_STEPS} for videos when omitted."
         ),
     )
@@ -193,15 +199,15 @@ def parse_arguments():
         "--guidance",
         type=float,
         default=None,
-        help="Classifier-free guidance for image generation/editing.",
+        help="Classifier-free guidance for image generation/editing or 3D generation.",
     )
     parser.add_argument(
         "--prompt-expansion-model",
         type=str,
         default=None,
         help=(
-            "Text model path or Hugging Face repo used to expand plain image "
-            "prompts into Ideogram 4 JSON captions."
+            "Prompt expansion model path or Hugging Face repo. Overrides the "
+            "Flux3 or MiniMax-H3-Image upsampler, or enables Ideogram 4 JSON caption expansion."
         ),
     )
     parser.add_argument(
@@ -388,21 +394,25 @@ def parse_arguments():
     parser.add_argument(
         "--temperature",
         type=float,
-        default=DEFAULT_TEMPERATURE,
-        help="Temperature for sampling. Zero is greedy; positive values below 0.01 are clamped to 0.01.",
+        default=None,
+        help="Temperature for sampling. Defaults to the checkpoint setting, "
+        f"or {DEFAULT_TEMPERATURE} if unset. Zero is greedy; positive values below "
+        "0.01 are clamped to 0.01.",
     )
     parser.add_argument(
         "--top-p",
         type=float,
-        default=DEFAULT_TOP_P,
+        default=None,
         help="Nucleus sampling: keep the smallest set of tokens whose "
-        "probabilities sum to this. 1.0 disables it.",
+        "probabilities sum to this. 1.0 disables it. Defaults to the checkpoint "
+        f"setting, or {DEFAULT_TOP_P} if unset.",
     )
     parser.add_argument(
         "--top-k",
         type=int,
-        default=DEFAULT_TOP_K,
-        help="Keep only the k most probable tokens. 0 disables it.",
+        default=None,
+        help="Keep only the k most probable tokens. 0 disables it. Defaults "
+        f"to the checkpoint setting, or {DEFAULT_TOP_K} if unset.",
     )
     parser.add_argument(
         "--min-p",
@@ -584,7 +594,8 @@ def parse_arguments():
         "--draft-model",
         type=str,
         default=None,
-        help="Speculative drafter path or HF id (e.g. z-lab/Qwen3.5-4B-DFlash).",
+        help="Speculative drafter path or HF id. Qwen3.5/3.6/3.8 and Nemotron checkpoints "
+        "with bundled MTP weights can use the same path as --model.",
     )
     parser.add_argument(
         "--draft-kind",
@@ -593,7 +604,7 @@ def parse_arguments():
         choices=["dflash", "eagle3", "mtp"],
         help="Drafter family. Supported: 'dflash' (Qwen3.5 DFlash), "
         "'eagle3' (Speculators/SGLang EAGLE-3), "
-        "'mtp' (Gemma 4 Multi-Token Prediction / Assistant model). "
+        "'mtp' (native Multi-Token Prediction / Assistant model). "
         "Default: auto-detected from the drafter's HF model_type.",
     )
     parser.add_argument(
@@ -604,10 +615,12 @@ def parse_arguments():
     )
     parser.add_argument(
         "--enable-thinking",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
+        default=None,
         help=(
-            "Enable thinking in the chat template. Templates that use "
-            "thinking_mode receive thinking_mode='enabled'."
+            "Enable or disable thinking in the chat template. When omitted, "
+            "use the model's template default. Templates that use thinking_mode "
+            "receive 'enabled' or 'disabled'."
         ),
     )
     parser.add_argument(
@@ -617,6 +630,17 @@ def parse_arguments():
         help=(
             "Set the chat-template thinking mode when supported. "
             "Choices: enabled, disabled, adaptive."
+        ),
+    )
+    parser.add_argument(
+        "--reasoning-effort",
+        type=str.lower,
+        default=None,
+        help=(
+            "Reasoning effort forwarded to the chat template (for example "
+            "low, medium, high). Templates that use reasoning_strength "
+            "receive the same value, matching the server's reasoning_effort "
+            "handling. When omitted, the template default is left untouched."
         ),
     )
     parser.add_argument(
@@ -714,6 +738,11 @@ def _prime_cached_prefix_rope_state(
     it when continuing from a non-empty KV cache. If APC trims the prompt to
     only the uncached suffix, the suffix alone is not enough to recompute the
     original prompt's RoPE delta, so derive it from the full prompt first.
+
+    Models that scale video temporal positions by real time (Qwen2.5-VL) take
+    ``second_per_grid_ts``; forward it when the signature accepts it so the
+    primed positions match the prefill that would have run on the full prompt.
+    Other mRoPE models keep their existing positional signature.
     """
     lm = getattr(model, "language_model", None)
     get_rope_index = getattr(lm, "get_rope_index", None)
@@ -722,11 +751,19 @@ def _prime_cached_prefix_rope_state(
     if not (hasattr(lm, "_rope_deltas") or hasattr(lm, "_position_ids")):
         return True
     try:
+        rope_kwargs: Dict[str, Any] = {}
+        seconds = kwargs.get("second_per_grid_ts")
+        if (
+            seconds is not None
+            and "second_per_grid_ts" in inspect.signature(get_rope_index).parameters
+        ):
+            rope_kwargs["second_per_grid_ts"] = seconds
         position_ids, rope_deltas = get_rope_index(
             full_input_ids,
             kwargs.get("image_grid_thw", None),
             kwargs.get("video_grid_thw", None),
             mask,
+            **rope_kwargs,
         )
     except Exception as e:
         logger.warning(
@@ -792,6 +829,7 @@ def _prefix_cache_trim_amount(kv_cache: List[Any], prefix_len: int) -> Optional[
 from .ar import generate_step
 
 
+@on_generation_stream
 def stream_generate(
     model: nn.Module,
     processor: ProcessorLike | PreTrainedTokenizer,
@@ -835,7 +873,8 @@ def stream_generate(
     thinking_start_token = kwargs.pop(
         "thinking_start_token", DEFAULT_THINKING_START_TOKEN
     )
-    enable_thinking = kwargs.pop("enable_thinking", False)
+    # With no override, track thinking only when a delimiter actually opens it.
+    enable_thinking = kwargs.pop("enable_thinking", None) is not False
 
     # Skip special tokens
     skip_special_tokens = kwargs.pop("skip_special_tokens", False)
@@ -858,6 +897,14 @@ def stream_generate(
     )
 
     if is_diffusion_model(model, kwargs):
+        kwargs["temperature"], kwargs["top_p"], kwargs["top_k"] = (
+            resolve_sampling_defaults(
+                model.config,
+                temperature=kwargs.get("temperature"),
+                top_p=kwargs.get("top_p"),
+                top_k=kwargs.get("top_k"),
+            )
+        )
         yield from stream_diffusion_generate_from_kwargs(
             model,
             processor,
@@ -872,21 +919,32 @@ def stream_generate(
         )
         return
 
-    # Vision feature caching: reuse cached image features across turns
-    if vision_cache is not None and image is not None and pixel_values is not None:
-        cached = vision_cache.get(image)
-        if cached is not None:
-            kwargs["cached_image_features"] = cached
-        elif hasattr(model, "encode_images"):
-            features = model.encode_images(pixel_values, **kwargs)
-            mx.eval(*features)
-            vision_cache.put(image, features)
-            kwargs["cached_image_features"] = features
-        elif hasattr(model, "encode_image"):
-            features = model.encode_image(pixel_values)
-            mx.eval(features)
-            vision_cache.put(image, features)
-            kwargs["cached_image_features"] = features
+    vision_time = 0.0
+    if pixel_values is not None:
+        vision_start = time.perf_counter()
+        # Vision feature caching: reuse cached image features across turns
+        if vision_cache is not None and image is not None:
+            image_key = processed_image_key(pixel_values, **kwargs)
+            cached = vision_cache.get(image_key)
+            if cached is not None:
+                kwargs["cached_image_features"] = cached
+            elif hasattr(model, "encode_images"):
+                features = model.encode_images(pixel_values, **kwargs)
+                mx.eval(*features)
+                vision_cache.put(image_key, features)
+                kwargs["cached_image_features"] = features
+            elif hasattr(model, "encode_image"):
+                features = model.encode_image(pixel_values)
+                mx.eval(features)
+                vision_cache.put(image_key, features)
+                kwargs["cached_image_features"] = features
+
+        # A model may fit the prompt to its encoded images: the density router of
+        # Granite Docling chooses how many image tokens a page gets.
+        resolve_inputs = getattr(model, "resolve_generation_inputs", None)
+        if callable(resolve_inputs):
+            input_ids, mask = resolve_inputs(input_ids, pixel_values, mask, kwargs)
+        vision_time = time.perf_counter() - vision_start
 
     # Prompt cache reuse: skip common prefix from previous turn
     reused_prefix_len = 0
@@ -924,6 +982,10 @@ def stream_generate(
         else:
             apc_coordinator.prepare_prefill(len(full_input_ids_list))
 
+    video_timing = ()
+    if apc_manager is not None or prompt_cache_state is not None:
+        video_timing = _apc.video_timing_key(kwargs)
+
     if apc_manager is not None:
         image_hash = _apc.hash_image_payload(pixel_values=pixel_values, image_ref=image)
         audio_features = kwargs.get("input_features")
@@ -934,6 +996,7 @@ def stream_generate(
             media={
                 "audio": audio_features if audio_features is not None else audio,
                 "video": video_features if video_features is not None else video,
+                "second_per_grid_ts": video_timing,
                 "embeddings": custom_inputs_embeds,
                 "masks": custom_mask,
             },
@@ -942,7 +1005,9 @@ def stream_generate(
         )
 
     if prompt_cache_state is not None and prompt_cache_state.cache is not None:
-        prefix_len = prompt_cache_state.find_prefix_length(full_input_ids_list)
+        prefix_len = prompt_cache_state.find_prefix_length(
+            full_input_ids_list, video_timing=video_timing
+        )
         kv_cache = prompt_cache_state.cache
         # None => a cache can't be trimmed back to the shared prefix (wrapped
         # rotating window); reusing it would corrupt state, so cold-prefill instead.
@@ -988,7 +1053,7 @@ def stream_generate(
                 kwargs.pop("cached_image_features", None)
                 apc_blocks_in_use = matched_blocks
                 _quant_policy = kv_quant_from_legacy(
-                    kwargs.get("kv_bits"),
+                    kv_bits_for_model(model, kwargs.get("kv_bits")),
                     kwargs.get("kv_quant_scheme"),
                     kwargs.get("kv_group_size", 64),
                     kwargs.get("kv_key_bits"),
@@ -1011,9 +1076,16 @@ def stream_generate(
         thinking_start_token_id = tokenizer.encode(
             thinking_start_token, add_special_tokens=False
         )[-1]
-        prompt_preopens_thinking = (
-            thinking_start_token_id in input_ids.flatten().tolist()
-        )
+        thinking_end_token_id = tokenizer.encode(
+            thinking_end_token, add_special_tokens=False
+        )[-1]
+        prompt_preopens_thinking = False
+        for token_id in reversed(full_input_ids_list):
+            if token_id == thinking_start_token_id:
+                prompt_preopens_thinking = True
+                break
+            if token_id == thinking_end_token_id:
+                break
         tokenizer.thinking_budget_criteria = ThinkingBudgetCriteria(
             tokenizer=tokenizer,
             thinking_budget=thinking_budget,
@@ -1046,7 +1118,7 @@ def stream_generate(
             exact_checkpoint_lengths = [
                 n - reused_prefix_len
                 for n in apc_coordinator.checkpoint_lengths(
-                    full_input_ids_list, multimodal_token_ids
+                    full_input_ids_list, multimodal_token_ids, extra_hash=apc_extra_hash
                 )
                 if n > reused_prefix_len
             ]
@@ -1071,8 +1143,8 @@ def stream_generate(
             verbose=verbose,
             **kwargs,
         )
-        tic = time.perf_counter()
 
+        tic = time.perf_counter() - vision_time
         generated_tokens = []
         finish_reason: Optional[str] = None
         for n, (token, logprobs) in enumerate(gen):
@@ -1084,7 +1156,7 @@ def stream_generate(
             generated_tokens.append(token)
 
             # Check thinking budget and force token if needed
-            if thinking_criteria is not None:
+            if thinking_criteria is not None and kwargs.get("draft_model") is None:
                 thinking_criteria(token)
 
             # Stop generation if the token is in the eos_token_ids
@@ -1155,7 +1227,7 @@ def stream_generate(
             all_ids = full_input_ids_list + [
                 t.item() if hasattr(t, "item") else t for t in generated_tokens
             ]
-            prompt_cache_state.update(all_ids, tracked_cache)
+            prompt_cache_state.update(all_ids, tracked_cache, video_timing=video_timing)
 
         # APC: harvest new blocks from the post-generation KV state.
         if apc_coordinator is not None and not apc_coordinator.is_checkpoint:
@@ -1196,7 +1268,9 @@ def generate(
        model (nn.Module): The language model.
        tokenizer (PreTrainedTokenizer): The tokenizer.
        prompt (str): The string prompt.
-       temperature (float): The temperature for sampling (default 0).
+       temperature (float, optional): Sampling temperature. Unset temperature,
+           top_p, and top_k use the checkpoint defaults, then 0.0, 1.0, and 0.
+           An explicit temperature overrides the checkpoint's do_sample flag.
        max_tokens (int): The maximum number of tokens (default 100).
        verbose (bool): If ``True``, print tokens and timing information
            (default ``False``).
@@ -1317,6 +1391,9 @@ def main():
     if output_modality == "video":
         run_video_generation_cli(args)
         return
+    if output_modality == "3d":
+        run_3d_generation_cli(args)
+        return
     if output_modality == "audio":
         if getattr(args, "output", None) is None:
             raise ValueError(
@@ -1365,6 +1442,12 @@ def main():
         max_kv_size=args.max_kv_size,
     )
     config = model.config
+    args.temperature, args.top_p, args.top_k = resolve_sampling_defaults(
+        config,
+        temperature=args.temperature,
+        top_p=args.top_p,
+        top_k=args.top_k,
+    )
 
     draft_model = None
     if args.draft_model is not None:
@@ -1372,7 +1455,9 @@ def main():
 
         print(f"Loading drafter ({args.draft_kind or 'auto'}): {args.draft_model}")
         draft_model, resolved_kind = load_drafter(
-            args.draft_model, kind=args.draft_kind
+            args.draft_model,
+            kind=args.draft_kind,
+            trust_remote_code=args.trust_remote_code,
         )
         if args.draft_kind is None:
             print(f"  → auto-detected --draft-kind={resolved_kind!r}.")
@@ -1468,11 +1553,17 @@ def main():
     num_images = len(args.image) if args.image is not None else 0
     num_audios = len(args.audio) if args.audio is not None else 0
 
-    chat_template_kwargs = {"enable_thinking": args.enable_thinking}
+    chat_template_kwargs = {}
+    if args.enable_thinking is not None:
+        chat_template_kwargs["enable_thinking"] = args.enable_thinking
     if output_modality == "audio":
         chat_template_kwargs["use_tts_template"] = True
     if args.thinking_mode is not None:
         chat_template_kwargs["thinking_mode"] = args.thinking_mode
+    if args.reasoning_effort is not None:
+        chat_template_kwargs["reasoning_effort"] = args.reasoning_effort
+        # Muse Glimmer's chat template reads the reasoning_strength alias.
+        chat_template_kwargs["reasoning_strength"] = args.reasoning_effort
     if args.video:
         chat_template_kwargs["video"] = args.video
         chat_template_kwargs["fps"] = args.fps
@@ -1513,7 +1604,8 @@ def main():
         kwargs.update(args.gen_kwargs)
 
     # Add thinking kwargs
-    kwargs["enable_thinking"] = args.enable_thinking
+    if args.enable_thinking is not None:
+        kwargs["enable_thinking"] = args.enable_thinking
     if args.thinking_budget is not None:
         kwargs["thinking_budget"] = args.thinking_budget
         kwargs["thinking_end_token"] = args.thinking_end_token

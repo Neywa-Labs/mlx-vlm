@@ -3,20 +3,16 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
+from ..switch_layers import (
+    move_expert_projection,
+    split_expert_projection,
+    stack_expert_projection,
+)
 from .audio import AudioEncoder
 from .config import ModelConfig
 from .language import LanguageModel, RMSNormNoScale
 from .vision import VisionModel
-
-
-def masked_scatter(input_tensor, mask, source):
-    mask_flat = mask.flatten().astype(mx.int32)
-    indices = mx.cumsum(mask_flat) - 1
-    aligned = source.flatten()[indices % source.size]
-    return mx.where(mask_flat, aligned, input_tensor.flatten()).reshape(
-        input_tensor.shape
-    )
 
 
 class MultimodalEmbedder(nn.Module):
@@ -41,6 +37,11 @@ class Model(nn.Module):
         self.config = config
 
         # Text
+        if not getattr(config, "tie_word_embeddings", True) or not getattr(
+            config.text_config, "tie_word_embeddings", True
+        ):
+            config.tie_word_embeddings = False
+            config.text_config.tie_word_embeddings = False
         self.language_model = LanguageModel(config.text_config)
         self.vocab_size = config.text_config.vocab_size
 
@@ -120,10 +121,9 @@ class Model(nn.Module):
                     mx.eval(features)
                     vision_cache.put(cache_key, features)
 
-            mask_expanded = mx.broadcast_to(
-                mx.expand_dims(input_ids == token_id, -1), inputs_embeds.shape
+            return masked_scatter_mlx(
+                inputs_embeds, input_ids == token_id, features, cycle_features=True
             )
-            return masked_scatter(inputs_embeds, mask_expanded, features)
 
         def _encode_vision(pixels, position_ids=None):
             return self.embed_vision(self.vision_tower(pixels, position_ids))
@@ -223,6 +223,31 @@ class Model(nn.Module):
         return logits
 
     def sanitize(self, weights):
+        weights = dict(weights)
+        prefixes = {
+            k.split(".experts.")[0] + ".experts"
+            for k in weights
+            if ".experts.gate_up_proj" in k
+            or ".experts.down_proj" in k
+            or ".experts.0." in k
+        }
+        for prefix in prefixes:
+            for name in ("gate_proj", "up_proj", "down_proj"):
+                stack_expert_projection(
+                    weights,
+                    prefix,
+                    name,
+                    f"{prefix}.switch_glu.{name}",
+                    self.config.text_config.num_experts,
+                )
+            split_expert_projection(
+                weights,
+                f"{prefix}.gate_up_proj",
+                [f"{prefix}.switch_glu.gate_proj", f"{prefix}.switch_glu.up_proj"],
+            )
+            move_expert_projection(
+                weights, f"{prefix}.down_proj", f"{prefix}.switch_glu.down_proj"
+            )
         use_clipped = getattr(self.config.vision_config, "use_clipped_linears", False)
         sanitized = {}
         for k, v in weights.items():
@@ -244,7 +269,14 @@ class Model(nn.Module):
             else:
                 new_key = k
 
-            if new_key.startswith("language_model.") and not new_key.startswith(
+            if new_key.startswith("lm_head.") or new_key.startswith(
+                "language_model.lm_head."
+            ):
+                if self.language_model.tie_word_embeddings:
+                    continue
+                if new_key.startswith("lm_head."):
+                    new_key = "language_model." + new_key
+            elif new_key.startswith("language_model.") and not new_key.startswith(
                 "language_model.model."
             ):
                 rest = new_key[len("language_model.") :]
@@ -271,30 +303,6 @@ class Model(nn.Module):
             if "depthwise_conv1d.weight" in new_key and v.ndim == 3:
                 if v.shape[-1] != 1:
                     v = v.transpose(0, 2, 1)
-
-            # MoE: experts.down_proj -> experts.switch_glu.down_proj.weight
-            # experts.gate_up_proj -> split into switch_glu.gate_proj + switch_glu.up_proj
-            if new_key.endswith(".experts.down_proj"):
-                new_key = new_key.replace(
-                    ".experts.down_proj", ".experts.switch_glu.down_proj.weight"
-                )
-            if new_key.endswith(".experts.gate_up_proj"):
-                gate_key = new_key.replace(
-                    ".experts.gate_up_proj",
-                    ".experts.switch_glu.gate_proj.weight",
-                )
-                up_key = new_key.replace(
-                    ".experts.gate_up_proj",
-                    ".experts.switch_glu.up_proj.weight",
-                )
-
-                v = v.swapaxes(-1, -2)
-                mid_dim = v.shape[-1] // 2
-                gate_value = v[..., :mid_dim].swapaxes(-1, -2)
-                up_value = v[..., mid_dim:].swapaxes(-1, -2)
-                sanitized[gate_key] = gate_value
-                sanitized[up_key] = up_value
-                continue
 
             sanitized[new_key] = v
         return sanitized

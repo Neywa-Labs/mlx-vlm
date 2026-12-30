@@ -10,26 +10,46 @@ from unittest.mock import MagicMock, Mock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
+import mlx.optimizers as optim
+import numpy as np
 import pytest
+from mlx.utils import tree_flatten
 
 from mlx_vlm.tests.test_models import tiny_config
-from mlx_vlm.trainer.datasets import VisionDataset
-from mlx_vlm.trainer.lora import LoRaLayer
-from mlx_vlm.trainer.lora_layers import LoRALinear
-from mlx_vlm.trainer.sft_trainer import (
+from mlx_vlm.trainer.datasets.next_token import VisionDataset
+from mlx_vlm.trainer.peft import DoRAEmbedding
+from mlx_vlm.trainer.peft.lora import LoRaLayer
+from mlx_vlm.trainer.peft.lora_layers import LoRALinear
+from mlx_vlm.trainer.peft.utils import (
+    apply_lora_layers,
+    find_all_linear_names,
+    freeze_model,
+    get_peft_model,
+)
+from mlx_vlm.trainer.vlm.cross_entropy.trainer import (
     TrainingArgs,
     iterate_batches,
     train,
     vision_language_loss_fn,
 )
-from mlx_vlm.trainer.utils import (
-    apply_lora_layers,
-    find_all_linear_names,
-    get_peft_model,
-)
 from mlx_vlm.utils import load
 
 # Training workflows, adapter loading and numerical gradient contracts.
+
+
+@pytest.mark.parametrize("quantized", [False, True])
+def test_dora_embedding_rejects_only_quantized_weights(quantized):
+    embedding = nn.Embedding(8, 64)
+    if quantized:
+        embedding = nn.QuantizedEmbedding.from_embedding(
+            embedding, group_size=64, bits=4
+        )
+        with pytest.raises(ValueError, match="does not yet support quantization"):
+            DoRAEmbedding.from_base(embedding, r=2)
+    else:
+        adapter = DoRAEmbedding.from_base(embedding, r=2)
+        ids = mx.array([1, 2])
+        assert mx.allclose(adapter(ids), embedding(ids), atol=1e-5).item()
 
 
 @pytest.fixture
@@ -40,7 +60,9 @@ def dataset_setup(monkeypatch):
         "messages": [{"role": "user", "content": "Hello"}],
     }
     template, prepare = Mock(return_value=""), Mock()
-    monkeypatch.setattr("mlx_vlm.trainer.datasets.apply_chat_template", template)
+    monkeypatch.setattr(
+        "mlx_vlm.trainer.datasets.next_token.apply_chat_template", template
+    )
     monkeypatch.setattr("mlx_vlm.utils.prepare_inputs", prepare)
     config, processor = {
         "model_type": "test_model",
@@ -183,9 +205,12 @@ def test_training_updates_and_saves(monkeypatch, missing_adapter):
         labels=mx.array([[0, 1, 2]] * 4),
     )
     save, optimizer = Mock(), MagicMock(learning_rate=1e-4)
-    monkeypatch.setattr("mlx_vlm.trainer.sft_trainer.mx.save_safetensors", save)
     monkeypatch.setattr(
-        "mlx_vlm.trainer.sft_trainer.iterate_batches", Mock(return_value=iter([batch]))
+        "mlx_vlm.trainer.vlm.cross_entropy.trainer.mx.save_safetensors", save
+    )
+    monkeypatch.setattr(
+        "mlx_vlm.trainer.vlm.cross_entropy.trainer.iterate_batches",
+        Mock(return_value=iter([batch])),
     )
     options = dict(steps_per_save=1, adapter_file=None) if missing_adapter else {}
     result = train(
@@ -206,6 +231,86 @@ def test_training_updates_and_saves(monkeypatch, missing_adapter):
         ]
 
 
+@pytest.mark.parametrize(
+    "clip,after_first_update,final_weights",
+    [
+        (1.0, [-0.6, -0.8], [-0.6, 0.2]),
+        (3.0, [-1.8, -2.4], [-1.8, -0.4]),
+        (None, [-3.0, -4.0], [-3.0, -2.0]),
+    ],
+)
+def test_legacy_sft_clips_averaged_gradient_and_saves_final_update(
+    tmp_path, monkeypatch, clip, after_first_update, final_weights
+):
+    from mlx_vlm.trainer import train
+
+    # The full window averages to [3, 4] (norm 5). The last microbatch has norm 2.
+    scales = mx.array([[10.0, 2.0], [-4.0, 6.0], [0.0, -2.0]])
+    rows = [{"input_ids": mx.array([i, 0])} for i in range(3)]
+    monkeypatch.setattr(np.random, "permutation", np.arange)
+    validation_weights = []
+
+    def loss(model, batch, train_on_completions, assistant_id, mtp_loss_weight):
+        assert train_on_completions and assistant_id == 42 and mtp_loss_weight == 0.25
+        if not model.training:
+            validation_weights.append(model.weight.tolist()[0])
+        return (model.weight * scales[batch["input_ids"][:, 0]]).sum(), {}
+
+    model = nn.Linear(2, 1, bias=False)
+    model.weight = mx.zeros((1, 2))
+    path = tmp_path / "custom.safetensors"
+    args = TrainingArgs(
+        batch_size=1,
+        iters=3,
+        gradient_accumulation_steps=2,
+        grad_clip=clip,
+        grad_checkpoint=True,
+        steps_per_eval=2,
+        steps_per_save=3,
+        adapter_file=str(path),
+        mtp_loss_weight=0.25,
+    )
+    assert (
+        train(model, optim.SGD(learning_rate=1.0), rows, rows[:1], args, loss, True, 42)
+        is None
+    )
+    np.testing.assert_allclose(
+        validation_weights, [[0, 0], [0, 0], after_first_update], atol=1e-6
+    )
+    np.testing.assert_allclose(model.weight.tolist()[0], final_weights, atol=1e-6)
+    for checkpoint in (path, tmp_path / "0000003_adapters.safetensors"):
+        np.testing.assert_allclose(
+            mx.load(str(checkpoint))["weight"].tolist()[0], final_weights, atol=1e-6
+        )
+
+
+def test_legacy_shards_share_shuffle_after_filtering_truncated_images(monkeypatch):
+    class Rows(list):
+        config = {"image_token_id": 99}
+
+    rows = Rows(
+        {"input_ids": mx.array(ids)}
+        for ids in ([0, 0, 99], [1, 1], [2, 2], [3, 3], [4, 4])
+    )
+    shards = []
+    for rank in (0, 1):
+        world = NS(rank=lambda: rank, size=lambda: 2)
+        monkeypatch.setattr(mx.distributed, "init", lambda: world)
+
+        def all_sum(dropped, *, stream):
+            assert stream == mx.cpu
+            assert dropped.tolist() == ([1, 0, 0, 0, 0] if rank == 0 else [0] * 5)
+            return mx.array([1, 0, 0, 0, 0])
+
+        monkeypatch.setattr(mx.distributed, "all_sum", all_sum)
+        batches = iterate_batches(rows, batch_size=2, max_seq_length=2, train=True)
+        shards.append([next(batches)["input_ids"][0, 0].item() for _ in range(6)])
+
+    rng = np.random.default_rng(0)
+    expected = [int(i) for _ in range(3) for i in rng.permutation(2)]
+    assert list(zip(*shards)) == [(2 * i + 1, 2 * i + 2) for i in expected]
+
+
 def test_completion_mask_is_used_without_passing_to_model():
     class CaptureModel:
         model_type = "test_model"
@@ -222,7 +327,7 @@ def test_completion_mask_is_used_without_passing_to_model():
         pixel_values=None,
     )
     vision_language_loss_fn(model, batch, train_on_completions=True, assistant_id=999)
-    assert model.mask.tolist() == [[1, 1, 1]]
+    assert model.mask is None  # 2D padding mask must not replace causal masking
     assert "completion_mask" not in model.kwargs
 
 
@@ -243,8 +348,8 @@ def adapter_model(**layers):
 
 def test_get_peft_model(monkeypatch):
     freeze, report = Mock(), Mock()
-    monkeypatch.setattr("mlx_vlm.trainer.utils.freeze_model", freeze)
-    monkeypatch.setattr("mlx_vlm.trainer.utils.print_trainable_parameters", report)
+    monkeypatch.setattr("mlx_vlm.trainer.peft.utils.freeze_model", freeze)
+    monkeypatch.setattr("mlx_vlm.trainer.peft.utils.print_trainable_parameters", report)
     model = adapter_model(
         layer1=nn.Linear(256, 512), layer2=nn.QuantizedLinear(256, 512, 8)
     )
@@ -263,6 +368,16 @@ def test_get_peft_model(monkeypatch):
         "language_model.layer1",
         "language_model.layer2",
     }
+
+
+@pytest.mark.parametrize("encoder", ["visual", "vision", "vision_encoder"])
+def test_freeze_model_freezes_encoder(encoder):
+    # e.g. PaddleOCR-VL keeps its vision tower in `visual`
+    model = nn.Module()
+    model.language_model = nn.Linear(4, 4)
+    setattr(model, encoder, nn.Linear(4, 4))
+    freeze_model(model)
+    assert tree_flatten(model.trainable_parameters()) == []
 
 
 def test_find_all_linear_names():
@@ -304,7 +419,7 @@ def test_apply_lora_layers(tmp_path, monkeypatch, legacy):
     if legacy:
         model.language_model.named_modules.return_value = []
         peft = Mock(return_value=model)
-        monkeypatch.setattr("mlx_vlm.trainer.utils.get_peft_model", peft)
+        monkeypatch.setattr("mlx_vlm.trainer.peft.utils.get_peft_model", peft)
     assert apply_lora_layers(model, str(tmp_path)) is model
     model.load_weights.assert_called_once_with(str(weights), strict=False)
     if legacy:
@@ -334,6 +449,48 @@ def test_chunked_update_allows_value_and_grad():
     mx.eval(value, grad)
     assert mx.isfinite(value).item() and mx.all(mx.isfinite(grad)).item()
     assert grad.shape == q.shape
+
+
+def test_chunked_update_matches_sequential_values_and_grads():
+    from mlx_vlm.models.qwen3_5.gated_delta import gated_delta_chunked, gated_delta_ops
+
+    # T=13 with C=4 spans several chunks and pads the last; 2 key / 4 value heads.
+    B, T, Hk, Hv, D = 1, 13, 2, 4, 8
+    names = ("q", "k", "v", "g", "beta", "state")
+    with mx.stream(mx.cpu):
+        mx.random.seed(0)
+        k = mx.random.normal((B, T, Hk, D))
+        inputs = (
+            mx.random.normal((B, T, Hk, D)) * D**-0.5,
+            k / mx.linalg.norm(k, axis=-1, keepdims=True),
+            mx.random.normal((B, T, Hv, D)),
+            mx.random.uniform(0.5, 1.0, (B, T, Hv)),
+            mx.random.uniform(0.0, 1.0, (B, T, Hv)),
+            mx.random.normal((B, Hv, D, D)) * 0.1,
+        )
+        y_weight = mx.random.normal((B, T, Hv, D))
+        state_weight = mx.random.normal((B, Hv, D, D))
+
+        def run(fn):
+            def loss(*args):
+                y, state = fn(*args)
+                return (y * y_weight).sum() + (state * state_weight).sum()
+
+            grad_fn = mx.value_and_grad(loss, argnums=tuple(range(len(names))))
+            outputs, (value, grads) = fn(*inputs), grad_fn(*inputs)
+            mx.eval(outputs, value, grads)
+            return outputs, value, grads
+
+        expected = run(gated_delta_ops)
+        actual = run(lambda *args: gated_delta_chunked(*args, C=4))
+
+    pairs = [("y", actual[0][0], expected[0][0])]
+    pairs += [("state_out", actual[0][1], expected[0][1])]
+    pairs += [("loss", actual[1], expected[1])]
+    pairs += [(f"d{n}", a, e) for n, a, e in zip(names, actual[2], expected[2])]
+    for name, a, e in pairs:
+        assert a.shape == e.shape, name
+        assert mx.allclose(a, e, rtol=1e-4, atol=1e-4).item(), name
 
 
 @pytest.mark.parametrize(
@@ -446,3 +603,44 @@ def test_load_delegates_adapter_loading_to_trainer_entrypoint():
     adapted_model.eval.assert_called_once()
     assert result_model is adapted_model
     assert result_processor is processor
+
+
+def test_trainer_public_exports():
+    from mlx_vlm import trainer
+    from mlx_vlm.trainer import vlm
+    from mlx_vlm.trainer.datasets.preference import PreferenceVisionDataset
+    from mlx_vlm.trainer.vlm.orpo.trainer import ORPOTrainingArgs, train_orpo
+
+    assert trainer.VisionDataset is vlm.VisionDataset is VisionDataset
+    assert (
+        trainer.PreferenceVisionDataset
+        is vlm.PreferenceVisionDataset
+        is PreferenceVisionDataset
+    )
+    assert trainer.TrainingArgs is vlm.TrainingArgs is TrainingArgs
+    from mlx_vlm.trainer.vlm.orpo.config import (
+        ORPOTrainingArgs as NotebookORPOTrainingArgs,
+    )
+
+    assert trainer.ORPOTrainingArgs is vlm.ORPOTrainingArgs is NotebookORPOTrainingArgs
+    assert vlm.LegacyORPOTrainingArgs is ORPOTrainingArgs
+    assert trainer.train is vlm.train is train
+    assert trainer.train_orpo is vlm.train_orpo is train_orpo
+    assert trainer.get_peft_model is get_peft_model
+
+
+def test_legacy_get_learning_rate_handles_warmup_equal_iters():
+    from mlx_vlm.trainer.common.utils import get_learning_rate as common_lr
+    from mlx_vlm.trainer.core import get_learning_rate as legacy_lr
+
+    assert legacy_lr(10, 10, 10, 1e-3, 1e-5) == common_lr(10, 10, 10, 1e-3, 1e-5)
+    assert legacy_lr(10, 3, 5, 1e-3, 1e-5) == common_lr(10, 3, 5, 1e-3, 1e-5)
+
+
+def test_legacy_get_learning_rate_validates_inputs():
+    from mlx_vlm.trainer.core import get_learning_rate as legacy_lr
+
+    with pytest.raises(ValueError, match="iters must be at least 1"):
+        legacy_lr(0, 0, 0, 1e-3, 1e-5)
+    with pytest.raises(ValueError, match="warmup_steps must be between 0 and iters"):
+        legacy_lr(10, 0, 11, 1e-3, 1e-5)

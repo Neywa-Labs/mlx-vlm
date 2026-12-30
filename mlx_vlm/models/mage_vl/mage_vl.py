@@ -9,23 +9,10 @@ from typing import List, Optional, Tuple
 import mlx.core as mx
 import mlx.nn as nn
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter_mlx
 from .config import ModelConfig, VisionConfig
 from .language import LanguageModel
 from .vision import VisionModel
-
-
-def masked_scatter(
-    final_embedding: mx.array,
-    image_mask_expanded: mx.array,
-    scaled_image_features: mx.array,
-) -> mx.array:
-    shape = final_embedding.shape
-    flat_embedding = mx.flatten(final_embedding)
-    flat_embedding[mx.flatten(image_mask_expanded).astype(mx.bool_)] = mx.flatten(
-        scaled_image_features
-    )
-    return mx.reshape(flat_embedding, shape)
 
 
 class Model(nn.Module):
@@ -70,11 +57,12 @@ class Model(nn.Module):
         image_token_id = self.config.image_token_id
         video_token_id = self.config.video_token_id
         is_image = (input_ids == image_token_id) | (input_ids == video_token_id)
-        mask_expanded = mx.expand_dims(is_image, -1)
-        mask_expanded = mx.repeat(mask_expanded, inputs_embeds.shape[-1], axis=-1)
 
-        merged = masked_scatter(
-            inputs_embeds, mask_expanded, hidden_states.astype(inputs_embeds.dtype)
+        merged = masked_scatter_mlx(
+            inputs_embeds,
+            is_image,
+            hidden_states.astype(inputs_embeds.dtype),
+            allow_truncation=True,
         )
         # The generate dispatch consumes `.inputs_embeds` — a bare array is our internal shape,
         # InputEmbeddingsFeatures is the mlx-vlm interface.
@@ -107,6 +95,7 @@ class Model(nn.Module):
         model.language_model.*          -> language_model.model.*
         lm_head.*                       -> language_model.lm_head.*
         model.visual.*                  -> vision_tower.*
+        visual.*                        -> vision_tower.* (Mage-VL-Cowork)
         model.*                         -> language_model.model.*
         """
         out = {}
@@ -115,6 +104,8 @@ class Model(nn.Module):
                 k = "language_model.model." + k[len("model.language_model.") :]
             elif k.startswith("model.visual."):
                 k = "vision_tower." + k[len("model.visual.") :]
+            elif k.startswith("visual."):
+                k = "vision_tower." + k[len("visual.") :]
             elif k.startswith("lm_head."):
                 k = "language_model.lm_head." + k[len("lm_head.") :]
             elif k.startswith("model."):

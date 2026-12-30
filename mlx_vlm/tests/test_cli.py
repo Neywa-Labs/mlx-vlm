@@ -4,6 +4,7 @@ import argparse
 import importlib
 import inspect
 import io
+import json
 import os
 import subprocess
 import sys
@@ -63,6 +64,57 @@ def _assert_fields(actual, **expected):
     assert {key: actual[key] for key in expected} == expected
 
 
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_chat_cli_forwards_checkpoint_trust(monkeypatch, trust_remote_code):
+    argv = ["mlx_vlm.chat", "--model", "chat"]
+    if trust_remote_code:
+        argv.append("--trust-remote-code")
+    monkeypatch.setattr(sys, "argv", argv)
+    with (
+        patch.object(chat, "load", return_value=(object(), object())) as load,
+        patch.object(chat.MLXVisionChat, "chat_loop", autospec=True) as chat_loop,
+    ):
+        chat.main()
+    load.assert_called_once_with("chat", trust_remote_code=trust_remote_code)
+    session = chat_loop.call_args.args[0]
+    assert "trust_remote_code" not in session.stream_kwargs
+
+
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_chat_ui_forwards_checkpoint_trust_on_model_switch(
+    monkeypatch, trust_remote_code
+):
+    import runpy
+
+    argv = ["mlx_vlm.chat_ui", "--model", "initial"]
+    if trust_remote_code:
+        argv.append("--trust-remote-code")
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setitem(sys.modules, "gradio", MagicMock())
+    with (
+        patch("mlx_vlm.load", return_value=(object(), object())) as load,
+        patch("mlx_vlm.utils.load_config", return_value={}),
+        patch("mlx_vlm.utils.load_image_processor", return_value=None) as image,
+        patch("huggingface_hub.scan_cache_dir"),
+    ):
+        ui = runpy.run_module("mlx_vlm.chat_ui")
+        load.side_effect = [ValueError("model load refused"), (object(), object())]
+        status, _ = ui["load_model_by_name"]("unavailable")
+        assert "model load refused" in status
+        assert ui["state"].current_model_name is None
+        ui["load_model_by_name"]("selected")
+        assert ui["state"].current_model_name == "selected"
+    assert load.call_args_list == [
+        call(name, trust_remote_code=trust_remote_code)
+        for name in ("initial", "unavailable", "selected")
+    ]
+    expected = [
+        call(name, trust_remote_code=trust_remote_code)
+        for name in ("initial", "selected")
+    ]
+    assert image.call_args_list == expected
+
+
 def test_package_clears_main_thread_mlx_streams_at_exit(tmp_path):
     marker = tmp_path / "streams-cleared"
     script = """
@@ -93,14 +145,118 @@ import mlx_vlm
 def test_cli_boolean_and_thinking_flags(entrypoint, default):
     parser = _capture_parser(entrypoint)
     assert parser.parse_args([]).verbose is default
+    assert parser.parse_args([]).enable_thinking is None
     assert parser.parse_args([]).thinking_mode is None
     for flag, expected in [("--verbose", True), ("--no-verbose", False)]:
         assert parser.parse_args([flag]).verbose is expected
+    for flag, expected in [
+        ("--enable-thinking", True),
+        ("--no-enable-thinking", False),
+    ]:
+        assert parser.parse_args([flag]).enable_thinking is expected
     for mode in ("enabled", "disabled", "adaptive"):
         assert parser.parse_args(["--thinking-mode", mode]).thinking_mode == mode
     with pytest.raises(SystemExit) as error:
         parser.parse_args(["--thinking-mode", "invalid"])
     assert error.value.code == 2
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [(None, None), ("--enable-thinking", True), ("--no-enable-thinking", False)],
+)
+def test_text_cli_preserves_thinking_default(flag, value):
+    args = _args(*([flag] if flag else []))
+    with _text_cli(args) as mocks:
+        dispatch.main()
+    for called in (mocks.apply_chat_template, mocks.generate):
+        kwargs = called.call_args.kwargs
+        if value is None:
+            assert "enable_thinking" not in kwargs
+        else:
+            assert kwargs["enable_thinking"] is value
+
+
+@pytest.mark.parametrize(
+    "flag,value",
+    [(None, None), ("--enable-thinking", True), ("--no-enable-thinking", False)],
+)
+def test_chat_cli_preserves_thinking_default(flag, value):
+    with (
+        patch.object(sys, "argv", ["mlx_vlm.chat", *([flag] if flag else [])]),
+        patch.object(chat, "MLXVisionChat") as session,
+    ):
+        chat.main()
+    kwargs = session.call_args.kwargs
+    if value is None:
+        assert "enable_thinking" not in kwargs
+    else:
+        assert kwargs["enable_thinking"] is value
+
+
+@pytest.mark.parametrize("value", [None, True, False])
+def test_vision_chat_preserves_thinking_default(value):
+    kwargs = {} if value is None else {"enable_thinking": value}
+    with (
+        patch.object(
+            chat, "load", return_value=(NS(config=NS(model_type="demo")), NS())
+        ),
+        patch.object(chat, "Console"),
+        patch.object(chat, "rprint"),
+        patch.object(chat.MLXVisionChat, "print_help"),
+        patch.object(chat, "apply_chat_template", return_value="prompt") as template,
+        patch.object(chat, "stream_generate", return_value=[]) as generate,
+    ):
+        session = chat.MLXVisionChat(**kwargs)
+        session.generate_response()
+    for called in (template, generate):
+        if value is None:
+            assert "enable_thinking" not in called.call_args.kwargs
+        else:
+            assert called.call_args.kwargs["enable_thinking"] is value
+
+
+def test_server_prefill_budget_respects_worker_environment(monkeypatch):
+    from mlx_vlm.server.cli import main
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "128")
+    parser = _capture_parser(main)
+    assert parser.parse_args([]).prefill_step_size == 128
+    assert parser.parse_args(["--prefill-step-size", "256"]).prefill_step_size == 256
+
+
+def test_cli_reasoning_effort_parsing():
+    parser = _capture_parser(dispatch.parse_arguments)
+    assert parser.parse_args([]).reasoning_effort is None
+    for effort in ("low", "medium", "high"):
+        parsed = parser.parse_args(["--reasoning-effort", effort])
+        assert parsed.reasoning_effort == effort
+    # Matches the server's case-insensitive handling of reasoning_effort.
+    assert parser.parse_args(["--reasoning-effort", "Medium"]).reasoning_effort == (
+        "medium"
+    )
+
+
+@pytest.mark.parametrize("effort", [None, "medium"])
+def test_text_cli_forwards_reasoning_effort_to_template(effort):
+    args = _args(
+        image=["image.png"],
+        prompt=["Describe this input."],
+        reasoning_effort=effort,
+    )
+    with _text_cli(args) as mocks:
+        dispatch.main()
+    template_kwargs = mocks.apply_chat_template.call_args.kwargs
+    if effort is None:
+        # The template default must stay untouched when the flag is omitted.
+        assert "reasoning_effort" not in template_kwargs
+        assert "reasoning_strength" not in template_kwargs
+    else:
+        # Same mapping as the server: the raw key plus the
+        # reasoning_strength alias read by Muse Glimmer's template.
+        _assert_fields(
+            template_kwargs, reasoning_effort=effort, reasoning_strength=effort
+        )
 
 
 def test_cli_and_library_agree_on_shared_defaults():
@@ -346,7 +502,7 @@ def test_text_cli_media_and_arguments(capsys, mode):
         assert output.strip() == "done"
 
 
-@pytest.mark.parametrize("modality", ["image", "video"])
+@pytest.mark.parametrize("modality", ["image", "video", "3d"])
 def test_modality_routing_precedes_vlm_load(modality):
     args = NS(output_modality=modality)
     with (
@@ -364,7 +520,10 @@ def test_image_cli_request_and_output(tmp_path, task):
     edit = task == "edit"
     output = tmp_path / "image.png"
     extras = (
-        {}
+        {
+            "gen_kwargs": {"upsample_prompt": False},
+            "prompt_expansion_model": "local-pup",
+        }
         if edit
         else dict(
             gen_kwargs={"sampler_preset": "V4_TURBO_12"},
@@ -399,6 +558,10 @@ def test_image_cli_request_and_output(tmp_path, task):
         assert request.prompt == "add sunglasses"
         assert request.image_paths == ("reference.png",)
         assert (request.width, request.height) == (256, 512)
+        assert request.extra == {
+            "upsample_prompt": False,
+            "prompt_expansion_model": "local-pup",
+        }
     else:
         assert request.extra == dict(
             sampler_preset="V4_TURBO_12", prompt_expansion_model="tiny-text-model"
@@ -497,3 +660,159 @@ def test_video_generation_cli(tmp_path, capsys, mode, image, last, workflow):
         assert generate.call_args.kwargs["output_path"] == output
         stdout = capsys.readouterr().out
         assert "workflow=ref2va" in stdout and "generation_fps=" in stdout
+
+
+@pytest.mark.parametrize("state_file", [False, True])
+@pytest.mark.parametrize("questions_file", [False, True])
+@pytest.mark.parametrize("trust_remote_code", [False, True])
+def test_decision_cli_routes_inputs_and_returns_json(
+    tmp_path, capsys, monkeypatch, state_file, questions_file, trust_remote_code
+):
+    from mlx_vlm import decide
+
+    state = "Please refund my café purchase."
+    questions = {"route": {"type": "choice", "criteria": ["billing", "support"]}}
+    result = {"answers": {"route": {"type": "choice", "value": "billing"}}}
+    args = ["--model", "model/path"]
+    if trust_remote_code:
+        args.append("--trust-remote-code")
+    for name, value, use_file in (
+        ("state", state, state_file),
+        ("questions", json.dumps(questions), questions_file),
+    ):
+        if use_file:
+            path = tmp_path / name
+            path.write_text(value, encoding="utf-8")
+            args.extend([f"--{name}-file", str(path)])
+        else:
+            args.extend([f"--{name}", value])
+    model, processor = object(), object()
+    load = Mock(return_value=(model, processor))
+    predict = Mock(return_value=result)
+    monkeypatch.setattr(decide, "load", load)
+    monkeypatch.setattr(decide, "predict", predict)
+    decide.main(args)
+    load.assert_called_once_with("model/path", trust_remote_code=trust_remote_code)
+    predict.assert_called_once_with(model, processor, state, questions)
+    assert json.loads(capsys.readouterr().out) == result
+
+
+@pytest.mark.parametrize("source", ["inline", "invalid_file", "missing_file"])
+def test_decision_cli_rejects_invalid_questions_before_loading(
+    tmp_path, monkeypatch, source
+):
+    from mlx_vlm import decide
+
+    args = ["--model", "model/path", "--state", "text"]
+    if source == "inline":
+        args.extend(["--questions", "{invalid"])
+    else:
+        path = tmp_path / "questions.json"
+        if source == "invalid_file":
+            path.write_text("{invalid")
+        args.extend(["--questions-file", str(path)])
+    load = Mock()
+    monkeypatch.setattr(decide, "load", load)
+    with pytest.raises(SystemExit) as error:
+        decide.main(args)
+    assert error.value.code == 2
+    load.assert_not_called()
+
+
+def test_decision_cli_reports_unsupported_question(capsys, monkeypatch):
+    from mlx_vlm import decide
+
+    monkeypatch.setattr(
+        decide, "load", Mock(return_value=(NS(decision_types=("choice",)), None))
+    )
+    with pytest.raises(SystemExit) as error:
+        decide.main(
+            [
+                "--model",
+                "model/path",
+                "--state",
+                "text",
+                "--questions",
+                '{"q":{"type":"score","criteria":["low","high"]}}',
+            ]
+        )
+    assert error.value.code == 2
+    assert "does not support 'score'" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("state", [None, "Is this a cat?"])
+@pytest.mark.parametrize(
+    "media, flags",
+    [
+        (
+            {"images": ["cat.jpg", "https://example.com/dog.png"]},
+            ["--image", "cat.jpg", "--image", "https://example.com/dog.png"],
+        ),
+        ({"audio": "meow.flac"}, ["--audio", "meow.flac"]),
+        (
+            {"images": ["cat.jpg"], "audio": "meow.flac"},
+            ["--image", "cat.jpg", "--audio", "meow.flac"],
+        ),
+    ],
+)
+def test_decision_cli_passes_media(monkeypatch, state, media, flags):
+    from mlx_vlm import decide
+
+    questions = {"cat": {"type": "bool"}}
+    args = ["--model", "d1", "--questions", json.dumps(questions), *flags]
+    if state is not None:
+        args += ["--state", state]
+    model, processor = object(), object()
+    predict = Mock(return_value={"answers": {}})
+    monkeypatch.setattr(decide, "load", Mock(return_value=(model, processor)))
+    monkeypatch.setattr(decide, "predict", predict)
+    decide.main(args)
+    predict.assert_called_once_with(model, processor, state, questions, **media)
+
+
+def test_decision_cli_requires_state_or_media(monkeypatch, capsys):
+    from mlx_vlm import decide
+
+    load = Mock()
+    monkeypatch.setattr(decide, "load", load)
+    with pytest.raises(SystemExit) as error:
+        decide.main(["--model", "d1", "--questions", '{"q":{"type":"bool"}}'])
+    assert error.value.code == 2
+    message = "--state --state-file --image --audio is required"
+    assert message in capsys.readouterr().err
+    load.assert_not_called()
+
+
+def test_decide_registered_as_package_subcommand():
+    result = subprocess.run(
+        [sys.executable, "-m", "mlx_vlm", "decide", "--help"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert "--questions-file" in result.stdout
+    assert "--state-file" in result.stdout
+
+
+@pytest.mark.parametrize("questions", [[], {}, None, "question", {"q": []}])
+@pytest.mark.parametrize("from_file", [False, True])
+def test_decision_cli_rejects_question_structure_before_loading(
+    tmp_path, monkeypatch, capsys, questions, from_file
+):
+    from mlx_vlm import decide
+
+    args = ["--model", "model/path", "--state", "text"]
+    content = json.dumps(questions)
+    if from_file:
+        path = tmp_path / "questions.json"
+        path.write_text(content, encoding="utf-8")
+        args += ["--questions-file", str(path)]
+    else:
+        args += ["--questions", content]
+    load = Mock()
+    monkeypatch.setattr(decide, "load", load)
+    with pytest.raises(SystemExit) as error:
+        decide.main(args)
+    assert error.value.code == 2
+    assert "question" in capsys.readouterr().err.lower()
+    load.assert_not_called()

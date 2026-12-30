@@ -1,7 +1,11 @@
 import argparse
 import glob
+import json
 import shutil
+import sys
+from functools import wraps
 from pathlib import Path
+from types import ModuleType
 from typing import Callable, Optional, Union
 
 import mlx.core as mx
@@ -29,6 +33,16 @@ QUANT_RECIPES = [
     "mixed_4_6",
     "mixed_4_8",
 ]
+
+
+def _copy_writable_file(src, dst):
+    """Copy cache contents without carrying read-only permissions into the export."""
+    src, dst = Path(src), Path(dst)
+    if dst.exists() and src.samefile(dst):
+        raise shutil.SameFileError(f"{src!s} and {dst!s} are the same file")
+    # A previous conversion may have left a read-only file at the destination.
+    dst.unlink(missing_ok=True)
+    return shutil.copyfile(src, dst)
 
 
 def _preserve_existing_deepseek_v4_quantization(
@@ -75,7 +89,11 @@ def mixed_quant_predicate_builder(
 
     low_bits, high_bits = recipe_config[recipe]
 
-    down_keys = [k for k, _ in model.named_modules() if "down_proj" in k]
+    # LFM2 names its feed-forward down projection `feed_forward.w2`.
+    def is_down_proj(path):
+        return "down_proj" in path or "feed_forward.w2" in path
+
+    down_keys = [k for k, _ in model.named_modules() if is_down_proj(k)]
     if len(down_keys) == 0:
         raise ValueError("Model does not have expected keys for mixed quant.")
 
@@ -115,7 +133,7 @@ def mixed_quant_predicate_builder(
             or (index - num_layers // 8) % 3 == 2
         )
 
-        if use_more_bits and ("v_proj" in path or "down_proj" in path):
+        if use_more_bits and ("v_proj" in path or is_down_proj(path)):
             return {"group_size": group_size, "bits": high_bits}
 
         if "lm_head" in path or "embed_tokens" in path:
@@ -263,6 +281,38 @@ def _apply_awq_calibration(
     print(f"[INFO] AWQ scaling applied: {summary}")
 
 
+def _record_conversion_dtype(config: dict, dtype: str) -> None:
+    """Record the cast dtype without changing quantization declarations."""
+    config["dtype"] = dtype
+    for name, section in config.items():
+        if (
+            name.endswith("_config")
+            and name != "quantization_config"
+            and isinstance(section, dict)
+        ):
+            for key in section.keys() & {"dtype", "torch_dtype"}:
+                section[key] = dtype
+
+
+def _record_dequantized_layout(config: dict, model: nn.Module) -> None:
+    # Custom quantized modules may still need their original layout.
+    if any(hasattr(module, "scales") for _, module in model.named_modules()):
+        return
+
+    if (
+        config.get("model_type") == "minimax_m3_vl"
+        and model.config.text_config.nvfp4_experts
+    ):
+        # NVFP4 implies separate shared experts. They stay separate when dense.
+        config["text_config"].update(nvfp4_experts=False, pack_shared_expert=False)
+    elif "quantization" not in config:
+        return
+
+    # Explicit layer overrides force quantization on reload even without scales.
+    config.pop("quantization", None)
+    config.pop("quantization_config", None)
+
+
 def convert(
     hf_path: str,
     mlx_path: str = "mlx_model",
@@ -277,7 +327,7 @@ def convert(
     upload_repo: str = None,
     revision: Optional[str] = None,
     dequantize: bool = False,
-    trust_remote_code: bool = True,
+    trust_remote_code: bool = False,
     quant_predicate: Optional[str] = None,
     mtp: bool = False,
     mtp_output: Optional[str] = None,
@@ -285,18 +335,23 @@ def convert(
     print("[INFO] Loading")
     model_path = get_model_path(hf_path, revision=revision)
     model, config, processor = fetch_from_hub(
-        model_path, lazy=True, trust_remote_code=trust_remote_code
+        model_path,
+        lazy=True,
+        export_quantization=not dequantize,
+        trust_remote_code=trust_remote_code,
     )
 
     model_quant_predicate = getattr(model, "quant_predicate", None)
 
-    def base_quant_predicate(path, module):
+    def base_quant_predicate(path, module, **kwargs):
         if skip_multimodal_module(path):
             return False
         if model_quant_predicate is not None:
-            return model_quant_predicate(path, module)
+            return model_quant_predicate(path, module, **kwargs)
         return True
 
+    if model_quant_predicate is not None:
+        base_quant_predicate = wraps(model_quant_predicate)(base_quant_predicate)
     target = model
 
     if isinstance(quant_predicate, str):
@@ -305,21 +360,22 @@ def convert(
     quant_predicate = quant_predicate or base_quant_predicate
 
     if dtype is None:
-        dtype = config.get("torch_dtype", None)
+        dtype = config.get("dtype") or config.get("torch_dtype")
     if dtype is None and (text_config := config.get("text_config", None)):
         dtype = text_config.get("dtype", None)
     if dtype in MODEL_CONVERSION_DTYPES:
         print("[INFO] Using dtype:", dtype)
-        dtype = getattr(mx, dtype)
+        mlx_dtype = getattr(mx, dtype)
         cast_predicate = getattr(model, "cast_predicate", lambda _: True)
 
         def set_dtype(k, v):
             if cast_predicate(k) and mx.issubdtype(v.dtype, mx.floating):
-                return v.astype(dtype)
+                return v.astype(mlx_dtype)
             else:
                 return v
 
         target.update(tree_map_with_path(set_dtype, target.parameters()))
+        _record_conversion_dtype(config, dtype)
 
     if quantize and dequantize:
         raise ValueError("Choose either quantize or dequantize, not both.")
@@ -344,6 +400,9 @@ def convert(
                 calibration_data=calibration_data,
             )
 
+        if quant_method == "qat":
+            from .quant.qat import quantize_qat as quantize_model
+
         print("[INFO] Quantizing")
         config.setdefault("vision_config", {})
         target, config = quantize_model(
@@ -360,6 +419,7 @@ def convert(
 
         print("[INFO] Dequantizing")
         target = dequantize_model(target)
+        _record_dequantized_layout(config, target)
 
     if isinstance(mlx_path, str):
         mlx_path = Path(mlx_path)
@@ -373,7 +433,7 @@ def convert(
             # Skip the index file - save_weights() already generated the correct one
             if Path(file).name == "model.safetensors.index.json":
                 continue
-            shutil.copy(file, mlx_path)
+            _copy_writable_file(file, mlx_path / Path(file).name)
 
     # Copy folders from the model path to the MLX path
     for item in model_path.iterdir():
@@ -381,7 +441,7 @@ def convert(
             dest = mlx_path / item.name
             if dest.exists():
                 shutil.rmtree(dest)
-            shutil.copytree(item, dest)
+            shutil.copytree(item, dest, copy_function=_copy_writable_file)
 
     # Not every remote-code processor inherits ProcessorMixin — Mage-VL's `MageVLProcessor`
     # deliberately does not ("We deliberately do NOT inherit transformers.ProcessorMixin"), so it
@@ -390,6 +450,31 @@ def convert(
     # files verbatim, which is what save_pretrained would have produced anyway.
     if hasattr(processor, "save_pretrained"):
         processor.save_pretrained(mlx_path)
+        # save_pretrained rebuilds tokenizer.json from the tokenizer class transformers picked,
+        # not from the source file. Qwen3.5-family checkpoints name Qwen2Tokenizer, which swaps in
+        # Qwen2's pre-tokenizer regex (no \p{M}) and decoder flags, so text with combining marks
+        # tokenizes differently from training (#2496). Keep the checkpoint's pipeline,
+        # but retain added tokens from the loaded processor: Transformers 5 stores
+        # them only in the saved tokenizer.json, including config-only added tokens.
+        source_tokenizer = model_path / "tokenizer.json"
+        if source_tokenizer.is_file():
+            destination_tokenizer = mlx_path / "tokenizer.json"
+            added_tokens = None
+            if destination_tokenizer.is_file():
+                added_tokens = json.loads(
+                    destination_tokenizer.read_text(encoding="utf-8")
+                ).get("added_tokens")
+            _copy_writable_file(source_tokenizer, destination_tokenizer)
+            if added_tokens is not None:
+                tokenizer_data = json.loads(
+                    destination_tokenizer.read_text(encoding="utf-8")
+                )
+                if tokenizer_data.get("added_tokens") != added_tokens:
+                    tokenizer_data["added_tokens"] = added_tokens
+                    destination_tokenizer.write_text(
+                        json.dumps(tokenizer_data, ensure_ascii=False, indent=2) + "\n",
+                        encoding="utf-8",
+                    )
     else:
         # NOTE: no local `import shutil` here — convert.py already imports it at module scope,
         # and a function-local import would make the name local for the WHOLE function, unbinding
@@ -399,7 +484,7 @@ def convert(
             for pattern in ("*.json", "*.txt", "*.jinja", "*.model"):
                 for f in src.glob(pattern):
                     if f.name not in ("config.json", "model.safetensors.index.json"):
-                        shutil.copy2(f, Path(mlx_path) / f.name)
+                        _copy_writable_file(f, mlx_path / f.name)
         print("[INFO] processor lacks save_pretrained; copied processor files verbatim")
 
     save_config(config, config_path=mlx_path / "config.json")
@@ -487,9 +572,13 @@ def configure_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--quant-method",
-        help="Weight quantization method.",
+        help=(
+            "Weight quantization method. qat keeps the 4-bit grid of a QAT "
+            "checkpoint such as *-qat-q4_0-unquantized; use it with "
+            "--q-group-size 32."
+        ),
         type=str,
-        choices=["rtn", "awq"],
+        choices=["rtn", "awq", "qat"],
         default="rtn",
     )
     parser.add_argument(
@@ -507,7 +596,10 @@ def configure_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--dtype",
-        help="Type to save the parameter. Defaults to config.json's `torch_dtype` or the current model weights dtype",
+        help=(
+            "Type to save the parameter. Defaults to config.json's `dtype` or "
+            "`torch_dtype`, then `text_config.dtype`, or the current model weights dtype"
+        ),
         type=str,
         choices=MODEL_CONVERSION_DTYPES,
         default=None,
@@ -557,6 +649,20 @@ def main():
     parser = configure_parser()
     args = parser.parse_args()
     convert(**vars(args))
+
+
+class _CallableConversionModule(ModuleType):
+    """Keep the package-level conversion call without hiding this module."""
+
+    @property
+    def __wrapped__(self):
+        return self.convert
+
+    def __call__(self, *args, **kwargs):
+        return self.convert(*args, **kwargs)
+
+
+sys.modules[__name__].__class__ = _CallableConversionModule
 
 
 if __name__ == "__main__":

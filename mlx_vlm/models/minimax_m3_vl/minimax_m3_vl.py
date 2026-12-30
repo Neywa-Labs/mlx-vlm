@@ -2,36 +2,20 @@ from typing import Optional
 
 import mlx.core as mx
 import mlx.nn as nn
-import numpy as np
 
-from ..base import InputEmbeddingsFeatures
+from ..base import InputEmbeddingsFeatures, masked_scatter
+from ..switch_layers import expand_expert_scales
 from .config import ModelConfig
 from .language import LanguageModel
+from .quantization import sanitize_nvfp4_experts
 from .vision import VisionModel
-
-
-def masked_scatter(
-    final_embedding: mx.array,
-    image_mask_expanded: mx.array,
-    scaled_image_features: mx.array,
-):
-    final_embedding_shape = final_embedding.shape
-    scaled_image_features_flattened = mx.flatten(scaled_image_features)
-    final_embedding_flattened = mx.flatten(final_embedding)
-    image_mask_expanded_flattened = mx.flatten(image_mask_expanded)
-    image_positions = mx.array(np.where(image_mask_expanded_flattened)[0], mx.uint32)
-    final_embedding_flattened[image_positions] = scaled_image_features_flattened
-    return mx.reshape(final_embedding_flattened, final_embedding_shape)
 
 
 def _pack_uint8_weight(weight: mx.array) -> mx.array:
     if weight.dtype != mx.uint8 or weight.shape[-1] % 4 != 0:
         return weight
 
-    shape = (*weight.shape[:-1], weight.shape[-1] // 4, 4)
-    weight = weight.reshape(shape).astype(mx.uint32)
-    shifts = mx.array([0, 8, 16, 24], dtype=mx.uint32)
-    return mx.sum(weight << shifts, axis=-1)
+    return weight.view(mx.uint32)
 
 
 def _sanitize_moe_weights(weights: dict, args):
@@ -60,7 +44,16 @@ def _sanitize_moe_weights(weights: dict, args):
     for layer_idx in range(args.num_hidden_layers):
         prefix = f"language_model.model.layers.{layer_idx}.block_sparse_moe"
 
-        for suffix in ("weight", "scales", "biases", "bias"):
+        if pack_shared:
+            expand_expert_scales(
+                weights,
+                [
+                    k.removesuffix(".weight")
+                    for k in weights
+                    if k.startswith(prefix + ".") and k.endswith(".weight")
+                ],
+            )
+        for suffix in ("weight", "scales", "biases", "weight_scale_2", "bias"):
             if pack_shared:
                 gate_keys = expert_keys(prefix, "w1", suffix)
                 up_keys = expert_keys(prefix, "w3", suffix)
@@ -130,6 +123,11 @@ class Model(nn.Module):
     def __init__(self, config: ModelConfig):
         super().__init__()
         self.config = config
+        quantization = config.quantization_config or config.quantization or {}
+        if quantization.get("moe_quant_algo") == "NVFP4":
+            config.text_config.nvfp4_experts = True
+        if config.text_config.nvfp4_experts:
+            config.text_config.pack_shared_expert = False
         self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(config.text_config, config)
         self.vision_feature_layer = config.vision_feature_layer
@@ -321,8 +319,7 @@ class Model(nn.Module):
                 special_mask[..., None], inputs_embeds.shape
             )
 
-            n_mask_elements = special_mask_expanded.sum()
-            if n_mask_elements != features.size:
+            if n_tokens.item() * inputs_embeds.shape[-1] != features.size:
                 raise ValueError(
                     f"{name} features and {name} tokens do not match: "
                     f"tokens: {n_tokens}, features {features.shape[0]}"
@@ -350,8 +347,7 @@ class Model(nn.Module):
         )
 
         n_image_features = image_features.shape[0]
-        n_image_mask_elements = special_image_mask.sum()
-        if n_image_mask_elements != image_features.size:
+        if n_image_tokens.item() * inputs_embeds.shape[-1] != image_features.size:
             raise ValueError(
                 "Image features and image tokens do not match: "
                 f"tokens: {n_image_tokens}, features {n_image_features}"
@@ -423,8 +419,26 @@ class Model(nn.Module):
                 )
 
         args = self.language_model.args
+        if args.nvfp4_experts:
+            # Floating router parameters follow the language model dtype.
+            embedding = sanitized_weights.get(
+                "language_model.model.embed_tokens.weight"
+            )
+            if embedding is not None and mx.issubdtype(embedding.dtype, mx.floating):
+                for key, value in sanitized_weights.items():
+                    if mx.issubdtype(value.dtype, mx.floating) and key.endswith(
+                        (
+                            ".block_sparse_moe.gate.weight",
+                            ".block_sparse_moe.e_score_correction_bias",
+                        )
+                    ):
+                        sanitized_weights[key] = value.astype(embedding.dtype)
+            sanitize_nvfp4_experts(sanitized_weights, args)
         _sanitize_moe_weights(sanitized_weights, args)
         return sanitized_weights
+
+    def shard(self, group=None):
+        self.language_model.shard(group)
 
     def make_cache(self):
         return self.language_model.make_cache()

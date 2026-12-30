@@ -101,7 +101,7 @@ _mask_kernel = mx.fast.metal_kernel(
 _MASK_V2_SRC = r"""
     // Shape-generic variant of the banded mask: every runtime dimension comes
     // from injected shapes (B/LQ/H from rel, S from the unread shape-carrier
-    // input), and the query offset is S - LQ. Only the per-layer constants
+    // input), with a runtime query offset. Only the per-layer constants
     // (dtype, band geometry) are template args, so exactly one pipeline is
     // compiled per layer kind instead of one per (LQ, S) pair.
     const int B  = rel_shape[0];
@@ -113,7 +113,7 @@ _MASK_V2_SRC = r"""
     uint bh = thread_position_in_grid.z;   // b * H + h
     if ((int)i >= LQ || (int)j >= S || (int)bh >= B * H) return;
     uint b = bh / H, h = bh % H;
-    int dist = ((int)i + (S - LQ)) - (int)j;     // backward distance
+    int dist = ((int)i + q_offset) - (int)j;  // backward distance
     T val;
     if (dist < 0) {
         val = (T)(-1e30f);                                   // causal
@@ -135,7 +135,7 @@ _MASK_V2_SRC = r"""
 """
 _mask_v2_kernel = mx.fast.metal_kernel(
     name="inkling_banded_mask_v2",
-    input_names=["rel", "proj", "kshape"],
+    input_names=["rel", "proj", "kshape", "q_offset"],
     output_names=["out"],
     source=_MASK_V2_SRC,
     ensure_row_contiguous=False,
@@ -160,11 +160,11 @@ def banded_additive_mask(
         shape_ref is not None
         and shape_ref.ndim >= 3
         and shape_ref.shape[2] == S
-        and q_offset == S - LQ
         and mx.default_device() == mx.gpu
+        and mx.metal.is_available()
     ):
         mask = _mask_v2_kernel(
-            inputs=[rel, proj, shape_ref],
+            inputs=[rel, proj, shape_ref, mx.array(q_offset, mx.int32)],
             template=[
                 ("T", dtype),
                 ("D_REL", d_rel),
@@ -176,7 +176,7 @@ def banded_additive_mask(
             output_shapes=[(B, H, LQ, S)],
             output_dtypes=[dtype],
         )[0]
-    elif mx.default_device() == mx.gpu:
+    elif mx.default_device() == mx.gpu and mx.metal.is_available():
         mask = _mask_kernel(
             inputs=[rel, proj],
             template=[
@@ -323,6 +323,7 @@ class InklingShortConvolution(nn.Module):
             and K == 4
             and x.shape[1] <= 8
             and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
         ):
             B, L, C = x.shape
             state = cache[self.conv_idx]
@@ -507,6 +508,10 @@ class InklingSwitchGLU(SwitchGLU):
                 (mx.all(self.gate_scale == 1) & mx.all(self.out_scale == 1)).item()
             )
         return self._scales_trivial
+
+    @property
+    def tokenwise_decode(self):
+        return self.scales_trivial()
 
     def __call__(self, x, indices) -> mx.array:
         # All-ones expert scales: skip the two gather+mul chains entirely.
@@ -747,7 +752,7 @@ class InklingSparseMoE(nn.Module):
             self._wscale = mx.array(
                 [self.route_scale], dtype=mx.float32
             ) * self.global_scale.astype(mx.float32)
-        if mx.default_device() == mx.gpu:
+        if mx.default_device() == mx.gpu and mx.metal.is_available():
             return _route_kernel(
                 inputs=[logits, self.e_score_correction_bias, self._wscale],
                 template=[
@@ -770,6 +775,7 @@ class InklingSparseMoE(nn.Module):
         scores = mx.sigmoid(logits.astype(mx.float32))
         sfc = scores[:, : self.n_routed] + self.e_score_correction_bias
         idx = mx.argpartition(-sfc, self.top_k - 1, axis=-1)[:, : self.top_k]
+        idx = mx.stop_gradient(idx)
         routed_logits = logits[:, : self.n_routed]
         shared_logits = logits[:, -self.n_shared :]
         tl = mx.concatenate(
@@ -803,6 +809,7 @@ class InklingSparseMoE(nn.Module):
             _DOWN_COMBINE
             and xf.shape[0] <= 8
             and mx.default_device() == mx.gpu
+            and mx.metal.is_available()
             and getattr(dp, "bits", None) == 4
             and getattr(dp, "group_size", None) == 64
             and getattr(dp, "mode", "affine") == "affine"

@@ -8,10 +8,11 @@ import mlx.nn as nn
 from ..base import (
     LanguageModelOutput,
     create_attention_mask,
+    masked_scatter_mlx,
     scaled_dot_product_attention,
 )
 from ..cache import KVCache, RotatingKVCache, StaticPrefixKVCache
-from ..gemma4.gemma4 import MultimodalEmbedder, masked_scatter
+from ..gemma4.gemma4 import MultimodalEmbedder
 from ..gemma4.language import RMSNormNoScale
 from ..gemma4.vision import VisionModel
 from ..rope_utils import initialize_rope
@@ -101,6 +102,7 @@ class Experts(nn.Module):
         super().__init__()
 
         self.hidden_dims = config.moe_intermediate_size
+        self.activation = GeGLU()
         self.gate_up_proj = SwitchLinear(
             input_dims=config.hidden_size,
             output_dims=2 * config.moe_intermediate_size,
@@ -114,7 +116,7 @@ class Experts(nn.Module):
             bias=False,
         )
 
-    def __call__(self, x, top_k_indices, top_k_weights):
+    def __call__(self, x, top_k_indices):
         x = mx.expand_dims(x, (-2, -3))
         do_sort = top_k_indices.size >= 64
         indices = top_k_indices
@@ -127,13 +129,12 @@ class Experts(nn.Module):
         gate_up = self.gate_up_proj(x, indices, sorted_indices=do_sort)
         gate = gate_up[..., : self.hidden_dims]
         up = gate_up[..., self.hidden_dims :]
-        y = self.down_proj(geglu(gate, up), indices, sorted_indices=do_sort)
+        y = self.down_proj(self.activation(up, gate), indices, sorted_indices=do_sort)
 
         if do_sort:
             y = _scatter_unsort(y, inv_order, top_k_indices.shape)
 
-        y = y.squeeze(-2)
-        return (y * top_k_weights[..., None]).sum(axis=-2)
+        return y.squeeze(-2)
 
 
 class Attention(nn.Module):
@@ -311,7 +312,8 @@ class DecoderLayer(nn.Module):
         flat = residual.reshape(-1, residual.shape[-1])
         top_k_indices, top_k_weights = self.router(flat)
         h2 = self.pre_feedforward_layernorm_2(flat)
-        h2 = self.experts(h2, top_k_indices, top_k_weights)
+        h2 = self.experts(h2, top_k_indices)
+        h2 = (h2 * top_k_weights[..., None]).sum(axis=-2)
         h2 = h2.reshape(residual.shape)
         h2 = self.post_feedforward_layernorm_2(h2)
 
@@ -655,10 +657,9 @@ class EncoderModel(nn.Module):
         )
         if pixel_values is not None:
             features = self.get_image_features(pixel_values).astype(inputs_embeds.dtype)
-            mask_expanded = mx.broadcast_to(
-                mx.expand_dims(vision_mask, -1), inputs_embeds.shape
+            inputs_embeds = masked_scatter_mlx(
+                inputs_embeds, vision_mask, features, cycle_features=True
             )
-            inputs_embeds = masked_scatter(inputs_embeds, mask_expanded, features)
         return inputs_embeds
 
     def _vision_block_overlay(self, mm_token_type_ids, seq_len):

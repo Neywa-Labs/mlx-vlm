@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import copy
+import importlib
+import inspect
 import io
 import json
+import math
 import pickle
 import tempfile
 import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -49,7 +54,84 @@ from mlx_vlm.token_classification import (
     load_token_classification_model,
     load_token_classifier,
 )
-from mlx_vlm.utils import get_model_and_args, load_config
+from mlx_vlm.utils import get_model_and_args, load_config, update_module_configs
+
+EXTRACTION_DATA = json.loads(
+    Path(__file__).with_name("extraction_cases.json").read_text()
+)
+EXTRACTION_CASES = {case["id"]: case for case in EXTRACTION_DATA["cases"]}
+
+
+def _extraction_config(name):
+    return copy.deepcopy(EXTRACTION_CASES[name]["config"])
+
+
+@pytest.mark.parametrize("height,width", [(2, 3), (3, 2), (72, 72)])
+@pytest.mark.parametrize("theta", [10000.0, 100.0])
+def test_sam3_tracker_rope_matches_reference(height, width, theta):
+    from mlx_vlm.models.sam3.position import apply_rotary_enc_1d, init_2d_freqs
+    from mlx_vlm.models.sam3_1.sam_components import SimpleRoPEAttention
+
+    # Meta sam3/sam/rope.py:compute_axial_cis uses row-major coordinates
+    # and assigns the first half of the complex channels to X, then Y.
+    dim = 32
+    positions = np.arange(height * width, dtype=np.float32)
+    frequencies = theta ** (-np.arange(0, dim, 4, dtype=np.float32) / dim)
+    phases = np.concatenate(
+        [
+            np.outer(positions % width, frequencies),
+            np.outer(positions // width, frequencies),
+        ],
+        axis=-1,
+    )
+    reference = np.exp(1j * phases)
+    cos, sin = init_2d_freqs(dim, height, width, theta=theta)
+    np.testing.assert_allclose(np.asarray(cos), reference.real, atol=1e-5)
+    np.testing.assert_allclose(np.asarray(sin), reference.imag, atol=1e-5)
+
+    attention = SimpleRoPEAttention(
+        dim * 2, 2, feat_sizes=(height, width), rope_theta=theta, rope_k_repeat=True
+    )
+    np.testing.assert_allclose(
+        np.asarray(attention._freqs_cos), reference.real, atol=1e-5
+    )
+    np.testing.assert_allclose(
+        np.asarray(attention._freqs_sin), reference.imag, atol=1e-5
+    )
+
+    # Compare pairwise rotation with complex multiplication, including keys
+    # from two memory frames that reuse the same spatial frequencies.
+    rng = np.random.default_rng(42)
+    q = rng.normal(size=(1, height * width, 2, dim)).astype(np.float32)
+    k = rng.normal(size=(1, height * width * 2, 2, dim)).astype(np.float32)
+    rotated = apply_rotary_enc_1d(mx.array(q), mx.array(k), cos, sin, True)
+    for values, actual, repeats in [(q, rotated[0], 1), (k, rotated[1], 2)]:
+        complex_values = values[..., 0::2] + 1j * values[..., 1::2]
+        expected = complex_values * np.tile(reference, (repeats, 1))[None, :, None]
+        expected = np.stack([expected.real, expected.imag], axis=-1).reshape(
+            values.shape
+        )
+        np.testing.assert_allclose(np.asarray(actual), expected, atol=1e-5)
+
+
+def test_sam3_pixel_decoder_group_norm_matches_reference():
+    from mlx_vlm.models.sam3.segmentation import PixelDecoder
+
+    # Meta sam3/model/maskformer_segmentation.py:PixelDecoder uses
+    # torch.nn.GroupNorm(8, 256), which normalizes contiguous channel groups.
+    groups, dims = 8, 256
+    norm = PixelDecoder(dims).norms[0]
+    rng = np.random.default_rng(0)
+    scale = rng.uniform(0.2, 3.0, dims)
+    shift = rng.uniform(-2.0, 2.0, dims)
+    x = (rng.standard_normal((2, 12, 12, dims)) * scale + shift).astype(np.float32)
+
+    grouped = x.reshape(2, 12, 12, groups, dims // groups)
+    mean = grouped.mean(axis=(1, 2, 4), keepdims=True)
+    var = grouped.var(axis=(1, 2, 4), keepdims=True)
+    expected = ((grouped - mean) / np.sqrt(var + norm.eps)).reshape(x.shape)
+
+    np.testing.assert_allclose(np.asarray(norm(mx.array(x))), expected, atol=1e-4)
 
 
 def test_checkpoint_key_sanitization():
@@ -212,21 +294,9 @@ def test_quantized_encoder_still_runs():
     embedding LayerNorm reject the shape, so every quantized model fails at
     inference even though conversion reports success.
     """
-    config = GlinerConfig.from_dict(
-        {
-            "model_type": "extractor",
-            "architecture": "boundary",
-            "encoder_config": {
-                "vocab_size": 512,
-                "hidden_size": 128,
-                "num_attention_heads": 4,
-                "num_hidden_layers": 2,
-                "intermediate_size": 256,
-                "position_buckets": 64,
-                "max_relative_positions": 128,
-            },
-        }
-    )
+    values = _extraction_config("gliner2_5")
+    values["model_type"] = "extractor"
+    config = GlinerConfig.from_dict(values)
     model = GlinerModel(config)
     model.eval()
     ids = mx.zeros((1, 16), dtype=mx.int32)
@@ -289,30 +359,8 @@ def test_boundary_architecture_selects_the_gliner_module():
     assert model_type == "gliner2_5"
 
 
-LABELS = {0: "O", 1: "B-x", 2: "I-x", 3: "E-x", 4: "S-x"}
-
-
 def _privacy_config(**overrides):
-    values = {
-        "vocab_size": 32,
-        "hidden_size": 8,
-        "intermediate_size": 8,
-        "num_hidden_layers": 1,
-        "num_local_experts": 4,
-        "num_experts_per_tok": 2,
-        "head_dim": 4,
-        "num_attention_heads": 2,
-        "num_key_value_heads": 1,
-        "sliding_window": 2,
-        "max_position_embeddings": 32,
-        "default_n_ctx": 32,
-        "pad_token_id": 31,
-        "eos_token_id": 31,
-        "num_labels": 5,
-        "id2label": LABELS,
-        "attention_chunk_size": 3,
-        "moe_chunk_size": 3,
-    }
+    values = _extraction_config("openai_privacy_filter")
     values.update(overrides)
     return PrivacyConfig(**values)
 
@@ -437,17 +485,7 @@ BIO_LABELS = {0: "O", 1: "B-NAME", 2: "I-NAME", 3: "B-PHONE", 4: "I-PHONE"}
 
 
 def _bert_token_config(**overrides):
-    values = {
-        "model_type": "bert",
-        "vocab_size": 64,
-        "hidden_size": 64,
-        "num_hidden_layers": 2,
-        "num_attention_heads": 4,
-        "intermediate_size": 128,
-        "max_position_embeddings": 32,
-        "num_labels": len(BIO_LABELS),
-        "id2label": BIO_LABELS,
-    }
+    values = copy.deepcopy(EXTRACTION_DATA["shared_configs"]["bert_token_classifier"])
     values.update(overrides)
     return values
 
@@ -505,7 +543,6 @@ def _write_bert_token_checkpoint(root):
     mx.save_safetensors(
         str(root / "model.safetensors"), dict(tree_flatten(model.parameters()))
     )
-    config["id2label"] = {str(k): v for k, v in BIO_LABELS.items()}
     config["quantization"] = {
         "group_size": 32,
         "bits": 4,
@@ -700,43 +737,28 @@ class TestSapiens2(unittest.TestCase):
             "pointmap": "Sapiens2ForPointmapEstimation",
             "matting": "Sapiens2ForImageMatting",
         }
-        args = dict(
-            architectures=[archs[task]],
-            hidden_size=64,
-            num_hidden_layers=3,
-            num_attention_heads=4,
-            num_first_full_attention_layers=1,
-            num_last_full_attention_layers=1,
-            intermediate_size=128,
-            image_size=[32, 24],
-            patch_size=8,
-            num_register_tokens=2,
-        )
+        args = _extraction_config("sapiens2")
+        args["architectures"] = [archs[task]]
         args.update(overrides)
         return ModelConfig(**args)
 
     def _deconv_head(self, **kw):
         from mlx_vlm.models.sapiens2.config import HeadConfig
 
-        return HeadConfig(
-            upsample_out_channels=[32, 16],
-            upsample_kernel_sizes=[4, 4],
-            conv_out_channels=[8],
-            conv_kernel_sizes=[1],
-            **kw,
+        values = copy.deepcopy(
+            EXTRACTION_DATA["shared_configs"]["sapiens2_deconv_head"]
         )
+        values.update(kw)
+        return HeadConfig(**values)
 
     def _pixel_shuffle_head(self, **kw):
         from mlx_vlm.models.sapiens2.config import HeadConfig
 
-        return HeadConfig(
-            upsample_out_channels=[32, 16, 8],
-            upsample_kernel_sizes=[3, 3, 3],
-            conv_out_channels=[8],
-            conv_kernel_sizes=[3],
-            use_pixel_shuffle=True,
-            **kw,
+        values = copy.deepcopy(
+            EXTRACTION_DATA["shared_configs"]["sapiens2_pixel_shuffle_head"]
         )
+        values.update(kw)
+        return HeadConfig(**values)
 
     def _predictor(self, task, head_config, num_labels, **overrides):
         from mlx_vlm.models.sapiens2.generate import Sapiens2Predictor
@@ -750,19 +772,6 @@ class TestSapiens2(unittest.TestCase):
     @staticmethod
     def _image(h=40, w=30):
         return np.random.default_rng(0).integers(0, 255, (h, w, 3), np.uint8)
-
-    def test_registry_exposes_model(self):
-        """The package resolves through the shared loader like other models."""
-        import dataclasses
-
-        from mlx_vlm.utils import get_model_and_args
-
-        model_module, model_type = get_model_and_args({"model_type": "sapiens2"})
-        self.assertEqual(model_type, "sapiens2")
-        config = model_module.ModelConfig.from_dict(
-            dataclasses.asdict(self._tiny_config())
-        )
-        self.assertIsInstance(model_module.Model(config), model_module.Model)
 
     def test_config_from_hf_dict(self):
         """from_dict parses an official-style config.json (nested head_config,
@@ -798,16 +807,6 @@ class TestSapiens2(unittest.TestCase):
         self.assertEqual(config.kv_heads_per_layer, [4, 2, 4])
         explicit = self._tiny_config(num_key_value_heads_per_layer=[4, 4, 4])
         self.assertEqual(explicit.kv_heads_per_layer, [4, 4, 4])
-
-    def test_backbone_shapes(self):
-        """Tokens include 1 cls + R register + H*W/patch^2 patch tokens."""
-        from mlx_vlm.models.sapiens2.sapiens2 import Model
-
-        model = Model(self._tiny_config())
-        out = model(mx.random.normal((2, 32, 24, 3)))
-        # grid 4x3 = 12 patches + 3 prefix tokens
-        self.assertEqual(out["last_hidden_state"].shape, (2, 15, 64))
-        self.assertEqual(out["pooler_output"].shape, (2, 64))
 
     def test_deconv_head_shapes(self):
         """Seg/pose heads upsample x2 per deconv block."""
@@ -903,30 +902,17 @@ class TestSapiens2(unittest.TestCase):
         self.assertTrue(expected.issubset(keys))
 
     def test_sanitize_relays_conv_weights(self):
-        """sanitize converts torch conv layouts and prefixes bare backbone keys."""
         from mlx_vlm.models.sapiens2.sapiens2 import Model
 
-        config = self._tiny_config(
-            "seg", head_config=self._deconv_head(), num_labels=29
+        model = Model(
+            self._tiny_config("seg", head_config=self._deconv_head(), num_labels=29)
         )
-        model = Model(config)
-        params = dict(tree_flatten(model.parameters()))
-
-        weights = {}
-        for k, v in params.items():
-            if k.endswith("projection.weight"):
-                weights[k] = mx.zeros((v.shape[0], v.shape[3], 8, 8))  # torch Conv2d
-            elif "deconv_layers" in k:
-                weights[k] = mx.zeros((v.shape[3], v.shape[0], 4, 4))  # torch ConvT
-            else:
-                weights[k] = v
-        sanitized = model.sanitize(weights)
-        for k, v in sanitized.items():
-            self.assertEqual(v.shape, params[k].shape, f"{k} not relayed out correctly")
-
-        # bare (pretrain-style) keys get the backbone. prefix
-        bare = model.sanitize({"patch_embed.projection.bias": mx.zeros((64,))})
-        self.assertIn("backbone.patch_embed.projection.bias", bare)
+        _check_conv_checkpoint(model, ("decode_head.deconv_layers",))
+        value = mx.arange(64, dtype=mx.float32)
+        _assert_weights_equal(
+            model.sanitize({"patch_embed.projection.bias": value}),
+            {"backbone.patch_embed.projection.bias": value},
+        )
 
     def test_pixel_shuffle_matches_torch_layout(self):
         """Channel-last PixelShuffle equals torch's channel-last view."""
@@ -990,13 +976,14 @@ class TestSapiens2(unittest.TestCase):
                 "backbone.blocks.1.attn.wqkv.bias",
             },
         )
-        w = np.array(out["backbone.blocks.1.attn.wqkv.weight"])
-        self.assertEqual(w.shape, (d + 2 * kv, 64))
-        self.assertTrue((w[:d] == 1).all() and (w[d : d + kv] == 2).all())
-        self.assertTrue((w[d + kv :] == 3).all())
-        # already-merged keys pass through
-        again = model.sanitize(out)
-        self.assertEqual(set(again), set(out))
+        expected = {
+            f"backbone.blocks.1.attn.wqkv.{kind}": mx.concatenate(
+                [parts[part][index] for part in ("q", "k", "v")]
+            )
+            for index, kind in enumerate(("weight", "bias"))
+        }
+        _assert_weights_equal(out, expected)
+        _assert_weights_equal(model.sanitize(dict(out)), out)
 
     def test_sanitize_unifies_mixed_dtypes(self):
         """A bf16 checkpoint with float32 norms/biases loads as all-bf16."""
@@ -1008,7 +995,10 @@ class TestSapiens2(unittest.TestCase):
             keep = k.endswith((".bias", "ln1.weight", "ln2.weight"))
             weights[k] = v.astype(mx.float32 if keep else mx.bfloat16)
         out = model.sanitize(weights)
-        self.assertTrue(all(v.dtype == mx.bfloat16 for v in out.values()))
+        _assert_weights_equal(
+            out, {k: v.astype(mx.bfloat16) for k, v in weights.items()}
+        )
+        _assert_weights_equal(model.sanitize(dict(out)), out)
         # single-dtype checkpoints are left alone
         out32 = model.sanitize(dict(tree_flatten(model.parameters())))
         self.assertTrue(all(v.dtype == mx.float32 for v in out32.values()))
@@ -1133,7 +1123,8 @@ class TestSapiens2(unittest.TestCase):
                 dr[border:-border, border:-border] = hm[k]
                 dr = cv2.GaussianBlur(dr, (kernel, kernel), 0)
                 blurred[k] = dr[border:-border, border:-border]
-                blurred[k] *= origin_max / blurred[k].max()
+                if origin_max > 0:
+                    blurred[k] *= origin_max / blurred[k].max()
             np.log(np.clip(blurred, 1e-3, 50.0), blurred)
             pad = np.pad(blurred, ((0, 0), (1, 1), (1, 1)), mode="edge")
             out = locs.copy()
@@ -1339,83 +1330,18 @@ class TestSAM3DObjects(unittest.TestCase):
     def _config(self, **overrides):
         from mlx_vlm.models.sam3d_objects import ModelConfig
 
-        args = dict(
-            hidden_size=32,
-            num_heads=4,
-            num_blocks=1,
-            cond_channels=32,
-            latent_resolution=2,
-            resolution=8,
-            io_channels=8,
-            decoder_channels=32,
-            decoder_heads=4,
-            decoder_blocks=2,
-            window_size=2,
-            structure_channels=[32, 16, 8],
-            structure_res_blocks=1,
-            dino_hidden_size=32,
-            dino_heads=4,
-            dino_layers=1,
-            dino_image_size=28,
-            image_size=28,
-            point_size=16,
-            point_patch_size=4,
-            point_channels=32,
-            point_heads=4,
-            ss_steps=2,
-            slat_steps=2,
-        )
+        args = _extraction_config("sam3d_objects")
         args.update(overrides)
         return ModelConfig(**args)
 
     @staticmethod
     def _depth_config():
         """A tiny MoGe-3 configuration in the bundle's ``config.json`` form."""
-        import dataclasses
+        from dataclasses import asdict
 
-        from mlx_vlm.models.moge3.config import (
-            ConvStackConfig,
-            EncoderConfig,
-            ModelConfig,
-            RefinerConfig,
-            ScaleHeadConfig,
-        )
+        from mlx_vlm.models.moge3.config import ModelConfig
 
-        dims = [16, 8, 4]
-
-        def stack(dim_in, dim_out=None):
-            return ConvStackConfig(
-                dim_in=dim_in,
-                dim_res_blocks=list(dims),
-                dim_out=dim_out,
-                num_res_blocks=[0, 1, 0],
-                res_block_in_norm="none",
-                res_block_hidden_norm="none",
-                resamplers=["conv_transpose", "bilinear"],
-            )
-
-        config = ModelConfig(
-            encoder=EncoderConfig(
-                backbone="dinov2_vits14",
-                intermediate_layers=[0, 1],
-                dim_out=16,
-                depth=2,
-                embed_dim=32,
-                num_heads=4,
-            ),
-            neck=stack([18, 2, 2]),
-            points_head=stack(list(dims), [None, None, 3]),
-            mask_head=stack(list(dims), [None, None, 1]),
-            normal_head=None,
-            scale_head=ScaleHeadConfig(dims=[32, 16, 1]),
-            refiner=RefinerConfig(
-                encoder_channels=18,
-                model_channels=[8, 16, 32],
-                downsample_factors=[2, 2],
-                encoder_downsample=4,
-            ),
-        )
-        return dataclasses.asdict(config)
+        return asdict(ModelConfig.from_dict(_extraction_config("moge3")))
 
     @staticmethod
     def _cutout(height=48, width=64):
@@ -2002,3 +1928,2127 @@ class TestSAM3DObjects(unittest.TestCase):
                     "f 1 2 3",
                 ],
             )
+
+
+def _extraction_model(name):
+    module = importlib.import_module(
+        f"mlx_vlm.models.{EXTRACTION_CASES[name]['module']}"
+    )
+    raw = _extraction_config(name)
+    config = update_module_configs(
+        module.ModelConfig.from_dict(raw), module, raw, ["text", "vision", "audio"]
+    )
+    model = module.Model(config)
+    model.eval()
+    return model
+
+
+def _assert_weights_equal(actual, expected):
+    assert actual.keys() == expected.keys()
+    for key, value in expected.items():
+        assert actual[key].shape == value.shape, key
+        assert actual[key].dtype == value.dtype, key
+        assert mx.array_equal(actual[key], value).item(), key
+
+
+def _check_conv_checkpoint(model, transpose_convs=()):
+    expected = dict(tree_flatten(model.parameters()))
+    source = {}
+    for key, value in expected.items():
+        if value.ndim == 4:
+            value = mx.arange(value.size, dtype=value.dtype).reshape(value.shape)
+            expected[key] = value
+            axes = (3, 0, 1, 2) if key.startswith(transpose_convs) else (0, 3, 1, 2)
+            source[key] = value.transpose(*axes)
+        else:
+            source[key] = value
+    converted = model.sanitize(source)
+    _assert_weights_equal(converted, expected)
+    _assert_weights_equal(model.sanitize(dict(converted)), converted)
+
+
+def _decision_tokenizer(tokens=(), **special_tokens):
+    """A word-level tokenizer over option labels plus `tokens`; `special_tokens`
+    (e.g. `bos_token`, `additional_special_tokens`) are added as special tokens."""
+    import string
+
+    from tokenizers import Tokenizer, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    labels = list(string.ascii_uppercase) + [
+        a + b for a in string.ascii_uppercase for b in string.ascii_uppercase
+    ]
+    vocab = ["[UNK]", "[PAD]", "[CLS]", "[SEP]", "[MASK]", *labels[:255], *tokens]
+    backend = Tokenizer(
+        models.WordLevel(dict(zip(vocab, range(len(vocab)))), unk_token="[UNK]")
+    )
+    backend.pre_tokenizer = pre_tokenizers.Whitespace()
+    return PreTrainedTokenizerFast(
+        tokenizer_object=backend,
+        unk_token="[UNK]",
+        pad_token="[PAD]",
+        cls_token="[CLS]",
+        sep_token="[SEP]",
+        mask_token="[MASK]",
+        **special_tokens,
+    )
+
+
+class ExtractionChecks:
+    def decision_models(self, case):
+        from dataclasses import asdict
+
+        from mlx_vlm import load, predict
+
+        model = _extraction_model(case["id"])
+        settings = case["decision_models"]
+        state = settings["state"]
+        questions = settings["questions"]
+        processor = _decision_tokenizer(
+            settings.get("tokens", ()), **settings.get("special_tokens", {})
+        )
+        expected = predict(model, processor, state, questions)
+        # Absent media are not forwarded, whichever media the model reads.
+        absent = predict(model, processor, state, questions, images=None, audio=None)
+        assert absent == expected
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "config.json").write_text(json.dumps(asdict(model.config)))
+            processor.save_pretrained(root)
+            mx.save_safetensors(
+                str(root / "model.safetensors"), dict(tree_flatten(model.parameters()))
+            )
+            loaded, tokenizer = load(directory)
+            actual = predict(loaded, tokenizer, state, questions)
+            assert actual["answers"] == expected["answers"]
+            assert actual.get("usage") == expected.get("usage")
+        assert set(expected["answers"]) == set(questions)
+        for name, answer in expected["answers"].items():
+            question = questions[name]
+            kind = question["type"]
+            assert answer["type"] == kind
+            if kind == "choice":
+                assert answer["value"] in question["criteria"]
+            elif kind == "score":
+                assert 0 <= answer["value"] <= len(question["criteria"]) - 1
+            elif kind == "bool":
+                assert isinstance(answer["value"], bool)
+                assert 0 <= answer["probability"] <= 1
+            elif kind == "multi_label":
+                assert set(answer["value"]) <= set(question["criteria"])
+            if "probabilities" in answer:
+                assert sum(answer["probabilities"].values()) == pytest.approx(
+                    1, abs=1e-3
+                )
+        with pytest.raises(ValueError, match="does not support"):
+            predict(model, processor, state, {"invalid": {"type": "unknown"}})
+
+    def registry_and_config(self, case):
+        name = case["module"]
+        module = importlib.import_module(f"mlx_vlm.models.{name}")
+        resolved, model_type = get_model_and_args({"model_type": name})
+        assert resolved is module and model_type == name
+        config = module.ModelConfig.from_dict(copy.deepcopy(case["config"]))
+        assert isinstance(config, module.ModelConfig)
+
+    def forward(self, case):
+        name = case["id"]
+        mx.random.seed(0)
+        output = _extraction_model(name)(mx.random.normal(case["input_shape"]))
+        expected = case["output_shapes"]
+        if not isinstance(expected, dict):
+            output, expected = {"output": output}, {"output": expected}
+        for key, shape in expected.items():
+            assert output[key].shape == tuple(shape)
+            assert output[key].dtype == mx.float32
+            assert mx.all(mx.isfinite(output[key])).item()
+
+    def checkpoint(self, case):
+        name = case["id"]
+        model = _extraction_model(name)
+        weights = dict(tree_flatten(model.parameters()))
+        _assert_weights_equal(model.sanitize(dict(weights)), weights)
+        once = model.sanitize(dict(weights))
+        _assert_weights_equal(model.sanitize(dict(once)), once)
+
+
+@pytest.mark.parametrize("case", EXTRACTION_DATA["cases"], ids=lambda case: case["id"])
+def test_extraction_contract(case):
+    checks = ExtractionChecks()
+    for kind in case["checks"]:
+        getattr(checks, kind)(case)
+
+
+@pytest.mark.parametrize(
+    "stages, taps, global_layers",
+    [
+        ([2, 5, 8, 11], [1, 4, 7, 10], [2, 5, 8, 11]),  # base
+        ([3, 6, 9, 12], [2, 5, 8, 11], [3, 6, 9]),  # small, seg
+    ],
+)
+def test_rfdetr_backbone_stage_indexes(stages, taps, global_layers):
+    from mlx_vlm.models.rfdetr import ModelConfig
+    from mlx_vlm.models.rfdetr.vision import DINOv2Backbone
+
+    def layers(config):
+        backbone = DINOv2Backbone(config.backbone_config)
+        windowed = backbone.window_block_indexes
+        return backbone.config.out_feature_indexes, [
+            i for i in range(12) if i not in windowed
+        ]
+
+    # Stage i is the output of block i - 1; the raw stage numbers are the
+    # global attention blocks (rfdetr compute_window_block_indexes).
+    config = ModelConfig(out_feature_indexes=stages)
+    assert layers(config) == (taps, global_layers)
+
+    # A saved config must reload to the same layers, with or without the
+    # derived sub-configs.
+    saved = json.loads(json.dumps(config.to_dict(), default=lambda c: c.to_dict()))
+    assert layers(ModelConfig.from_dict(saved)) == (taps, global_layers)
+    del saved["backbone_config"]
+    assert layers(ModelConfig.from_dict(saved)) == (taps, global_layers)
+
+
+def test_video_depth_anything_conv_checkpoint():
+    _check_conv_checkpoint(
+        _extraction_model("video_depth_anything"),
+        ("head.resize_layers.0", "head.resize_layers.1"),
+    )
+
+
+def test_depth_pro_2_conv_checkpoint():
+    _check_conv_checkpoint(
+        _extraction_model("depth_pro_2"),
+        ("encoder.reassemble.0.1.", "encoder.reassemble.1.1.", "head.1.")
+        + tuple(f"decoder.fusions.{i}.deconv." for i in range(4)),
+    )
+
+
+def test_depth_pro_2_quantized_focal_projection_matches_dense():
+    from mlx_vlm.models.depth_pro_2.encoder import PREFIX_TOKENS
+    from mlx_vlm.models.depth_pro_2.focal import FOVHead
+
+    mx.random.seed(0)
+    head = FOVHead(trunk_dim=16)
+    taps = [mx.random.normal((1, PREFIX_TOKENS + 4, 16)) for _ in range(4)]
+    quantized = head.proj.to_quantized(group_size=64, bits=8)
+
+    # Use the same decoded weights to isolate the effect of the input cast.
+    head.proj.weight = mx.dequantize(
+        quantized.weight, quantized.scales, quantized.biases, group_size=64, bits=8
+    )
+    expected = head(taps, grid=(2, 2))
+    head.proj = quantized
+    actual = head(taps, grid=(2, 2))
+    np.testing.assert_allclose(np.array(actual), np.array(expected), atol=1e-5)
+
+
+def test_depth_pro_2_converted_checkpoint_config(tmp_path):
+    from mlx_vlm.models.depth_pro_2 import DepthPro2Processor
+    from mlx_vlm.utils import load_processor
+
+    config = {**_extraction_config("depth_pro_2"), "model_type": "depth_pro_2"}
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    _, model_type = get_model_and_args(load_config(tmp_path))
+    assert model_type == "depth_pro_2"
+    processor = load_processor(tmp_path)
+    assert isinstance(processor, DepthPro2Processor)
+    pixels = processor(np.full((3, 5, 3), 255, dtype=np.uint8))["pixel_values"]
+    np.testing.assert_allclose(
+        np.array(pixels[0, 0]),
+        (1 - np.array([0.485, 0.456, 0.406])) / np.array([0.229, 0.224, 0.225]),
+        atol=1e-6,
+    )
+
+
+def test_depth_pro_2_video_blends_overlaps_and_returns_tail():
+    from mlx_vlm.models.depth_pro_2.generate import DepthPro2Predictor
+
+    class ClipModel:
+        def __call__(self, frames, *, cache):
+            return frames[..., 0] + frames[0, 0, 0, 0] + 1
+
+    predictor = DepthPro2Predictor(
+        ClipModel(), lambda frame: {"pixel_values": frame}, focal_checkpoint=None
+    )
+    frames = (mx.full((2, 3, 3), i, dtype=mx.float32) for i in range(7))
+    results = list(predictor.infer_video(frames, window=4, overlap=2, f_px=6))
+    expected = np.array([1, 2, 11 / 3, 16 / 3, 22 / 3, 26 / 3, 10])
+    assert len(results) == len(expected)
+    np.testing.assert_allclose(
+        [float(result["inverse_depth"][0, 0]) for result in results], expected
+    )
+    np.testing.assert_allclose(
+        [float(result["depth"][0, 0]) for result in results], 2 / expected
+    )
+
+
+def test_depth_pro_2_single_frame_cache_matches_independent_predictions():
+    from mlx_vlm.models.depth_pro_2.generate import DepthPro2Predictor
+
+    model = _extraction_model("depth_pro_2")
+    predictor = DepthPro2Predictor(model, focal_checkpoint=None)
+    stream = predictor.stream(window=1, mode="unbuffered")
+    for value in (80, 190):
+        frame = mx.full((35, 47, 3), value, dtype=mx.uint8)
+        (actual,) = stream.step(frame)
+        expected = predictor.infer(frame)
+        np.testing.assert_allclose(
+            np.array(actual["inverse_depth"]),
+            np.array(expected["inverse_depth"]),
+            rtol=1e-5,
+            atol=1e-6,
+        )
+        assert actual["depth"] is None and actual["focallength_px"] is None
+    assert stream.flush() == []
+
+
+def test_video_depth_anything_rejects_unknown_encoder():
+    from mlx_vlm.models.video_depth_anything import ModelConfig
+
+    with pytest.raises(ValueError):
+        ModelConfig(encoder="vitxl")
+
+
+def test_rfdetr_checkpoint_conversion():
+    from mlx_vlm.models.rfdetr import Model, ModelConfig
+
+    model = Model(ModelConfig(segmentation=True))
+    mx.random.seed(0)
+    expected = {
+        key: mx.random.normal(value.shape)
+        for key, value in tree_flatten(model.parameters())
+    }
+    renames = [
+        ("backbone.embeddings.", "backbone.0.encoder.encoder.embeddings."),
+        ("backbone.encoder.layers.", "backbone.0.encoder.encoder.encoder.layer."),
+        ("backbone.layernorm.", "backbone.0.encoder.encoder.layernorm."),
+        ("projector.", "backbone.0.projector."),
+        (".attention.q_proj.", ".attention.attention.query."),
+        (".attention.k_proj.", ".attention.attention.key."),
+        (".attention.v_proj.", ".attention.attention.value."),
+        (".attention.o_proj.", ".attention.output.dense."),
+        (".layer_scale1", ".layer_scale1.lambda1"),
+        (".layer_scale2", ".layer_scale2.lambda1"),
+    ]
+    source = {}
+    for key, value in expected.items():
+        for mlx_name, torch_name in renames:
+            key = key.replace(mlx_name, torch_name)
+        if value.ndim == 4:
+            value = value.transpose(0, 3, 1, 2)
+        source[f"model.{key}"] = value
+    for i in range(model.config.dec_layers):
+        prefix = f"model.transformer.decoder.layers.{i}.self_attn."
+        for suffix in ("weight", "bias"):
+            source[f"{prefix}in_proj_{suffix}"] = mx.concatenate(
+                [source.pop(f"{prefix}{name}_proj.{suffix}") for name in "qkv"]
+            )
+    mask_token = "model.backbone.0.encoder.encoder.embeddings.mask_token"
+    source[mask_token] = mx.zeros((1, 384))
+
+    converted = model.sanitize(source)
+    _assert_weights_equal(converted, expected)
+    _assert_weights_equal(model.sanitize(dict(converted)), expected)
+    model.load_weights(list(converted.items()), strict=True)
+
+
+class TestLayaDecisionModel(unittest.TestCase):
+    def test_checkpoint_conversion(self):
+        model = _extraction_model("laya")
+        expected = {
+            key: mx.arange(value.size, dtype=value.dtype).reshape(value.shape)
+            for key, value in tree_flatten(model.parameters())
+        }
+        source = dict(expected)
+        for i in range(model.config.head_layers):
+            prefix = f"head.layers.{i}"
+            for suffix in ("weight", "bias"):
+                parts = []
+                for offset, name in enumerate(("query_proj", "key_proj", "value_proj")):
+                    key = f"{prefix}.attention.{name}.{suffix}"
+                    expected[key] = source.pop(key) + offset * expected[key].size
+                    parts.append(expected[key])
+                source[f"{prefix}.self_attn.in_proj_{suffix}"] = mx.concatenate(parts)
+                source[f"{prefix}.self_attn.out_proj.{suffix}"] = source.pop(
+                    f"{prefix}.attention.out_proj.{suffix}"
+                )
+        for key in list(source):
+            if key.startswith(("scorer.layers.", "act_head.layers.")):
+                source[key.replace(".layers.", ".")] = source.pop(key)
+        converted = model.sanitize(source)
+        _assert_weights_equal(converted, expected)
+        _assert_weights_equal(model.sanitize(dict(converted)), expected)
+        model.load_weights(list(converted.items()), strict=True)
+
+    def test_padding_does_not_change_option_logits(self):
+        model = _extraction_model("laya")
+        single, _ = model(
+            mx.array([[1, 2, 3]]),
+            mx.array([[1, 1, 1]]),
+            mx.array([[1, 2]]),
+            mx.array([[True, True]]),
+            mx.array([0]),
+        )
+        batch, _ = model(
+            mx.array([[1, 2, 3, 0, 0], [1, 4, 5, 6, 7]]),
+            mx.array([[1, 1, 1, 0, 0], [1, 1, 1, 1, 1]]),
+            mx.array([[1, 2], [2, 3]]),
+            mx.array([[True, True], [True, True]]),
+            mx.array([0, 2]),
+        )
+        np.testing.assert_allclose(
+            np.asarray(single[0]), np.asarray(batch[0]), atol=2e-5
+        )
+
+    def test_activations_match_reference(self):
+        model = _extraction_model("laya")
+        values = [-3.0, -1.0, 0.0, 0.5, 2.0]
+        x = mx.array(values)
+        gelu = mx.array([v * (1 + math.erf(v / math.sqrt(2))) / 2 for v in values])
+        self.assertTrue(
+            mx.array_equal(model.head.layers[0].activation(x), mx.maximum(x, 0))
+        )
+        for activation in (model.scorer.layers[2], model.act_head.layers[1]):
+            self.assertTrue(mx.allclose(activation(x), gelu, atol=1e-7))
+
+    def test_criterion_rendering_matches_reference(self):
+        from mlx_vlm.models.laya.laya import _options
+
+        cases = [
+            (
+                {
+                    "type": "choice",
+                    "criteria": {
+                        "zero": 0,
+                        "false": False,
+                        "empty": "",
+                        "none": None,
+                        "object": {"é": True},
+                        "list": [0, False],
+                    },
+                },
+                [
+                    "zero: 0",
+                    "false: false",
+                    "empty",
+                    "none",
+                    'object: {"é": true}',
+                    "list: [0, false]",
+                ],
+            ),
+            (
+                {"type": "score", "criteria": [{"é": True}, [0, False]]},
+                ['level 0: {"é": true}', "level 1: [0, false]"],
+            ),
+            (
+                {"type": "noul", "criteria": {"false": 0, "true": False}},
+                ["false: 0", "true: false"],
+            ),
+            (
+                {
+                    "type": "noul",
+                    "criteria": {"false": {"é": True}, "true": [0, False]},
+                },
+                ['false: {"é": true}', "true: [0, false]"],
+            ),
+        ]
+        for question, expected in cases:
+            with self.subTest(question=question):
+                self.assertEqual(_options(question)[1], expected)
+
+    def test_calibrated_probabilities_match_reference(self):
+        from mlx_vlm.models.laya.laya import Laya
+
+        for temperature, effective in [
+            (0.1, 0.5),
+            (10, 5),
+            (2, 2),
+            ("nan", 1),
+            ("inf", 1),
+            (None, 1),
+            ("invalid", 1),
+        ]:
+            for bucket in (False, True):
+                with self.subTest(temperature=temperature, bucket=bucket):
+                    settings = {"temperature": [temperature] * 3}
+                    if bucket:
+                        settings.update(
+                            temperature=[1.0] * 3,
+                            temperature_by_options={"choice:2": temperature},
+                        )
+                    model = MagicMock(config=SimpleNamespace(decision_config=settings))
+                    model.return_value = (mx.array([[0.0, 1.0]]), mx.zeros((1, 2)))
+                    adapter = Laya(model, SimpleNamespace(pad_token_id=0))
+                    adapter._sequence = lambda *args: ([1, 2], [0, 1])
+                    result = adapter.predict(
+                        "text", {"route": {"type": "choice", "criteria": ["A", "B"]}}
+                    )
+                    expected = round(1 / (1 + math.exp(-1 / effective)), 4)
+                    self.assertEqual(
+                        result["answers"]["route"]["probabilities"]["B"], expected
+                    )
+
+
+_D1_QUESTIONS = {
+    "route": {"type": "choice", "instructions": "Route", "criteria": ["A", "B"]},
+    "quality": {
+        "type": "score",
+        "instructions": "Rate",
+        "criteria": ["low", "mid", "high"],
+    },
+    "finished": {"type": "bool", "instructions": "Finished"},
+}
+_D1_TEMPLATE = (
+    "{{ bos_token }}{% for m in messages %}<|im_start|>{{ m['role'] }}\n"
+    "{% for c in m['content'] %}{% if c['type'] == 'image' %}<image>"
+    "{% else %}{{ c['text'] }}{% endif %}{% endfor %}<|im_end|>\n{% endfor %}"
+)
+
+
+class _VocabTokenizer:
+    """One token per vocabulary entry, one token per character otherwise."""
+
+    def __init__(self, vocab):
+        self.ids = {token: i for i, token in enumerate(vocab)}
+
+    def encode(self, text, add_special_tokens=False):
+        if text in self.ids:
+            return [self.ids[text]]
+        return [1000 + ord(c) for c in text]
+
+
+def _d1_tokenizer():
+    return _decision_tokenizer(
+        ["yes", "no", "0", "1", "2", "Route", "Rate", "Finished"],
+        bos_token="<|startoftext|>",
+        additional_special_tokens=[
+            "<|im_start|>",
+            "<|im_end|>",
+            "<image>",
+            "<|image_start|>",
+            "<|image_end|>",
+        ],
+    )
+
+
+class TestD1DecisionModel(unittest.TestCase):
+    def test_prompt_matches_reference(self):
+        from mlx_vlm.models.d1.prompt import as_question, prefix_text, suffix_text
+
+        tok = _VocabTokenizer(["A", "B"])
+        head, tail = "<|im_start|>user\n", "<|im_end|>\n<|im_start|>assistant\n"
+        self.assertEqual(
+            prefix_text("Refund me", "<s>"), f"<s>{head}Refund me\n\n\nQUESTION:\n"
+        )
+        self.assertEqual(
+            prefix_text({"order": [1, "café"]}),
+            f'{head}{{\n  "order": [\n    1,\n    "café"\n  ]\n}}\n\n\nQUESTION:\n',
+        )
+        self.assertEqual(
+            prefix_text(None, "<s>", "<image><image>"), f"<s>{head}<image><image>"
+        )
+        cases = [
+            (
+                {"criteria": {"billing": "Charges", "tech_support": None}},
+                "Options:\nA Charges\nB tech support\n\n"
+                "Reply with the option code only.",
+            ),
+            (
+                {"criteria": ["x", "y"]},
+                "Options:\nx x\ny y\n\nReply with the option code only.",
+            ),
+            (
+                {"type": "bool", "criteria": {"false": "keep", "true": "refund"}},
+                "Yes: refund\nNo: keep\n\nReply with yes or no only.",
+            ),
+            ({"type": "bool"}, "\nReply with yes or no only."),
+            (
+                {"type": "score", "criteria": ["low", "high"]},
+                "0 low\n1 high\n\nReply with a single digit 0-1 only.",
+            ),
+        ]
+        for question, body in cases:
+            with self.subTest(question=question):
+                question = as_question({"instructions": "Q?", **question})
+                separator = "\n" if question["type"] == "noul" else "\n\n"
+                self.assertEqual(
+                    suffix_text(tok, question), f"Q?{separator}{body}{tail}"
+                )
+
+    def test_option_codes_and_aliases(self):
+        from mlx_vlm.models.d1.prompt import aliases, option_codes
+
+        self.assertEqual(option_codes(["x", " Y "]), ["x", "Y"])
+        self.assertEqual(option_codes(["red", "green"]), ["A", "B"])
+        self.assertEqual(option_codes(list(map(str, range(27))))[::26], ["00", "26"])
+        letters = [chr(c) for c in range(ord("A"), ord("Z") + 1)]
+        tok = _VocabTokenizer(letters + [f"{i:02d}" for i in range(1, 27)])
+        codes = aliases(tok, [f"label {i}" for i in range(27)])
+        # "00" is two tokens here, so it takes the first free code of the pool.
+        self.assertEqual(codes[:3], [("A", 0), ("01", 26), ("02", 27)])
+
+    def test_readout_max_pools_each_option(self):
+        from mlx_vlm.models.d1.d1 import _answer
+        from mlx_vlm.models.d1.prompt import readout, readout_ids
+
+        tok = _VocabTokenizer(["A", "B", " A", "yes", "Yes", "no", "0", "1", "2"])
+        choice = {"type": "choice", "criteria": {"red": None, "blue": None}}
+        noul = {"type": "noul", "criteria": None}
+        score = {"type": "score", "criteria": ["a", "b", "c"]}
+        self.assertEqual(readout_ids(tok, choice), [[0, 2], [1]])
+        self.assertEqual(readout_ids(tok, noul), [[3, 4], [5]])
+        self.assertEqual(readout_ids(tok, score), [[6], [7], [8]])
+        expected = [1 / (1 + math.exp(-1)), 1 / (1 + math.exp(1))]
+        np.testing.assert_allclose(
+            readout(tok, choice, {0: -3.0, 2: -1.0, 1: -2.0}), expected
+        )
+        np.testing.assert_allclose(
+            readout(tok, noul, {3: -4.0, 4: -0.5, 5: -1.5}), expected
+        )
+        self.assertEqual(
+            _answer(noul, [0.25, 0.75]),
+            {"type": "bool", "value": False, "probability": 0.25},
+        )
+        self.assertEqual(_answer(score, [0.2, 0.3, 0.5])["value"], 1.3)
+
+    def test_malformed_questions_are_value_errors(self):
+        from mlx_vlm import predict
+        from mlx_vlm.models.d1.prompt import aliases, as_question
+
+        model, tok = _extraction_model("d1"), _d1_tokenizer()
+        for question, message in [
+            ({"type": "bool"}, "instructions"),
+            ({"type": "noul", "instructions": "Q", "criteria": ["a", "b"]}, "criteria"),
+            (
+                {"type": "score", "instructions": "Q", "criteria": list("abcdefghijk")},
+                "2 to 10",
+            ),
+        ]:
+            with self.subTest(question=question):
+                with self.assertRaisesRegex(ValueError, message):
+                    predict(model, tok, "A B", {"q": question})
+        with self.assertRaisesRegex(ValueError, "noul criteria"):
+            as_question({"type": "noul", "instructions": "Q", "criteria": "yes"})
+        with self.assertRaisesRegex(ValueError, "two options"):
+            as_question({"instructions": "Q", "criteria": "ab"})
+        # One-character codes are the only single tokens here: 52 of them.
+        with self.assertRaisesRegex(ValueError, "alias"):
+            aliases(_VocabTokenizer([]), [f"label {i}" for i in range(53)])
+
+    def test_bool_criteria_take_only_true_and_false(self):
+        from mlx_vlm import predict
+        from mlx_vlm.models.d1.prompt import as_question, suffix_text
+
+        model, tok = _extraction_model("d1"), _d1_tokenizer()
+        for criteria in (
+            {"yes": "refund", "no": "keep"},
+            {True: "refund", False: "keep"},
+            {"true": "refund", "maybe": "keep"},
+        ):
+            question = {"type": "bool", "instructions": "Q", "criteria": criteria}
+            with self.subTest(criteria=criteria):
+                with self.assertRaisesRegex(ValueError, 'describe "true" and "false"'):
+                    predict(model, tok, "A B", {"q": question})
+        # A missing side still reads None, as in the reference.
+        partial = {"type": "bool", "instructions": "Q", "criteria": {"true": "refund"}}
+        self.assertIn("Yes: refund\nNo: None", suffix_text(tok, as_question(partial)))
+
+    def test_cap_pixels(self):
+        from PIL import Image
+
+        from mlx_vlm.models.d1.prompt import cap_pixels
+
+        small = cap_pixels(Image.new("RGBA", (100, 50)))
+        self.assertEqual((small.mode, small.size), ("RGB", (100, 50)))
+        self.assertEqual(cap_pixels(Image.new("RGB", (2048, 1024))).size, (1448, 724))
+
+    def test_questions_continue_the_shared_state(self):
+        from mlx_vlm.models.d1.prompt import as_question, prefix_text, suffix_text
+
+        model, tok = _extraction_model("d1"), _d1_tokenizer()
+        questions = [as_question(q) for q in _D1_QUESTIONS.values()]
+        state = {"ticket": "A B"}
+
+        def encode(text):
+            return tok.encode(text, add_special_tokens=False)
+
+        prefix = prefix_text(state, "<|startoftext|>")
+        trunk, branches, vision = model.decision_inputs(tok, state, questions)
+        self.assertEqual(trunk, encode(prefix))
+        self.assertEqual(branches, [encode(suffix_text(tok, q)) for q in questions])
+        self.assertEqual(vision, {})
+        together, read = model.probabilities(tok, state, questions)
+        self.assertEqual(read, len(trunk) + sum(map(len, branches)))
+        chunked, _ = model.probabilities(tok, state, questions, token_budget=1)
+        np.testing.assert_allclose(sum(chunked, []), sum(together, []), atol=1e-5)
+        for question, probabilities in zip(questions, together):
+            alone, read = model.probabilities(tok, state, [question])
+            self.assertEqual(read, len(encode(prefix + suffix_text(tok, question))))
+            np.testing.assert_allclose(alone[0], probabilities, atol=1e-5)
+
+    def test_long_trunks_are_prefilled_in_chunks(self):
+        from mlx_vlm.models.d1 import d1
+
+        model = _extraction_model("d1")
+        lm = model.language_model.model
+        forward, widths = type(lm).__call__, []
+
+        def spy(self, inputs, *args, **kwargs):
+            widths.append(inputs.shape[1])
+            return forward(self, inputs, *args, **kwargs)
+
+        rng = np.random.default_rng(0)
+        trunk = rng.integers(0, 320, 2500).tolist()
+        branches = [[1, 2, 3], [4, 5, 6]]
+        with patch.object(type(lm), "__call__", spy):
+            # Trunk widths, then one width per branch batch.
+            for length, questions, budget, expected in [
+                (2500, branches, 65536, [2048, 452, 3]),
+                (2500, [], 65536, [2048, 452]),
+                (2500, branches, 1000, [1000, 1000, 500, 3, 3]),
+                (300, branches, 65536, [300, 3]),
+                (300, [], 65536, [300]),
+            ]:
+                with self.subTest(length=length, questions=questions, budget=budget):
+                    ids = trunk[:length]
+                    widths.clear()
+                    chunked = model.answer_logprobs(ids, questions, None, budget)
+                    self.assertEqual(widths, expected)
+                    with patch.object(d1, "PREFILL_STEP", len(ids)):
+                        whole = model.answer_logprobs(ids, questions)
+                    np.testing.assert_allclose(chunked, whole, atol=1e-5)
+        for budget in (0, -1, None):
+            with self.assertRaisesRegex(ValueError, "token_budget must be at least 1"):
+                model.answer_logprobs(trunk[:300], [], None, budget)
+        # Each chunk is evaluated before the next, so a long trunk peaks far below
+        # one pass.
+        ids, peaks = rng.integers(0, 320, 16384).tolist(), []
+        for step in (d1.PREFILL_STEP, len(ids)):
+            with patch.object(d1, "PREFILL_STEP", step):
+                mx.synchronize()
+                mx.clear_cache()
+                mx.reset_peak_memory()
+                start = mx.get_active_memory()
+                model.answer_logprobs(ids, branches)
+                peaks.append(mx.get_peak_memory() - start)
+        self.assertLess(peaks[0], peaks[1] / 2)
+
+    def test_questions_are_batched_by_length(self):
+        from mlx_vlm.models.d1 import d1
+        from mlx_vlm.models.d1.prompt import as_question
+
+        # Longest first, each batch in request order; a new batch starts when a
+        # branch is under half the longest, or the budget is full.
+        lengths = [20, 981, 20, 97, 25, 50]
+        self.assertEqual(d1._chunks(lengths, 200, 65536), [[1], [3, 5], [0, 2, 4]])
+        self.assertEqual(d1._chunks([10] * 5, 10, 60), [[0, 1, 2], [3, 4]])
+        model, tok = _extraction_model("d1"), _d1_tokenizer()
+        choice = {
+            "type": "choice",
+            "instructions": "Route",
+            "criteria": {f"t{i}": "a long topic description" for i in range(20)},
+        }
+        questions = [as_question(q) for q in _D1_QUESTIONS.values()]
+        questions.insert(1, as_question(choice))
+        grouped, _ = model.probabilities(tok, "A B", questions)
+        one_batch = lambda lengths, trunk, budget: [list(range(len(lengths)))]
+        with patch.object(d1, "_chunks", one_batch):
+            padded, _ = model.probabilities(tok, "A B", questions)
+        np.testing.assert_allclose(sum(grouped, []), sum(padded, []), atol=1e-5)
+        for question, probabilities in zip(questions, grouped):
+            alone, _ = model.probabilities(tok, "A B", [question])
+            np.testing.assert_allclose(alone[0], probabilities, atol=1e-5)
+
+    def test_image_decisions_use_the_processor(self):
+        from PIL import Image
+        from transformers import Lfm2VlProcessor
+
+        from mlx_vlm import predict
+        from mlx_vlm.models.d1.prompt import as_question
+        from mlx_vlm.models.lfm2_vl.processing_lfm2_vl import Lfm2VlNumpyImageProcessor
+
+        tok = _d1_tokenizer()
+        processor = Lfm2VlProcessor(
+            image_processor=Lfm2VlNumpyImageProcessor(),
+            tokenizer=tok,
+            chat_template=_D1_TEMPLATE,
+        )
+        model = _extraction_model("d1")
+        model.config.image_token_index = tok.convert_tokens_to_ids("<image>")
+        questions = [as_question(q) for q in _D1_QUESTIONS.values()]
+        pixels = np.random.default_rng(0).integers(0, 256, (48, 64, 3), np.uint8)
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "photo.png")
+            Image.fromarray(pixels).save(path)
+            images = [Image.fromarray(pixels), path]
+            result = predict(model, processor, None, _D1_QUESTIONS, images=images)
+            trunk, branches, vision = model.decision_inputs(
+                processor, None, questions, images
+            )
+            together, _ = model.probabilities(processor, None, questions, images)
+            alone = [
+                model.probabilities(processor, None, [q], images)[0][0]
+                for q in questions
+            ]
+        self.assertEqual(
+            [answer["type"] for answer in result["answers"].values()],
+            ["choice", "score", "bool"],
+        )
+        self.assertEqual(
+            result["usage"]["input_tokens"], len(trunk) + sum(map(len, branches))
+        )
+        bos, start, image_start = tok.convert_tokens_to_ids(
+            ["<|startoftext|>", "<|im_start|>", "<|image_start|>"]
+        )
+        self.assertEqual((trunk[:2], trunk.count(image_start)), ([bos, start], 2))
+        mask = np.asarray(vision["pixel_attention_mask"])
+        self.assertEqual(vision["pixel_values"].shape[:2], (2, mask.sum(1).max()))
+        np.testing.assert_allclose(sum(alone, []), sum(together, []), atol=1e-5)
+        with self.assertRaisesRegex(ValueError, "processor"):
+            model.predict(tok, None, _D1_QUESTIONS, images=Image.fromarray(pixels))
+
+    def test_lfm2_vl_checkpoint_with_d1_auto_map_loads_as_d1(self):
+        from dataclasses import asdict
+
+        from mlx_vlm import load, predict
+        from mlx_vlm.models import d1, lfm2_vl
+
+        auto_map = {"AutoModel": "modeling_d1.D1Model"}
+        self.assertEqual(
+            get_model_and_args({"model_type": "lfm2_vl", "auto_map": auto_map}),
+            (d1, "d1"),
+        )
+        for other in (None, {"AutoModel": "modeling_lfm2_vl.Lfm2VlModel"}):
+            self.assertEqual(
+                get_model_and_args({"model_type": "lfm2_vl", "auto_map": other}),
+                (lfm2_vl, "lfm2_vl"),
+            )
+        model, tok = _extraction_model("d1"), _d1_tokenizer()
+        questions = {"route": _D1_QUESTIONS["route"]}
+        expected = predict(model, tok, "A B", questions)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            config = {**asdict(model.config), "model_type": "lfm2_vl"}
+            (root / "config.json").write_text(
+                json.dumps({**config, "auto_map": auto_map})
+            )
+            tok.save_pretrained(root)
+            weights = {}
+            for key, value in tree_flatten(model.parameters()):
+                if key.startswith("language_model.model."):  # the HF layout
+                    key = key.replace("language_model.model.", "model.language_model.")
+                    if key.endswith(".conv.conv.weight"):
+                        value = value.transpose(0, 2, 1)
+                weights[key] = value
+            mx.save_safetensors(str(root / "model.safetensors"), weights)
+            loaded, processor = load(directory)
+            actual = predict(loaded, processor, "A B", questions)
+        self.assertIsInstance(loaded, d1.Model)
+        self.assertEqual(loaded.config.model_type, "lfm2_vl")
+        self.assertEqual(actual["answers"], expected["answers"])
+        self.assertEqual(actual["usage"], expected["usage"])
+
+
+def _chars(text):
+    return [100 + ord(c) for c in text]
+
+
+class _CharTokenizer:
+    """d1-omni's delimiters as fixed ids and one token per character."""
+
+    bos_token_id = 1
+    special = {f"<|reserved_{i}|>": i for i in range(7, 12)} | {"<|mask|>": 16}
+
+    def convert_tokens_to_ids(self, token):
+        return self.special[token]
+
+    def __call__(self, text, add_special_tokens=False):
+        return {"input_ids": _chars(text)}
+
+
+# torchvision 0.29.1 ``resize(uint8, BILINEAR, antialias=True)`` of
+# ``_resize_input(h, w)`` to (height, width), as hex bytes in (H, W, C) order.
+_TORCHVISION_RESIZE = {
+    ((13, 17), (5, 7)): (
+        "5e7b986b819e7b7f8a758e76949c6b9d826e70718c6e8b8e64819e7693af6e8595817486"
+        "5b4c6587607d627f7a7b897f8185a27c7f768f7c5a6668768a728f7d9a7770839b7a8a97"
+        "7f9a8281986b898b758d7e68617e7d64778a945a4985835b86a39892afad939667"
+    ),
+    ((5, 7), (8, 11)): (
+        "001d3a2c49666a87a4a8c5e288a5c223405d617e9b9e7693dc102d8e3754466380173451"
+        "49668386a3c085a2bf7895b263809d627f9c7f7693c6607d805c793f5c793855726c89a6"
+        "a0bdda5a77946683a0aecbe8607d9a567390a8c5e2708daa3653705976934d6a8745627f"
+        "718eab7b98b56986a3375471425f7ca1bedb7592af44617e7b98b553708d2b486564819e"
+        "617e9b314e6b3d5a77607d9aa0bdda7a97b4526f8c9cb9d67d9ab753708d324f6c183552"
+        "04213e7491aeafcce9a5c2df7f9cb9607d9abdda67a7c4928aa7c47996b36683a0526f8c"
+        "89a6c39fbcd98ba8c57996b36d8aa7d4f10ec4e172b1ceebb4d1eea8c5e292afcc95b2cf"
+        "8ca9c67693b07592af7794b1"
+    ),
+    ((6, 40), (9, 7)): (
+        "70728f72747481787a85817c8789808d8d8f728f7272829a82916d7c86736b77837c8b86"
+        "8f9b708f826f6f8ca08da46d7f8e725e6d8a6d878b8f9d59a873705a77937e7d89a07687"
+        "946c89636f878a707a9a6980597693717c99906b88926b8876708d90738a89737d67849c"
+        "6683a073607a8b75888a7e99877a8c82786b94b1b55f7c99604e5aaf9f8c8599ac4e5e79"
+        "97623f6f8c9a81848f665867b39d897c899e6c5e7b7f67623e5b78a48e8670667cad8f84"
+        "74728b98648160728f"
+    ),
+    ((3, 130), (3, 12)): (
+        "75707f7e7d7b8a8983798379817e79838786777b85807d7c8b85847d747e81807a8e8984"
+        "83a08469867778927799796f7889688c6b676f879d7e9b7b6683929e8d6f8d7a88918662"
+        "6b73909f6d8a78698698627f95787a8f84758b706e839f697f86767996627390816b8891"
+    ),
+    ((2, 1000), (2, 7)): (
+        "7f7f7f7f7f80807f7f7f8080807f7f7f808080808080847d827e7d7f7e7f7d7f807e8081"
+        "7f81827f837e"
+    ),
+}
+
+
+def _resize_input(height, width):
+    i, j, c = np.meshgrid(*map(np.arange, (height, width, 3)), indexing="ij")
+    return ((i * 53 + j * 97 + c * 29 + (i * j) % 7 * 31) % 256).astype(np.uint8)
+
+
+def _numpy_resize(x, height, width):
+    """The int64 numpy resize d1-omni used before its int32 MLX version."""
+    from mlx_vlm.models.d1_omni.vision import _taps
+
+    for axis, n in ((1, width), (0, height)):
+        if x.shape[axis] == n:
+            continue
+        index, weights, bits = _taps(x.shape[axis], n)
+        shape = (1, -1, 1) if axis == 1 else (-1, 1, 1)
+        acc = np.int64(1 << (bits - 1))
+        for k in range(index.shape[1]):
+            src = np.take(x, index[:, k], axis=axis).astype(np.int64)
+            acc = acc + src * weights[:, k].reshape(shape)
+        x = np.clip(acc >> bits, 0, 255).astype(np.uint8)
+    return x
+
+
+def _random_d1_omni():
+    model = _extraction_model("d1_omni")
+    mx.random.seed(0)
+    weights = {
+        k: mx.random.normal(v.shape) * 0.5 for k, v in tree_flatten(model.parameters())
+    }
+    # Batch-norm variances stay positive.
+    weights.update({k: v.abs() + 0.5 for k, v in weights.items() if "running_var" in k})
+    model.load_weights(list(weights.items()))
+    return model
+
+
+def _flat(results):
+    return [p for probs, _ in results for row in probs for p in row]
+
+
+class TestD1OmniDecisionModel(unittest.TestCase):
+    def test_encode_matches_reference(self):
+        from mlx_vlm.models.d1_omni.prompt import encode
+
+        tok, t = _CharTokenizer(), _chars
+        choice = ("choice", "Pick", {"a": None, "b": "bee"})
+        ids, markers = encode(tok, "xy", choice, 16384)
+        self.assertEqual(
+            ids,
+            [1, 7, *t("xy"), 8, *t("Pick"), 9, 16, *t(" a"), 10]
+            + [9, 16, *t(" b: bee"), 10, 11],
+        )
+        self.assertEqual(markers, [10, 15])
+        # Three options leave 64 - 55 - 2 = 7 tokens of state.
+        score = ("score", "Rate", ["low", "mid", "high"])
+        ids, markers = encode(tok, "abcdefghijklmnop", score, 64)
+        self.assertEqual(
+            (ids[:9], len(ids), markers), ([1, 7, *t("abcdefg")], 64, [15, 31, 47])
+        )
+        # Instructions keep max(16, budget) = 96 tokens, each option 45.
+        long = ("choice", "Q" * 200, {"a": "x" * 100, "b": None})
+        ids, markers = encode(tok, "s", long, 16384)
+        self.assertEqual((len(ids), markers), (153, [100, 148]))
+        self.assertEqual(ids[3:101], [8, *t("Q" * 95), 9, 16])
+        self.assertEqual(ids[101:147], [*t(" a: " + "x" * 41), 10])
+        # Caller text cannot forge a delimiter or marker.
+        escaped = ("noul", "<|mask|>?", {"true": "<|reserved_9|>"})
+        ids, _ = encode(tok, "<|im_end|>", escaped, 16384)
+        self.assertEqual(
+            [i for i in ids if i < 100], [1, 7, 8, 9, 16, 10, 9, 16, 10, 11]
+        )
+        self.assertEqual(
+            "".join(chr(i - 100) for i in ids if i >= 100),
+            "<¦im_end¦><¦mask¦>? false: no, the statement does not hold"
+            " true: <¦reserved_9¦>",
+        )
+        with self.assertRaisesRegex(ValueError, "do not fit"):
+            encode(tok, "", ("noul", "q", None), 20)
+
+    def test_option_texts_and_temperature_buckets(self):
+        from mlx_vlm.models.d1_omni.prompt import (
+            as_question,
+            escape,
+            render_options,
+            temperature_key,
+        )
+
+        self.assertEqual(
+            escape("<|mask|> <|reserved_7|> <|not one|> <||>"),
+            "<¦mask¦> <¦reserved_7¦> <|not one|> <||>",
+        )
+        noul = as_question({"type": "bool", "instructions": "Q"})
+        self.assertEqual(noul, ("noul", "Q", None))
+        cases = [
+            (
+                noul,
+                None,
+                [
+                    "false: no, the statement does not hold",
+                    "true: yes, the statement holds",
+                ],
+            ),
+            (noul, {"false": "no", "true": "yes"}, ["false: no", "true: yes"]),
+            (("noul", "", {"yes": "Y", "no": "N"}), None, ["false: N", "true: Y"]),
+            (
+                ("noul", "", {"true": 0, "false": ""}),
+                {"false": "no", "true": "yes"},
+                ["false: no, the statement does not hold", "true: 0"],
+            ),
+            (
+                (
+                    "choice",
+                    "",
+                    {"zero": 0, "none": None, "empty": "", "o": {"é": True}},
+                ),
+                None,
+                ["zero: 0", "none", "empty", 'o: {"é": true}'],
+            ),
+            (
+                ("score", "", ["low", [0, False]]),
+                None,
+                ["level 0: low", "level 1: [0, false]"],
+            ),
+        ]
+        for question, default, expected in cases:
+            with self.subTest(question=question):
+                self.assertEqual(render_options(question, default), expected)
+        # After an audio prefix: numbered choices and bare yes/no nouls.
+        spoken = [
+            (cases[1][0], ["false: no", "true: yes"]),
+            (
+                ("choice", "", {"a": None, "b": "", "c": "sea", "d": [1]}),
+                [
+                    "option_000: a",
+                    "option_001: b",
+                    "option_002: sea",
+                    "option_003: [1]",
+                ],
+            ),
+            (cases[-1][0], ["level 0: low", "level 1: [0, false]"]),
+        ]
+        for question, expected in spoken:
+            with self.subTest(question=question, audio=True):
+                self.assertEqual(render_options(question, audio=True), expected)
+        choice = as_question(
+            {"type": "choice", "instructions": 1, "criteria": list("abc")}
+        )
+        self.assertEqual(choice, ("choice", "1", dict.fromkeys("abc")))
+        for question, key in [
+            (noul, "noul:2"),
+            (choice, "choice:3-5"),
+            (("score", "", list("abcdef")), "score:6-10"),
+            (("choice", "", dict.fromkeys("abcdefghijkl")), "choice:11+"),
+        ]:
+            self.assertEqual(temperature_key(question), key)
+        with self.assertRaisesRegex(ValueError, "2 to 10"):
+            as_question(
+                {"type": "score", "instructions": "", "criteria": list("abcdefghijk")}
+            )
+
+    def test_bool_criteria_take_true_and_false_or_yes_and_no(self):
+        from mlx_vlm import predict
+        from mlx_vlm.models.d1_omni.prompt import as_question
+
+        model, tok = _random_d1_omni(), _CharTokenizer()
+        for criteria in (
+            {True: "refund", False: "keep"},
+            {"True": "refund", "False": "keep"},
+            {"true": "refund", "yes": "refund"},
+            {"no": "keep", "maybe": "refund"},
+        ):
+            question = {"type": "bool", "instructions": "Q", "criteria": criteria}
+            with self.subTest(criteria=criteria):
+                with self.assertRaisesRegex(ValueError, 'describe "true" and "false"'):
+                    predict(model, tok, "A B", {"q": question})
+        for criteria in (
+            {"true": "a", "false": "b"},
+            {"yes": "a", "no": "b"},
+            {"no": "b"},
+        ):
+            question = {"type": "bool", "instructions": "Q", "criteria": criteria}
+            self.assertEqual(as_question(question), ("noul", "Q", criteria))
+
+    def test_image_layout_matches_reference(self):
+        from PIL import Image
+
+        from mlx_vlm.models.d1_omni.vision import layout, preprocess
+
+        cases = [
+            ((640, 480), (1, 1), (416, 576), False),
+            ((64, 48), (1, 1), (224, 320), False),
+            ((300, 1400), (1, 1), (1088, 224), False),
+            ((1, 1), (1, 1), (256, 256), False),
+            ((2000, 1200), (3, 2), (384, 640), True),
+            ((3000, 260), (10, 1), (128, 1728), True),
+            ((1000, 1000), (2, 2), (512, 512), True),
+            # A ratio tie picks the larger grid once the image fills half of it.
+            ((1100, 1100), (3, 3), (512, 512), True),
+        ]
+        for (width, height), grid, thumbnail, tiled in cases:
+            with self.subTest(size=(width, height)):
+                self.assertEqual(
+                    layout(width, height),
+                    {"grid": grid, "thumbnail": thumbnail, "tiled": tiled},
+                )
+        with self.assertRaises(ValueError):
+            layout(0, 10)
+        inputs = preprocess(Image.new("RGB", (64, 48), (255, 0, 127)))
+        self.assertEqual(inputs["pixel_values"].shape, (1, 1024, 768))
+        self.assertEqual(inputs["spatial_shapes"].tolist(), [[14, 20]])
+        self.assertEqual(int(inputs["pixel_attention_mask"].sum()), 280)
+        np.testing.assert_allclose(
+            inputs["pixel_values"][0, 0, :6], [1, -1, -0.5 / 127.5] * 2, atol=1e-6
+        )
+        self.assertFalse(inputs["pixel_values"][0, 280:].any())
+
+    def test_image_resize_matches_torchvision(self):
+        from mlx_vlm.models.d1_omni.vision import TILE, layout, resize
+
+        for ((h, w), (height, width)), expected in _TORCHVISION_RESIZE.items():
+            with self.subTest(size=(h, w), to=(height, width)):
+                actual = resize(_resize_input(h, w), height, width)
+                self.assertEqual(actual.shape, (height, width, 3))
+                self.assertEqual(actual.tobytes().hex(), expected)
+        # The same bytes as the int64 numpy resize, at the sizes images take.
+        rng = np.random.default_rng(0)
+        for h, w in [(1, 1), (17, 9), (480, 640), (1200, 2000), (4097, 3)]:
+            x = rng.integers(0, 256, (h, w, 3), np.uint8)
+            plan = layout(w, h)
+            sizes = [plan["thumbnail"]]
+            if plan["tiled"]:
+                sizes.append((plan["grid"][1] * TILE, plan["grid"][0] * TILE))
+            for size in sizes:
+                with self.subTest(size=(h, w), to=size):
+                    np.testing.assert_array_equal(
+                        resize(x, *size), _numpy_resize(x, *size)
+                    )
+
+    def test_sanitize_converts_reference_checkpoint(self):
+        from mlx_vlm.models.d1_omni.audio import RENAMES
+
+        model = _extraction_model("d1_omni")
+        expected, start = {}, 0
+        for key, value in tree_flatten(model.parameters()):
+            expected[key] = mx.arange(start, start + value.size, dtype=value.dtype)
+            expected[key] = expected[key].reshape(value.shape)
+            start += value.size
+        source = {}
+        for key, value in expected.items():
+            if key.startswith("audio."):
+                for old, new in RENAMES:
+                    key = key.replace(new, old)
+                axes = {4: (0, 3, 1, 2), 3: (0, 2, 1)}.get(value.ndim)
+                source[key] = value if axes is None else value.transpose(*axes)
+                continue
+            if key.endswith(".conv.conv.weight"):
+                value = value.transpose(0, 2, 1)
+            key = key.replace("vision.tower.", "vision.tower.vision_model.")
+            key = key.replace("head.scorer.layers.", "head.scorer.")
+            source[key.replace(".attention.out_proj.", ".self_attn.out_proj.")] = value
+        for i in range(model.config.head_layers):
+            prefix = f"head.head.layers.{i}"
+            for suffix in ("weight", "bias"):
+                parts = [
+                    source.pop(f"{prefix}.attention.{name}_proj.{suffix}")
+                    for name in ("query", "key", "value")
+                ]
+                source[f"{prefix}.self_attn.in_proj_{suffix}"] = mx.concatenate(parts)
+        for key in (
+            "audio.encoder.pre_encode.conv.3.weight",
+            "audio.encoder.pre_encode.out.weight",
+            "audio.encoder.layers.0.self_attn.linear_pos.weight",
+            "audio.encoder.layers.0.self_attn.pos_bias_u",
+            "audio.encoder.layers.0.conv.depthwise_conv.weight",
+            "audio.encoder.layers.0.conv.batch_norm.running_var",
+            "audio.residual.down.weight",
+        ):
+            self.assertIn(key, source)
+        dropped = {
+            "audio.encoder.layers.0.conv.batch_norm.num_batches_tracked": mx.array(3),
+            "vision.tower.vision_model.embeddings.position_ids": mx.arange(16),
+        }
+        source.update(dropped)
+        converted = model.sanitize(source)
+        _assert_weights_equal(converted, expected)
+        _assert_weights_equal(model.sanitize(dict(converted)), expected)
+        model.load_weights(list(converted.items()), strict=True)
+
+    def test_image_decisions_batching_and_usage(self):
+        from PIL import Image
+
+        from mlx_vlm import predict
+        from mlx_vlm.models.d1_omni.prompt import as_question, encode
+
+        model, tok = _random_d1_omni(), _CharTokenizer()
+        pixels = np.random.default_rng(0).integers(0, 256, (48, 64, 3), np.uint8)
+        image = Image.fromarray(pixels)
+        q1 = {"type": "bool", "instructions": "Is it short?"}
+        q2 = {"type": "choice", "instructions": "Pick one", "criteria": ["a", "b", "c"]}
+        q3 = {
+            "type": "score",
+            "instructions": "Rate",
+            "criteria": ["low", "mid", "high"],
+        }
+        requests = [
+            ("x" * 300, [q1, q2]),
+            ("hi", [q3]),
+            (None, [q1, q2], [image]),
+            ({"k": [1, 2]}, [q2], image),
+        ]
+
+        batched = model.probabilities(tok, requests)
+        alone = [model.probabilities(tok, [request])[0] for request in requests]
+        np.testing.assert_allclose(_flat(batched), _flat(alone), atol=1e-5)
+        rows = model.probabilities(tok, requests, token_budget=1)
+        np.testing.assert_allclose(_flat(batched), _flat(rows), atol=1e-5)
+        # Every question reads the 7 x 10 image prefix; image nouls say yes/no.
+        yes_no = {"false": "no", "true": "yes"}
+        texts = [encode(tok, "", as_question(q), 896, yes_no)[0] for q in (q1, q2)]
+        self.assertEqual(batched[2][1], 2 * 70 + sum(map(len, texts)))
+        # Calibration applies to text rows only.
+        model.config.temperatures = {}
+        uncalibrated = model.probabilities(tok, requests[1:3])
+        self.assertFalse(np.allclose(uncalibrated[0][0], batched[1][0], atol=1e-3))
+        np.testing.assert_allclose(
+            _flat(uncalibrated[1:]), _flat(batched[2:3]), atol=1e-5
+        )
+
+        result = predict(model, tok, None, {"a": q1, "b": q2, "c": q3}, images=[image])
+        answers = result["answers"]
+        alone = predict(
+            model, tok, None, {"a": q1, "b": q2}, images=[image], token_budget=1
+        )["answers"]
+        self.assertAlmostEqual(
+            alone["a"]["probability"], answers["a"]["probability"], places=3
+        )
+        self.assertEqual(
+            [a["type"] for a in answers.values()], ["bool", "choice", "score"]
+        )
+        [(same, _)] = model.probabilities(tok, [(None, [q1, q2, q3], [image])])
+        self.assertEqual(answers["a"]["probability"], round(same[0][1], 4))
+        self.assertEqual(set(answers["b"]["probabilities"]), {"a", "b", "c"})
+        self.assertEqual(
+            answers["c"]["metadata"]["legend"], {"0": "low", "1": "mid", "2": "high"}
+        )
+
+    def test_default_token_budget_bounds_batches(self):
+        from mlx_vlm.models.d1 import d1
+        from mlx_vlm.models.d1_omni import d1_omni
+
+        model, tok = _random_d1_omni(), _CharTokenizer()
+        batches = []
+
+        def forward(rows, *args):
+            batches.append(len(rows))
+            return [[0.5, 0.5]] * len(rows)
+
+        model._forward = forward
+        question = {"type": "bool", "instructions": "Q"}
+        model.probabilities(tok, [("x" * 3000, [question] * 6)])
+        # Rows of about 3,100 positions: 5 fit in 16384 (all 6 fit in 65536).
+        self.assertEqual(batches, [5, 1])
+        # d1-3B keeps 65536: a smaller budget is slower there and saves no memory.
+        for module, budget in ((d1_omni, 16384), (d1, 65536)):
+            for method in (module.Model.predict, module.Model.probabilities):
+                parameter = inspect.signature(method).parameters["token_budget"]
+                self.assertEqual(parameter.default, budget)
+
+    def test_rows_are_batched_by_length(self):
+        from PIL import Image
+
+        from mlx_vlm.models.d1_omni import d1_omni
+
+        rows = [(None, [0] * n) for n in (40, 900, 45, 300, 160, 100)]
+        batches = lambda budget: list(d1_omni._batches(rows, range(6), budget))
+        self.assertEqual(batches(16384), [[1], [3, 4], [5], [2, 0]])
+        self.assertEqual(batches(320), [[1], [3], [4, 5], [2, 0]])
+        # After a shared prefix, only the text lengths count against padding.
+        media = mx.zeros((1000, 8))
+        rows = [(media, [0] * n) for n in (40, 900, 45)]
+        self.assertEqual(list(d1_omni._batches(rows, range(3), 16384)), [[1, 2, 0]])
+        shared = d1_omni._batches(rows, range(3), 16384, shared=True)
+        self.assertEqual(list(shared), [[1], [2, 0]])
+
+        model, tok = _random_d1_omni(), _CharTokenizer()
+        image = Image.fromarray(
+            np.random.default_rng(0).integers(0, 256, (48, 64, 3), np.uint8)
+        )
+        choice = {
+            "type": "choice",
+            "instructions": "Pick one",
+            "criteria": {f"t{i}": "a long topic description" for i in range(20)},
+        }
+        questions = [
+            {"type": "bool", "instructions": "Short?"},
+            choice,
+            {"type": "score", "instructions": "Rate", "criteria": ["low", "high"]},
+            {"type": "bool", "instructions": "Is it?"},
+        ]
+        requests = [("x" * 50, questions), (None, questions, [image])]
+        grouped = model.probabilities(tok, requests)
+        one_batch = lambda rows, indices, budget, shared=False: [sorted(indices)]
+        with patch.object(d1_omni, "_batches", one_batch):
+            padded = model.probabilities(tok, requests)
+        np.testing.assert_allclose(_flat(grouped), _flat(padded), atol=1e-5)
+        for request, (probabilities, _) in zip(requests, grouped):
+            for question, expected in zip(questions, probabilities):
+                alone = (request[0], [question], *request[2:])
+                [(actual, _)] = model.probabilities(tok, [alone])
+                np.testing.assert_allclose(actual[0], expected, atol=1e-5)
+
+    def test_media_prefix_reads_only_media(self):
+        # Prefix queries never see text keys and the centred convolution never lets
+        # the last prefix position read the first text one, so the media prefix is
+        # encoded the same whatever text follows it.
+        trunk = _random_d1_omni().encoder
+        media = mx.random.normal((5, 64), key=mx.random.key(1))
+
+        def run(ids):
+            h = mx.concatenate([media, trunk.embed_tokens(mx.array(ids))])[None]
+            return np.array(trunk(h, mx.ones(h.shape[:2], dtype=mx.bool_), [5])[0])
+
+        first, second = run([1, 2, 3, 4]), run([9, 8, 7, 6])
+        np.testing.assert_array_equal(first[:5], second[:5])
+        self.assertFalse(np.allclose(first[5:], second[5:]))
+
+    def test_shared_media_prefix_matches_per_row_prefix(self):
+        from PIL import Image
+
+        model, tok = _random_d1_omni(), _CharTokenizer()
+        trunk = model.encoder
+        # Text rows after one shared prefix read what [prefix; text] rows read.
+        P, lengths = 5, [7, 3, 5]
+        media = mx.random.normal((P, 64), key=mx.random.key(1))
+        h = mx.random.normal((3, max(lengths), 64), key=mx.random.key(2))
+        pad = mx.arange(max(lengths))[None] < mx.array(lengths)[:, None]
+        rows = mx.concatenate([mx.broadcast_to(media, (3, P, 64)), h], axis=1)
+        rows_pad = mx.concatenate([mx.ones((3, P), mx.bool_), pad], axis=1)
+        expected = np.array(trunk(rows, rows_pad, [P] * 3)[:, P:])
+        actual = np.array(trunk.after(h, pad, trunk.prefix_state(media)))
+        for row, n in enumerate(lengths):
+            np.testing.assert_allclose(actual[row, :n], expected[row, :n], atol=1e-5)
+
+        calls = []
+        prefix_state = trunk.prefix_state
+        trunk.prefix_state = lambda media: calls.append(media) or prefix_state(media)
+        rng = np.random.default_rng(0)
+        image = Image.fromarray(rng.integers(0, 256, (48, 64, 3), np.uint8))
+        clip = (rng.normal(0, 0.1, 12000) * 32768).astype(np.int16)
+        questions = [
+            {"type": "bool", "instructions": "Short?"},
+            {"type": "choice", "instructions": "Pick one", "criteria": ["a", "bb"]},
+            {"type": "score", "instructions": "Rate it", "criteria": list("abcd")},
+        ]
+        for kind, media in (("image", ([image],)), ("audio", (None, clip))):
+            with self.subTest(media=kind):
+                calls.clear()
+                [shared] = model.probabilities(tok, [(None, questions, *media)])
+                self.assertEqual(len(calls), 1)
+                # One question per request runs its prefix in the row.
+                alone = model.probabilities(
+                    tok, [(None, [q], *media) for q in questions]
+                )
+                self.assertEqual(len(calls), 1)
+                np.testing.assert_allclose(_flat([shared]), _flat(alone), atol=1e-5)
+                self.assertEqual(shared[1], sum(read for _, read in alone))
+        # Every request that has several questions on media runs its prefix once.
+        calls.clear()
+        model.probabilities(
+            tok,
+            [
+                (None, questions[:2], [image]),
+                ("hi", questions),
+                (None, questions[1:], None, clip),
+                (None, questions[:1], [image]),
+            ],
+        )
+        self.assertEqual(len(calls), 2)
+
+    def test_short_conv_taps_left_centre_right(self):
+        trunk = _random_d1_omni().encoder
+        conv = next(layer.conv for layer in trunk.layers if hasattr(layer, "conv"))
+        conv.conv.weight = mx.broadcast_to(
+            mx.array([1.0, 10.0, 100.0])[None, :, None], conv.conv.weight.shape
+        )
+        x = np.random.default_rng(0).normal(size=(1, 6, 64)).astype(np.float32)
+        keep = np.array([[1, 1, 0, 1, 1, 1]], np.float32)  # a 3-position prefix
+        y = conv(mx.array(x), mx.ones((1, 6)), mx.array(keep))
+        b, c, u = np.split(x @ np.array(conv.in_proj.weight).T, 3, axis=-1)
+        z = np.pad(b * u, [(0, 0), (1, 1), (0, 0)])
+        z = z[:, :-2] + 10 * z[:, 1:-1] + 100 * keep[..., None] * z[:, 2:]
+        expected = (c * z) @ np.array(conv.out_proj.weight).T
+        np.testing.assert_allclose(
+            np.array(y), expected, rtol=0, atol=1e-5 * np.abs(expected).max()
+        )
+
+    def test_exif_orientation_applies_to_files_only(self):
+        from PIL import Image, ImageOps
+
+        from mlx_vlm import predict
+
+        model, tok = _random_d1_omni(), _CharTokenizer()
+        pixels = np.random.default_rng(0).integers(0, 256, (48, 96, 3), np.uint8)
+        questions = {"q": {"type": "bool", "instructions": "Upright?"}}
+
+        def answer(image):
+            return predict(model, tok, None, questions, images=[image])["answers"]
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "photo.jpg"
+            exif = Image.Exif()
+            exif[0x0112] = 6  # Orientation: rotate 90 degrees to display
+            Image.fromarray(pixels).save(path, exif=exif)
+            photo = Image.open(path)
+            photo.load()
+            stored = Image.fromarray(np.asarray(photo))
+            turned = ImageOps.exif_transpose(photo)
+            # A PIL image is read as given, as in the reference; a file is turned.
+            self.assertEqual(answer(photo), answer(stored))
+            self.assertEqual(answer(str(path)), answer(turned))
+            self.assertNotEqual(answer(stored), answer(turned))
+
+    def test_audio_waveform_inputs(self):
+        from mlx_vlm.models.d1_omni.audio import waveform
+
+        pcm = np.array([-32768, -1, 0, 1, 32767], np.int16)
+        samples = pcm.astype(np.float32) / 32768
+        for audio in (pcm, mx.array(pcm), samples, samples.tolist(), mx.array(samples)):
+            with self.subTest(audio=type(audio)):
+                x = waveform(audio)
+                self.assertEqual((x.dtype, x.shape), (mx.float32, (8000,)))
+                np.testing.assert_array_equal(np.array(x[:5]), samples)
+                self.assertFalse(np.array(x[5:]).any())
+        self.assertEqual(waveform(np.ones(31 * 16000, np.float32)).shape, (480000,))
+        # The reference pads even an empty clip with silence.
+        self.assertEqual(waveform(np.zeros(0, np.int16)).shape, (8000,))
+        with self.assertRaisesRegex(ValueError, "mono"):
+            waveform(np.zeros((8000, 2), np.int16))
+
+    def test_audio_decisions_batching_and_usage(self):
+        import wave
+
+        from PIL import Image
+
+        from mlx_vlm import predict
+        from mlx_vlm.models.d1_omni.prompt import as_question, encode
+
+        model, tok = _random_d1_omni(), _CharTokenizer()
+        rng = np.random.default_rng(0)
+        clip = (rng.normal(0, 0.1, 12000) * 32768).astype(np.int16)
+        image = Image.fromarray(rng.integers(0, 256, (48, 64, 3), np.uint8))
+        q1 = {"type": "bool", "instructions": "Loud?", "criteria": {"true": "very"}}
+        q2 = {"type": "choice", "instructions": "Pick one", "criteria": ["a", "b", "c"]}
+        q3 = {"type": "score", "instructions": "Rate", "criteria": ["low", "high"]}
+        requests = [
+            ("x" * 300, [q1, q2]),
+            (None, [q1, q2, q3], None, clip),
+            ({"k": [1, 2]}, [q2], None, clip[:9000].astype(np.float32) / 32768),
+            (None, [q3], [image]),
+            ("hi", [q3], None, None),
+        ]
+        batched = model.probabilities(tok, requests)
+        alone = [model.probabilities(tok, [request])[0] for request in requests]
+        np.testing.assert_allclose(_flat(batched), _flat(alone), atol=1e-5)
+        rows = model.probabilities(tok, requests, token_budget=1)
+        np.testing.assert_allclose(_flat(batched), _flat(rows), atol=1e-5)
+        # A missing state reads as {}, options are written as the audio questions
+        # were trained, and every question reads the 10-frame audio prefix.
+        texts = [
+            encode(tok, {}, as_question(q), 15360, audio=True)[0] for q in (q1, q2, q3)
+        ]
+        self.assertEqual(model.audio(clip).shape, (1, 10, 64))
+        self.assertEqual(batched[1][1], 3 * 10 + sum(map(len, texts)))
+        explicit = model.probabilities(tok, [({}, [q1, q2, q3], None, clip)])
+        np.testing.assert_allclose(_flat(explicit), _flat(alone[1:2]), atol=1e-6)
+        # Audio answers are not calibrated.
+        model.config.temperatures = {}
+        uncalibrated = model.probabilities(tok, requests[1:3])
+        np.testing.assert_allclose(_flat(uncalibrated), _flat(batched[1:3]), atol=1e-5)
+
+        questions = {"a": q1, "b": q2, "c": q3}
+        result = predict(model, tok, None, questions, audio=clip)
+        answers = result["answers"]
+        self.assertEqual(
+            [a["type"] for a in answers.values()], ["bool", "choice", "score"]
+        )
+        self.assertEqual(answers["a"]["probability"], round(alone[1][0][0][1], 4))
+        self.assertEqual(set(answers["b"]["probabilities"]), {"a", "b", "c"})
+        self.assertEqual(result["usage"]["input_tokens"], batched[1][1])
+        # int16 PCM is scaled by 1/32768; float samples and 16 kHz files agree.
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "clip.wav"
+            with wave.open(str(path), "wb") as f:
+                f.setnchannels(1), f.setsampwidth(2), f.setframerate(16000)
+                f.writeframes(clip.tobytes())
+            floats = clip.astype(np.float32) / 32768
+            for audio in (floats, mx.array(clip), str(path), path):
+                with self.subTest(audio=type(audio)):
+                    self.assertEqual(
+                        predict(model, tok, None, questions, audio=audio), result
+                    )
+            with open(path, "rb") as f:
+                self.assertEqual(predict(model, tok, None, questions, audio=f), result)
+            # Files that fail to decode, or decode to nothing, are caller errors.
+            empty, garbage = path.with_name("empty.wav"), path.with_name("bad.wav")
+            with wave.open(str(empty), "wb") as f:
+                f.setnchannels(1), f.setsampwidth(2), f.setframerate(16000)
+            garbage.write_bytes(b"not audio" * 10)
+            for audio, message in (
+                (path.with_name("no.wav"), "Failed to load audio"),
+                (garbage, "Failed to load audio"),
+                (io.BytesIO(b"not audio"), "Failed to load audio"),
+                (empty, "no samples"),
+            ):
+                with self.subTest(audio=audio):
+                    with self.assertRaisesRegex(ValueError, message):
+                        predict(model, tok, None, questions, audio=audio)
+        with self.assertRaisesRegex(ValueError, "images or audio, not both"):
+            predict(model, tok, None, questions, images=[image], audio=clip)
+        with self.assertRaisesRegex(ValueError, "mono"):
+            predict(model, tok, None, questions, audio=np.zeros((2, 8000), np.int16))
+
+
+class TestMiniCPMOcrJev:
+    def test_checkpoint_dispatch_and_no_lm_head(self):
+        from mlx_vlm.models.minicpm_ocr_jev import Model
+
+        cfg = _extraction_config("minicpm_ocr_jev")
+        cfg.update(
+            model_type="qwen3_5",
+            architectures=["Qwen3_5ForConditionalGeneration"],
+            problem_type="single_label_classification",
+        )
+        module, name = get_model_and_args(cfg)
+        assert name == "minicpm_ocr_jev"
+        model = module.Model(module.ModelConfig.from_dict(cfg))
+        assert isinstance(model, Model)
+        assert not hasattr(model.language_model, "lm_head")
+        assert model.score.weight.shape == (2, model.config.text_config.hidden_size)
+        assert not model.quant_predicate("score", model.score)
+        cfg.pop("problem_type")
+        assert get_model_and_args(cfg)[1] == "qwen3_5"
+        cfg["architectures"] = ["Qwen3_5ForSequenceClassification"]
+        assert get_model_and_args(cfg)[1] == "minicpm_ocr_jev"
+
+    def test_pooling_padding_and_reload(self, tmp_path):
+        from dataclasses import asdict
+
+        from mlx_vlm.models.minicpm_ocr_jev import Model, ModelConfig
+        from mlx_vlm.utils import load_model
+
+        mx.random.seed(7)
+        model = Model(ModelConfig.from_dict(_extraction_config("minicpm_ocr_jev")))
+        model.eval()
+        ids = mx.array([[1, 2, 3]])
+        expected = model(ids).logits
+        assert expected.shape == (1, 2)
+        for padded in [[[0, 0, 1, 2, 3]], [[1, 2, 3, 0, 0]]]:
+            padded = mx.array(padded)
+            actual = model(padded, attention_mask=padded != 0).logits
+            np.testing.assert_allclose(actual, expected, atol=1e-5)
+        with pytest.raises(ValueError, match="all-padding"):
+            model(mx.zeros((1, 3), dtype=mx.int32))
+        (tmp_path / "config.json").write_text(json.dumps(asdict(model.config)))
+        weights = dict(tree_flatten(model.parameters()))
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+        reloaded = load_model(tmp_path)
+        np.testing.assert_array_equal(reloaded(ids).logits, expected)
+        # A nonuniform score head is retained on both sanitize passes.
+        source = {
+            "score.weight": mx.arange(model.score.weight.size).reshape(
+                model.score.weight.shape
+            )
+        }
+        once = model.sanitize(source)
+        _assert_weights_equal(model.sanitize(once), source)
+
+    @pytest.mark.parametrize("text", ["", "{text}", "\n A\n  B \t\n"])
+    def test_prompt_matches_reference(self, text):
+        from mlx_vlm.models.minicpm_ocr_jev import build_prompt
+
+        # OpenBMB/MiniCPM-OCR@74c8876056c536ee55b204cc842112c515764512
+        # scripts/minicpm-ocr-jev/infer_vllm.py:build_prompt
+        expected = (
+            "<|im_start|>user\n"
+            "<|vision_start|><|image_pad|><|vision_end|>\n"
+            f"OCR文本：\n{text}\n"
+            "<|vision_start|><|image_pad|><|vision_end|>\n"
+            "第一张图是原图，第二张图是上述 OCR 文本渲染得到的图片。\n"
+            "请判断该 OCR 文本及其对应渲染图是否与原图内容一致。\n"
+            "这是一个二分类任务：一致标为 1，不一致标为 0。"
+            "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        )
+        assert build_prompt(text) == expected
+
+    def test_prompt_reference_fingerprint(self):
+        import hashlib
+
+        from mlx_vlm.models.minicpm_ocr_jev import build_prompt
+
+        fingerprint = hashlib.md5(build_prompt("{text}").encode("utf-8")).hexdigest()
+        assert fingerprint == "9aab68e8ba8ab4da17ba9752bddb199c"
+
+    def test_prompt_image_order_and_aspect_ratio(self):
+        from PIL import Image
+
+        from mlx_vlm.models.minicpm_ocr_jev import build_prompt, score
+        from mlx_vlm.models.minicpm_ocr_jev.scoring import load_image
+
+        text = "A\n  B "
+        prompt = build_prompt(text)
+        original = Image.new("RGB", (400, 1), "black")
+        rendering = Image.new("RGB", (10, 10), "red")
+        padded = load_image(original)
+        assert padded.size == (400, 3)
+        assert padded.getpixel((0, 0)) == (255, 255, 255)
+        inputs = {"input_ids": mx.array([[1, 2, 3]])}
+        with patch("mlx_vlm.utils.prepare_inputs", return_value=inputs) as prepare:
+            model = MagicMock(
+                return_value=SimpleNamespace(logits=mx.array([[0.0, 2.0]]))
+            )
+            result = score(model, object(), original, rendering, text)
+        assert prepare.call_args.kwargs["prompts"] == prompt
+        images = prepare.call_args.kwargs["images"]
+        assert images[0].size == (400, 3) and images[1].getpixel((0, 0)) == (255, 0, 0)
+        assert result["prob_1"] == pytest.approx(1 / (1 + math.exp(-2)))
+        assert result["n_tokens"] == 3
+
+
+def _smolvla_inputs():
+    rng = np.random.default_rng(7)
+    images = [
+        np.clip(rng.standard_normal((2, 64, 64, 3)), -1, 1).astype(np.float32)
+        for _ in range(2)
+    ]
+    ids = rng.integers(0, 128, size=(2, 8))
+    lang_masks = np.array([[1] * 6 + [0] * 2, [1] * 8], dtype=bool)
+    state = np.zeros((2, 32), np.float32)
+    state[:, :5] = rng.standard_normal((2, 5))
+    noise = rng.standard_normal((2, 8, 32)).astype(np.float32)
+    return (
+        [mx.array(image) for image in images],
+        [mx.ones((2,), dtype=mx.bool_)] * 2,
+        mx.array(ids),
+        mx.array(lang_masks),
+        mx.array(state),
+        mx.array(noise),
+    )
+
+
+def _smolvla_lerobot_weights(model):
+    """Deterministic weights in LeRobot's layout, one seed per tensor name."""
+    import zlib
+
+    weights = {}
+    for key, value in tree_flatten(model.parameters()):
+        shape = value.shape
+        if key.endswith("patch_embedding.weight"):
+            shape = (shape[0], shape[3], shape[1], shape[2])
+        rng = np.random.default_rng(zlib.crc32(key.encode()))
+        if len(shape) == 1 and "norm" in key:
+            weights[key] = 1 + 0.1 * rng.standard_normal(shape)
+        else:
+            weights[key] = 0.05 * rng.standard_normal(shape)
+    return {key: mx.array(value, dtype=mx.float32) for key, value in weights.items()}
+
+
+def test_smolvla_matches_lerobot_reference():
+    model = _extraction_model("smolvla")
+    weights = model.sanitize(_smolvla_lerobot_weights(model))
+    model.load_weights(list(weights.items()))
+    *inputs, noise = _smolvla_inputs()
+    actions = model.sample_actions(*inputs, noise=noise)
+    # LeRobot's VLAFlowMatching.sample_actions with the same weights and inputs
+    # in float32 (lerobot@56d1c5b, transformers 5.22): actions[:, :2, :4].
+    expected = [
+        [
+            [0.831565, 0.3908, -0.477686, -2.186693],
+            [0.752938, -0.533546, -1.702183, 1.462634],
+        ],
+        [
+            [-0.753851, -1.340683, 0.47222, -0.022693],
+            [-0.851629, -1.06543, 1.094828, 0.083513],
+        ],
+    ]
+    assert actions.shape == (2, 8, 32)
+    assert actions.dtype == mx.float32
+    np.testing.assert_allclose(np.asarray(actions[:, :2, :4]), expected, atol=1e-4)
+    assert float(mx.abs(actions).mean()) == pytest.approx(0.8788188, abs=1e-4)
+
+
+def test_smolvla_sanitize_maps_lerobot_checkpoint():
+    model = _extraction_model("smolvla")
+    expected = dict(tree_flatten(model.parameters()))
+    source = {}
+    for key, value in expected.items():
+        if key.endswith("patch_embedding.weight"):
+            value = value.transpose(0, 3, 1, 2)
+        source[f"model.{key}"] = value
+    text_layer = (
+        "model.vlm_with_expert.vlm.model.text_model.layers.{}.mlp.up_proj.weight"
+    )
+    source[text_layer.format(4)] = mx.zeros((128, 64))
+    source["model.vlm_with_expert.vlm.lm_head.weight"] = mx.zeros((128, 64))
+    _assert_weights_equal(model.sanitize(source), expected)
+
+
+def test_smolvla_sampling_is_seeded_by_noise():
+    model = _extraction_model("smolvla")
+    *inputs, noise = _smolvla_inputs()
+    first = model.sample_actions(*inputs, noise=noise)
+    assert mx.array_equal(first, model.sample_actions(*inputs, noise=noise)).item()
+    one_step = model.sample_actions(*inputs, noise=noise, num_steps=1)
+    assert not mx.allclose(first, one_step).item()
+    with pytest.raises(ValueError, match="noise must have shape"):
+        model.sample_actions(*inputs, noise=noise[:, :4])
+    with pytest.raises(ValueError, match="num_steps"):
+        model.sample_actions(*inputs, num_steps=0)
+
+
+def _smolvla_model(**extra):
+    from mlx_vlm.models import smolvla
+
+    raw = {**_extraction_config("smolvla"), **extra}
+    config = update_module_configs(
+        smolvla.ModelConfig.from_dict(raw), smolvla, raw, ["text", "vision"]
+    )
+    model = smolvla.Model(config)
+    model.eval()
+    return model
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {"attention_mode": "self_attn"},
+        {"num_expert_layers": 2, "self_attn_every_n_layers": -1},
+        {
+            "add_image_special_tokens": True,
+            "fake_image_token_id": 3,
+            "global_image_token_id": 4,
+            "prefix_length": 32,
+        },
+    ],
+)
+def test_smolvla_attention_variants(extra):
+    *inputs, noise = _smolvla_inputs()
+    actions = _smolvla_model(**extra).sample_actions(*inputs, noise=noise)
+    assert actions.shape == (2, 8, 32)
+    assert mx.all(mx.isfinite(actions)).item()
+
+
+def test_smolvla_config_rejects_mismatched_expert():
+    from mlx_vlm.models.smolvla import ModelConfig
+
+    with pytest.raises(ValueError, match="multiple of num_expert_layers"):
+        ModelConfig.from_dict({**_extraction_config("smolvla"), "num_expert_layers": 3})
+    with pytest.raises(ValueError, match="paired layers"):
+        ModelConfig.from_dict({**_extraction_config("smolvla"), "num_expert_layers": 2})
+
+
+def test_smolvla_resize_with_pad_matches_torch():
+    from mlx_vlm.models.smolvla.processing_smolvla import resize_with_pad
+
+    image = np.arange(4, dtype=np.float32).reshape(1, 2, 2, 1)
+    # F.interpolate(mode="bilinear", align_corners=False) to 4x4.
+    expected = np.array(
+        [
+            [0.0, 0.25, 0.75, 1.0],
+            [0.5, 0.75, 1.25, 1.5],
+            [1.5, 1.75, 2.25, 2.5],
+            [2.0, 2.25, 2.75, 3.0],
+        ]
+    )
+    np.testing.assert_allclose(resize_with_pad(image, 4, 4)[0, ..., 0], expected)
+    # Wide frames are padded at the top, tall frames on the left.
+    wide = resize_with_pad(np.ones((1, 2, 4, 3), np.float32), 4, 4)
+    assert (wide[0, :2] == 0).all() and (wide[0, 2:] == 1).all()
+    tall = resize_with_pad(np.ones((1, 4, 2, 3), np.float32), 4, 4)
+    assert (tall[0, :, :2] == 0).all() and (tall[0, :, 2:] == 1).all()
+
+
+def _smolvla_processor(**overrides):
+    from mlx_vlm.models.smolvla import SmolVLAProcessor
+
+    config = {
+        **_extraction_config("smolvla"),
+        "empty_cameras": 1,
+        "normalization": {
+            "observation.state": {
+                "mode": "MEAN_STD",
+                "mean": [1.0] * 5,
+                "std": [2.0] * 5,
+            },
+            "action": {
+                "mode": "MIN_MAX",
+                "min": [-1.0, 0, 0, 0],
+                "max": [3.0, 1, 1, 1],
+            },
+        },
+        **overrides,
+    }
+    return SmolVLAProcessor(_decision_tokenizer(("pick", "cube")), config)
+
+
+def test_smolvla_processor_inputs():
+    processor = _smolvla_processor()
+    frame = np.full((32, 64, 3), 255, np.uint8)
+    inputs = processor([frame], np.full(5, 3.0), "pick cube")
+
+    # Missing cameras become blank images, up to empty_cameras.
+    assert [image.shape for image in inputs["images"]] == [(1, 64, 64, 3)] * 2
+    assert [mask.tolist() for mask in inputs["image_masks"]] == [[True], [False]]
+    assert mx.all(inputs["images"][1] == -1).item()
+    assert mx.all(inputs["images"][0][:, :32] == -1).item()
+    assert mx.all(inputs["images"][0][:, 32:] == 1).item()
+    # (3 - mean) / std, zero-padded to max_state_dim.
+    np.testing.assert_allclose(
+        np.asarray(inputs["state"]), [[1.0] * 5 + [0.0] * 27], rtol=1e-6
+    )
+    assert inputs["lang_tokens"].shape == inputs["lang_masks"].shape
+
+
+def test_smolvla_processor_appends_newline_to_tasks():
+    processor = _smolvla_processor()
+    processor.tokenizer = MagicMock(
+        return_value={"input_ids": np.zeros((2, 3)), "attention_mask": np.ones((2, 3))}
+    )
+    processor.tokenize(["pick cube", "done\n"], batch_size=2)
+    args, kwargs = processor.tokenizer.call_args
+    assert args[0] == ["pick cube\n", "done\n"]
+    assert kwargs["padding_side"] == "right" and kwargs["max_length"] == 8
+    with pytest.raises(ValueError, match="one task per batch element"):
+        processor.tokenize(["pick cube"], batch_size=2)
+
+
+@pytest.mark.parametrize(
+    "stats",
+    [
+        {"mode": "MEAN_STD", "mean": [1.0, -2.0], "std": [0.5, 3.0]},
+        {"mode": "MIN_MAX", "min": [0.0, -1.0], "max": [2.0, -1.0]},
+        {"mode": "QUANTILES", "q01": [0.0, 1.0], "q99": [4.0, 2.0]},
+        {"mode": "QUANTILE10", "q10": [-1.0, 0.0], "q90": [1.0, 5.0]},
+    ],
+)
+def test_smolvla_action_normalization_round_trip(stats):
+    processor = _smolvla_processor(
+        action_dim=2, normalization={"observation.state": stats, "action": stats}
+    )
+    actions = np.array([[[0.25, -0.5], [1.5, 2.0]]], np.float32)
+    normalized = processor._transform("action", actions, inverse=False)
+    np.testing.assert_allclose(
+        processor.unnormalize_actions(np.pad(normalized, [(0, 0), (0, 0), (0, 3)])),
+        actions,
+        rtol=1e-5,
+        atol=1e-6,
+    )
+
+
+def test_smolvla_load_and_select_action(tmp_path):
+    from dataclasses import asdict
+
+    from mlx_vlm import load
+    from mlx_vlm.models.smolvla import SmolVLAProcessor
+    from mlx_vlm.models.smolvla.generate import SmolVLAPredictor
+
+    tokenizer = _decision_tokenizer(("pick", "cube"))
+    model = _smolvla_model(
+        text_config={
+            **_extraction_config("smolvla")["text_config"],
+            "vocab_size": len(tokenizer),
+        }
+    )
+    (tmp_path / "config.json").write_text(json.dumps(asdict(model.config)))
+    tokenizer.save_pretrained(tmp_path)
+    mx.save_safetensors(
+        str(tmp_path / "model.safetensors"), dict(tree_flatten(model.parameters()))
+    )
+    loaded, processor = load(str(tmp_path))
+    assert isinstance(processor, SmolVLAProcessor)
+
+    frames = [np.zeros((48, 64, 3), np.uint8)] * 2
+    state = np.arange(5, dtype=np.float32)
+    noise = np.random.default_rng(0).standard_normal((1, 8, 32))
+    predictor = SmolVLAPredictor(loaded, processor)
+    chunk = predictor.predict(frames, state, "pick cube", noise=noise)
+    assert chunk.shape == (8, 4)
+    expected = SmolVLAPredictor(model, processor).predict(
+        frames, state, "pick cube", noise=noise
+    )
+    np.testing.assert_array_equal(chunk, expected)
+
+    # select_action replays the first n_action_steps actions of a chunk.
+    with patch.object(predictor, "predict", return_value=chunk) as predict:
+        actions = [
+            predictor.select_action(frames, state, "pick cube") for _ in range(5)
+        ]
+    assert predict.call_count == 2
+    np.testing.assert_array_equal(actions[:4], chunk[:4])
+    predictor.reset()
+    assert not predictor._queue
+
+
+@pytest.mark.parametrize("grid_side", [4, 12])
+def test_smolvla_non_native_patch_positions(grid_side):
+    wrapper = _smolvla_model().vlm_with_expert
+    vision = wrapper.vlm.model.vision_model
+    embeddings = vision.embeddings
+    pixels = mx.zeros((2, grid_side * 8, grid_side * 8, 3))
+    # Transformers buckets both spatial axes into the 8x8 pretrained grid.
+    axis = np.arange(grid_side) * 8 // grid_side
+    ids = mx.array((axis[:, None] * 8 + axis).reshape(-1))
+    patches = embeddings.patch_embedding(pixels).reshape(2, grid_side**2, -1)
+    encoded, _ = vision.encoder(patches + embeddings.position_embedding(ids))
+    expected = wrapper.vlm.model.connector(vision.post_layernorm(encoded))
+    np.testing.assert_allclose(wrapper.embed_image(pixels), expected, atol=1e-6)
+
+
+@pytest.mark.parametrize(
+    "legacy,expected_state,expected_action",
+    [
+        (False, [-0.47851583, 0.35385495], [1.4753065, 2.1002178]),
+        (True, [-0.58812487, 0.22216253], [0.84803301, 1.47294438]),
+    ],
+)
+def test_smolvla_aloha_coordinate_order(legacy, expected_state, expected_action):
+    # Gripper values from LeRobot's _pi_aloha_decode_state / _encode_actions,
+    # with v0.3.3 in-model normalization or the newer processor pipelines.
+    processor = _smolvla_processor(
+        adapt_to_pi_aloha=True,
+        state_dim=14,
+        action_dim=14,
+        normalization={
+            "observation.state": {
+                "mode": "MEAN_STD",
+                "mean": [0.1] * 14,
+                "std": [0.8] * 14,
+                "legacy": legacy,
+            },
+            "action": {
+                "mode": "MEAN_STD",
+                "mean": [0.3] * 14,
+                "std": [2.0] * 14,
+                "legacy": legacy,
+            },
+        },
+    )
+    state = np.full((2, 14), 0.5, dtype=np.float32)
+    state[:, [6, 13]] = [0.25, 0.7]
+    actions = np.full((2, 3, 32), 0.4, dtype=np.float32)
+    actions[..., [6, 13]] = [0.2, 0.8]
+    original_state, original_actions = state.copy(), actions.copy()
+    prepared = np.asarray(processor.normalize_state(state))
+    returned = processor.unnormalize_actions(actions)
+    expected = np.full((2, 32), 0.5, dtype=np.float32)
+    expected[:, 14:] = 0
+    expected[:, [1, 2, 8, 9]] = -0.75 if legacy else -0.5
+    expected[:, [6, 13]] = expected_state
+    np.testing.assert_allclose(prepared, expected, atol=1e-6)
+    expected = np.full((2, 3, 14), 1.1, dtype=np.float32)
+    expected[..., [1, 2, 8, 9]] = -1.1 if legacy else -0.5
+    expected[..., [6, 13]] = expected_action
+    np.testing.assert_allclose(returned, expected, atol=1e-6)
+    np.testing.assert_array_equal(state, original_state)
+    np.testing.assert_array_equal(actions, original_actions)
+
+
+def _smolvla_checkpoint(tmp_path):
+    """Tiny LeRobot policy and tokenizer-only backbone for offline conversion."""
+    source = tmp_path / "policy"
+    backbone = tmp_path / "backbone@local"
+    source.mkdir()
+    tokenizer = _decision_tokenizer(("pick",))
+    tokenizer.save_pretrained(backbone)
+    config = _extraction_config("smolvla")
+    config["text_config"]["vocab_size"] = len(tokenizer)
+    (backbone / "config.json").write_text(
+        json.dumps(
+            {
+                key: config[key]
+                for key in ("vision_config", "text_config", "scale_factor")
+            }
+        )
+    )
+    top, wrist = config.pop("image_features")
+    visual = {"type": "VISUAL", "shape": [3, 64, 64]}
+    config.update(
+        {
+            "type": "smolvla",
+            "vlm_model_name": str(backbone),
+            "input_features": {
+                top: visual,
+                wrist: visual,
+                "observation.state": {"type": "STATE", "shape": [5]},
+                "observation.images.empty_camera_0": visual,
+            },
+            "empty_cameras": 1,
+            "output_features": {"action": {"type": "ACTION", "shape": [4]}},
+            "normalization_mapping": {
+                "VISUAL": "IDENTITY",
+                "STATE": "MEAN_STD",
+                "ACTION": "MEAN_STD",
+            },
+        }
+    )
+    model = _smolvla_model(text_config=config["text_config"])
+    weights = _smolvla_lerobot_weights(model)
+    return source, backbone, config, weights
+
+
+@pytest.mark.parametrize("has_shared_stats", [False, True])
+def test_smolvla_converts_compiled_legacy_and_pinned_backbone(
+    tmp_path, has_shared_stats
+):
+    from mlx_vlm import load
+    from mlx_vlm.models.smolvla.convert import TOKENIZER_FILES, convert
+
+    source, backbone, config, weights = _smolvla_checkpoint(tmp_path)
+    config.update(vlm_model_name="example/backbone@v2", adapt_to_pi_aloha=True)
+    config["input_features"]["observation.state"]["shape"] = [14]
+    config["output_features"]["action"]["shape"] = [14]
+    del config["input_features"]["observation.images.empty_camera_0"]
+    (source / "config.json").write_text(json.dumps(config))
+    raw = {f"model._orig_mod.{k}": v for k, v in weights.items()}
+    raw["normalize_inputs.so100-blue_buffer_observation_state.mean"] = mx.full(
+        (6,), 42.0
+    )
+    raw["unnormalize_outputs.so100_buffer_action.std"] = mx.zeros((6,))
+    raw["normalize_targets.buffer_action.mean"] = mx.full((14,), 99.0)
+    if has_shared_stats:
+        raw.update(
+            {
+                "normalize_inputs.buffer_observation_state.mean": mx.zeros((14,)),
+                "normalize_inputs.buffer_observation_state.std": mx.ones((14,)),
+                "unnormalize_outputs.buffer_action.mean": mx.zeros((14,)),
+                "unnormalize_outputs.buffer_action.std": mx.ones((14,)),
+            }
+        )
+    mx.save_safetensors(str(source / "model.safetensors"), raw)
+    output = tmp_path / "converted"
+    with patch(
+        "mlx_vlm.models.smolvla.convert.get_model_path", side_effect=[source, backbone]
+    ) as resolve:
+        convert(str(source), output)
+    resolve.assert_called_with(
+        "example/backbone", revision="v2", allow_patterns=TOKENIZER_FILES
+    )
+    model, processor = load(str(output))
+    expected = model.sanitize(weights)
+    _assert_weights_equal(dict(tree_flatten(model.parameters())), expected)
+    assert model.config.adapt_to_pi_aloha
+    assert model.config.image_features[-1] == "observation.images.empty_camera_0"
+    if has_shared_stats:
+        assert processor.normalization["observation.state"]["mean"] == [0.0] * 14
+        assert processor.normalization["action"]["mean"] == [0.0] * 14
+        assert processor.normalization["action"]["legacy"]
+    else:
+        assert processor.normalization == {}
+
+
+@pytest.mark.parametrize("output_scaling", [False, True])
+def test_smolvla_converts_camera_and_output_pipelines(tmp_path, output_scaling):
+    from mlx_vlm import load
+    from mlx_vlm.models.smolvla.convert import convert
+
+    source, _, config, weights = _smolvla_checkpoint(tmp_path)
+    top, wrist = _extraction_config("smolvla")["image_features"]
+    state_key, empty = "observation.state", "observation.images.empty_camera_0"
+    (source / "config.json").write_text(json.dumps(config))
+    mx.save_safetensors(
+        str(source / "model.safetensors"), {f"model.{k}": v for k, v in weights.items()}
+    )
+    pre = {
+        "registry_name": "normalizer_processor",
+        "state_file": "inputs.safetensors",
+        "config": {
+            "norm_map": {
+                "VISUAL": "MEAN_STD",
+                "STATE": "MEAN_STD",
+                "ACTION": "MEAN_STD",
+            },
+            "features": config["input_features"],
+            "normalize_observation_keys": [wrist, state_key],
+            "eps": 0.25,
+        },
+    }
+    mx.save_safetensors(
+        str(source / pre["state_file"]),
+        {
+            f"{wrist}.mean": mx.array([0.0, 0.125, 0.25]).reshape(3, 1, 1),
+            f"{wrist}.std": mx.array([0.25, 0.25, 0.25]),
+            f"{top}.mean": mx.ones((3,)),
+            f"{top}.std": mx.ones((3,)),
+            f"{state_key}.mean": mx.ones((5,)),
+            f"{state_key}.std": mx.full((5,), 0.25),
+            "action.mean": mx.full((4,), 3.0),
+            "action.std": mx.full((4,), 2.0),
+        },
+    )
+    (source / "policy_preprocessor.json").write_text(json.dumps({"steps": [pre]}))
+    post = [{"registry_name": "device_processor", "config": {"device": "cpu"}}]
+    if output_scaling:
+        post.insert(
+            0,
+            {
+                "registry_name": "unnormalizer_processor",
+                "state_file": "outputs.safetensors",
+                "config": {
+                    "norm_map": {"ACTION": "MIN_MAX", "STATE": "IDENTITY"},
+                    "eps": 0.5,
+                },
+            },
+        )
+        mx.save_safetensors(
+            str(source / "outputs.safetensors"),
+            {
+                "action.min": mx.full((4,), 2.0),
+                "action.max": mx.full((4,), 2.0),
+                f"{state_key}.mean": mx.full((5,), -42.0),
+            },
+        )
+    (source / "policy_postprocessor.json").write_text(json.dumps({"steps": post}))
+    output = tmp_path / "converted"
+    convert(str(source), output)
+    model, processor = load(str(output))
+    assert model.config.image_features == [top, wrist, empty]
+    frame = np.full((32, 64, 3), 0.5, np.float32)
+    images, masks = processor.prepare_images({wrist: frame, top: frame})
+    assert [m.tolist() for m in masks] == [[True], [True], [False]]
+    np.testing.assert_array_equal(np.asarray(images[0])[0, -1, 0], [0, 0, 0])
+    np.testing.assert_array_equal(np.asarray(images[1])[0, -1, 0], [1, 0.5, 0])
+    assert mx.all(images[1][:, 0] == -1).item()  # padding added after normalization
+    assert mx.all(images[2] == -1).item()
+    subset, _ = processor.prepare_images({wrist: frame})
+    np.testing.assert_array_equal(subset[0], images[1])
+    ordered, _ = processor.prepare_images([frame, frame])
+    np.testing.assert_array_equal(ordered[1], images[1])
+    with pytest.raises(ValueError, match="expects 3"):
+        processor.prepare_images([frame] * 4)
+    with pytest.raises(ValueError, match="Unknown.*camera"):
+        processor.prepare_images({"unconfigured": frame})
+    np.testing.assert_array_equal(
+        np.asarray(processor.normalize_state([2] * 5))[0, :5], [2] * 5
+    )
+    np.testing.assert_array_equal(
+        processor.unnormalize_actions(np.ones((1, 32))),
+        np.full((1, 4), 2.5 if output_scaling else 1.0),
+    )
