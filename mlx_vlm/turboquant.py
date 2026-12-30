@@ -120,7 +120,7 @@ def _mse_score_tiled_kernel(repeat_count: int):
         "        int k_words[DimsPerLane], k_offs[DimsPerLane];",
         "        bool k_spills[DimsPerLane];",
         "        for (int i = 0, d = lane; i < DimsPerLane; i++, d += 32) {",
-        "            int bo = d * Bits;",
+        "            int bo = (d < Dim ? d : 0) * Bits;",
         "            k_words[i] = bo / 32;",
         "            k_offs[i] = bo % 32;",
         "            k_spills[i] = (bo % 32 + Bits) > 32;",
@@ -139,7 +139,6 @@ def _mse_score_tiled_kernel(repeat_count: int):
 
     lines += [
         "            for (int i = 0; i < DimsPerLane; i++) {",
-        "                if (lane + i * 32 >= Dim) break;",
         "                uint vv = (pt[k_words[i]] >> k_offs[i]);",
         "                if (k_spills[i]) vv |= pt[k_words[i]+1] << (Bits - (k_offs[i]+Bits-32));",
         "                float code = codebook[vv & mask];",
