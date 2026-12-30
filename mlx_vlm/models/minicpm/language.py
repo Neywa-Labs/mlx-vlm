@@ -124,11 +124,8 @@ class MiniCPMModel(nn.Module):
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
     def __call__(self, inputs: mx.array, cache=None, inputs_embeds=None):
-        h = (
-            self.embed_tokens(inputs)
-            if inputs_embeds is None
-            else inputs_embeds * self.args.scale_emb
-        )
+        h = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
+        h = h * self.args.scale_emb
 
         if cache is None:
             cache = [None] * len(self.layers)
