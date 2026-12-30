@@ -70,6 +70,7 @@ MODEL_CONFIG = {
     "minicpmv4_7": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "minicpm_ocr": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral3": MessageFormat.LIST_WITH_IMAGE_FIRST,
+    "mistral5": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "mistral_large4": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v": MessageFormat.LIST_WITH_IMAGE_FIRST,
     "glm4v_moe": MessageFormat.LIST_WITH_IMAGE_FIRST,
@@ -215,6 +216,10 @@ def _get_role_content(item: Any) -> Union[tuple[str, Any], None]:
     return None
 
 
+_VIDEO_PARTS = ("video", "video_url", "input_video")
+_AUDIO_PARTS = ("audio", "input_audio", "audio_url")
+
+
 def _content_media_count(content: Any, media_types: tuple[str, ...]) -> int:
     if not isinstance(content, list):
         return 0
@@ -226,7 +231,7 @@ def _content_media_count(content: Any, media_types: tuple[str, ...]) -> int:
 
 
 def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
-    """Keep ordered text/image parts, with image payloads carried separately."""
+    """Keep ordered text/media parts, with media payloads carried separately."""
     if not isinstance(content, list):
         return extract_text_from_content(content)
     parts = []
@@ -240,7 +245,13 @@ def normalize_image_content(content: Any) -> Union[str, List[Dict[str, Any]]]:
             text = item.get("text") or item.get("content", "")
             if text:
                 parts.append({"type": "text", "text": text})
-    if any(part["type"] == "image" for part in parts):
+        elif kind in _VIDEO_PARTS:
+            video = item.get("video") or item.get("video_url")
+            if video.get("url") if isinstance(video, dict) else video:
+                parts.append({"type": "video"})
+        elif kind in _AUDIO_PARTS:
+            parts.append({"type": "audio"})
+    if any(part["type"] != "text" for part in parts):
         return parts
     return " ".join(part["text"] for part in parts).strip()
 
@@ -399,6 +410,7 @@ class MessageFormatter:
             "minicpmv4_6",
             "minicpmv4_7",
             "minimax_m3_vl",
+            "muse_glimmer",
             "muse_spark",
             "muse_spark_open",
             "llava_onevision",
@@ -656,7 +668,10 @@ class MessageFormatter:
             content = f"{prefix}{content}" if image_first else f"{content}{prefix}"
 
         if role == "user" and not skip_audio_token and num_audios > 0:
-            audio_prefix = "".join([f"<|audio_{i+1}|>" for i in range(num_audios)])
+            audio_offset = kwargs.get("audio_offset", 0)
+            audio_prefix = "".join(
+                [f"<|audio_{audio_offset+i+1}|>" for i in range(num_audios)]
+            )
             content = f"{audio_prefix}{content}"
 
         return {"role": role, "content": content}
@@ -678,6 +693,7 @@ class MessageFormatter:
         numbering runs across the whole conversation.
         """
         offset = kwargs.get("image_offset", 0)
+        audio_offset = kwargs.get("audio_offset", 0)
         explicit_images = _content_media_count(
             prompt, ("image", "image_url", "input_image")
         )
@@ -704,7 +720,9 @@ class MessageFormatter:
                 )
             if not skip_audio_token and num_audios > 0:
                 prefix_parts.append(
-                    "".join([f"<|audio_{i+1}|>" for i in range(num_audios)])
+                    "".join(
+                        [f"<|audio_{audio_offset+i+1}|>" for i in range(num_audios)]
+                    )
                 )
             if prefix_parts:
                 content = f"{''.join(prefix_parts)}{content}"
@@ -1151,6 +1169,8 @@ def apply_chat_template(
         # last user message for backward compatibility.
         last_user_idx = -1
         explicit_image_counts = [0] * len(prompt)
+        explicit_video_counts = [0] * len(prompt)
+        explicit_audio_counts = [0] * len(prompt)
         for i, p in enumerate(prompt):
             if isinstance(p, str):
                 last_user_idx = i
@@ -1166,6 +1186,13 @@ def apply_chat_template(
                     explicit_image_counts[i] = _content_media_count(
                         content, ("image", "image_url", "input_image")
                     )
+                if role == "user" and isinstance(content, list):
+                    explicit_video_counts[i] = _content_media_count(
+                        content, _VIDEO_PARTS
+                    )
+                    explicit_audio_counts[i] = _content_media_count(
+                        content, _AUDIO_PARTS
+                    )
 
         def _allocate_media_counts(explicit_counts, total_count):
             remaining = max(total_count - sum(explicit_counts), 0)
@@ -1175,22 +1202,41 @@ def apply_chat_template(
             return allocated
 
         image_counts = _allocate_media_counts(explicit_image_counts, num_images)
-        audio_counts = [0] * len(prompt)
-        if last_user_idx >= 0:
-            audio_counts[last_user_idx] = num_audios
+        audio_counts = _allocate_media_counts(explicit_audio_counts, num_audios)
+        videos = kwargs.get("video") or []
+        videos = list(videos) if isinstance(videos, (list, tuple)) else [videos]
+        video_counts = _allocate_media_counts(explicit_video_counts, len(videos))
+        fps = kwargs.get("fps")
+        if videos and isinstance(fps, list) and len(fps) != len(videos):
+            raise ValueError(f"Got {len(fps)} fps values for {len(videos)} videos.")
 
+        image_offset = audio_offset = video_offset = 0
         for i, p in enumerate(prompt):
+            # A marker without a matching audio payload must not add a placeholder.
+            audio_count = min(audio_counts[i], num_audios - audio_offset)
+            message_kwargs = {
+                **kwargs,
+                "image_offset": image_offset,
+                "audio_offset": audio_offset,
+            }
+            image_offset += image_counts[i]
+            audio_offset += audio_count
+            if videos:
+                own = slice(video_offset, video_offset + video_counts[i])
+                video_offset += video_counts[i]
+                message_kwargs["video"] = videos[own] or None
+                if isinstance(fps, list):
+                    message_kwargs["fps"] = fps[own]
             if isinstance(p, str):
                 messages.append(
                     get_message_json(
                         model_type,
                         p,
                         skip_image_token=image_counts[i] == 0,
-                        skip_audio_token=audio_counts[i] == 0,
+                        skip_audio_token=audio_count == 0,
                         num_images=image_counts[i],
-                        num_audios=audio_counts[i],
-                        image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        num_audios=audio_count,
+                        **message_kwargs,
                     )
                 )
             elif (role_content := _get_role_content(p)) is not None:
@@ -1209,12 +1255,11 @@ def apply_chat_template(
                         role,
                         skip_image_token=image_counts[i] == 0
                         or role in ["system", "assistant"],
-                        skip_audio_token=audio_counts[i] == 0
+                        skip_audio_token=audio_count == 0
                         or role in ["system", "assistant"],
                         num_images=image_counts[i],
-                        num_audios=audio_counts[i],
-                        image_offset=sum(image_counts[:i]),
-                        **kwargs,
+                        num_audios=audio_count,
+                        **message_kwargs,
                     )
                     if isinstance(p, dict) and isinstance(message, dict):
                         # Templates replay earlier reasoning, e.g. with preserve_thinking
