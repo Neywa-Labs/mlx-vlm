@@ -298,7 +298,9 @@ class LanguageModel(nn.Module):
         self.config = config
         self.model_type = config.model_type
         self.model = Gemma3Model(config, image_token_index=image_token_index)
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        self.tie_word_embeddings = config.tie_word_embeddings
+        if not self.tie_word_embeddings:
+            self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(
         self,
@@ -316,7 +318,12 @@ class LanguageModel(nn.Module):
             padding_mask=kwargs.get("padding_mask"),
             has_image_tokens=kwargs.get("has_image_tokens", True),
         )
-        out = project_logits(out, self.lm_head, kwargs.get("logits_to_keep"))
+        head = (
+            self.model.embed_tokens.as_linear
+            if self.tie_word_embeddings
+            else self.lm_head
+        )
+        out = project_logits(out, head, kwargs.get("logits_to_keep"))
         return LanguageModelOutput(logits=out)
 
     @property
@@ -337,12 +344,12 @@ class LanguageModel(nn.Module):
         )
 
     def sanitize(self, weights):
-        if "lm_head.weight" not in weights:
-            weights["language_model.lm_head.weight"] = weights[
-                "language_model.model.embed_tokens.weight"
-            ]
+        # Some tied checkpoints ship a copy of the embeddings as lm_head.
         return {
-            k: v for k, v in weights.items() if "self_attn.rotary_emb.inv_freq" not in k
+            k: v
+            for k, v in weights.items()
+            if "self_attn.rotary_emb.inv_freq" not in k
+            and not (self.tie_word_embeddings and "lm_head." in k)
         }
 
     @property

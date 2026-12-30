@@ -57,11 +57,20 @@ class Model(nn.Module):
         self.model_type = config.model_type
         self.config = config
 
+        if not config.tie_word_embeddings:
+            config.text_config.tie_word_embeddings = False
         self.vision_tower = VisionModel(config.vision_config)
         self.language_model = LanguageModel(
             config.text_config, image_token_index=config.image_token_index
         )
         self.multi_modal_projector = Gemma3MultiModalProjector(config)
+
+    def sanitize(self, weights):
+        # An untied head is stored at the root of Hugging Face checkpoints.
+        return {
+            f"language_model.{k}" if k.startswith("lm_head.") else k: v
+            for k, v in weights.items()
+        }
 
     def get_input_embeddings(
         self,
