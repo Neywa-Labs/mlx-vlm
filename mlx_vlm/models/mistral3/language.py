@@ -9,7 +9,8 @@ from ..base import (
     scaled_dot_product_attention,
 )
 from ..cache import KVCache, RotatingKVCache
-from ..mistral4.language import Mistral4Model, _get_llama_4_attn_scale
+from ..ministral3.language import _get_llama_4_attn_scale
+from ..mistral4.language import Mistral4Model
 from ..pixtral.language import Mistral
 from ..rope_utils import initialize_rope
 from ..switch_layers import (
@@ -171,15 +172,7 @@ class Ministral3(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        cache_offset = 0
-        if cache[0] is not None:
-            offset = cache[0].offset
-            if isinstance(offset, int):
-                cache_offset = offset
-            elif isinstance(offset, mx.array):
-                cache_offset = (offset if offset.ndim == 0 else offset[0]).item()
-            else:
-                raise ValueError(f"Unexpected cache offset type: {type(offset)}")
+        offset = cache[0].offset if cache[0] is not None else 0
 
         fa_mask = create_attention_mask(h, cache[self.fa_idx])
         if self.swa_idx is not None:
@@ -188,8 +181,8 @@ class Ministral3(nn.Module):
             )
 
         attn_scale = _get_llama_4_attn_scale(
-            cache_offset,
-            cache_offset + h.shape[1],
+            h.shape[1],
+            offset,
             self.config.rope_parameters["llama_4_scaling_beta"],
             self.config.rope_parameters["original_max_position_embeddings"],
         ).astype(h.dtype)
