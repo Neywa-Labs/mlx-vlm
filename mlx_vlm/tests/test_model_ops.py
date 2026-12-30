@@ -5,12 +5,17 @@ from __future__ import annotations
 import copy
 import importlib
 import json
+import mmap
+import os
 import shutil
 import stat
+import subprocess
+import sys
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import asdict
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -20,6 +25,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
+import mlx_vlm.models.qwen4_exp.ple_storage as ple_storage
 import mlx_vlm.models.rope_utils as rope_utils
 from mlx_vlm.convert import _preserve_existing_deepseek_v4_quantization
 from mlx_vlm.fp8 import _dequantize_fp8_weight, _quantize_fp8_weight
@@ -30,9 +36,11 @@ from mlx_vlm.models.paddleocr_vl.config import VisionConfig
 from mlx_vlm.models.paddleocr_vl.vision import Attention, VisionModel
 from mlx_vlm.models.qwen3_5 import language as lang
 from mlx_vlm.models.qwen4_exp.ple_storage import (
+    OffloadedNGramEmbedding,
     QuantizedMMapNGramEmbedding,
     build_quantized_ple_manifest,
     materialize_interleaved_ple_store,
+    offload_ngram_embeddings,
     prepare_external_ple_model,
 )
 from mlx_vlm.models.rfdetr.config import DINOv2Config
@@ -2320,6 +2328,302 @@ def test_qwen4_exp_external_ple_reader_rejects_mismatched_group_size(tmp_path, l
 
     with pytest.raises(ValueError, match="does not match"):
         QuantizedMMapNGramEmbedding(manifest_path)
+
+
+def _write_multi_file_ple_checkpoint(
+    path, shard_rows, quantization, *, num_files, width=32
+):
+    path.mkdir()
+    file_names = [
+        f"model-{idx + 1:05d}-of-{num_files:05d}.safetensors"
+        for idx in range(num_files)
+    ]
+    file_tensors = {name: {} for name in file_names}
+    file_tensors[file_names[0]]["language_model.model.embed_tokens.weight"] = mx.zeros(
+        (4, 8)
+    )
+    weight_map = {"language_model.model.embed_tokens.weight": file_names[0]}
+    config = {"text_config": {}, "quantization": {}}
+    resident = []
+    for shard, rows in enumerate(shard_rows):
+        file_name = file_names[shard % num_files]
+        prefix = f"{_PLE_PREFIX}.{shard}"
+        table = mx.random.normal(
+            (rows, width), dtype=mx.bfloat16, key=mx.random.key(shard)
+        )
+        params = mx.quantize(table, **quantization)
+        for name, tensor in zip(("weight", "scales", "biases"), params):
+            key = f"{prefix}.{name}"
+            file_tensors[file_name][key] = tensor
+            weight_map[key] = file_name
+        config["quantization"][prefix] = quantization
+        resident.append(mx.dequantize(*params, **quantization))
+    for file_name, tensors in file_tensors.items():
+        mx.save_safetensors(str(path / file_name), tensors)
+    (path / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": weight_map})
+    )
+    (path / "config.json").write_text(json.dumps(config))
+    return mx.concatenate(resident), file_names
+
+
+def test_qwen4_exp_external_ple_shared_mmap_lifecycle(tmp_path):
+    source = tmp_path / "source"
+    manifest_path = tmp_path / "store" / "ple-store.json"
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    num_files = 3
+    shard_rows = (3,) * 12
+    resident, file_names = _write_multi_file_ple_checkpoint(
+        source, shard_rows, quantization, num_files=num_files, width=32
+    )
+    build_quantized_ple_manifest(source, manifest_path)
+
+    manifest = json.loads(manifest_path.read_text())
+    alias_name = "alias-0.safetensors"
+    try:
+        os.symlink(source / file_names[0], source / alias_name)
+    except OSError:
+        pass
+    else:
+        for tensor_name in ("weight", "scales", "biases"):
+            manifest["shards"][3][tensor_name]["file"] = alias_name
+        manifest_path.write_text(json.dumps(manifest))
+
+    store = QuantizedMMapNGramEmbedding(manifest_path, cache_rows=4)
+    assert len(store._mmaps) == num_files
+    view_bases = {
+        id(arr.base) for _, _, arrays in store._shards for arr in arrays.values()
+    }
+    assert view_bases == {id(mapping) for mapping in store._mmaps}
+
+    ids = np.array([0, 3, 9, 10, 17, 35])
+    expected = np.asarray(resident.astype(mx.float32))[ids]
+    actual = store(ids)
+    mx.eval(actual)
+    np.testing.assert_array_equal(np.asarray(actual.astype(mx.float32)), expected)
+
+    mappings = list(store._mmaps)
+    store.close()
+    assert store._mmaps == []
+    assert all(mapping.closed for mapping in mappings)
+    store.close()
+    with pytest.raises(ValueError, match="PLE storage is closed"):
+        store(ids)
+    with pytest.raises(ValueError, match="PLE storage is closed"):
+        store._read_row(0)
+    with pytest.raises(ValueError, match="PLE storage is closed"):
+        store._read_rows([0])
+
+    with QuantizedMMapNGramEmbedding(manifest_path) as ctx_store:
+        ctx_mappings = list(ctx_store._mmaps)
+        assert len(ctx_mappings) == num_files
+    assert all(mapping.closed for mapping in ctx_mappings)
+
+    bad_manifest = copy.deepcopy(manifest)
+    bad_manifest["shards"][5]["weight"]["offset"] = 10**9
+    bad_manifest_path = tmp_path / "store" / "bad-ple-store.json"
+    bad_manifest_path.write_text(json.dumps(bad_manifest))
+
+    opened = []
+    real_open = ple_storage._open_readonly_mmap
+
+    def tracking_open(path):
+        mapping = real_open(path)
+        opened.append(mapping)
+        return mapping
+
+    fd_dir = Path("/dev/fd")
+    fds_before = len(os.listdir(fd_dir)) if fd_dir.is_dir() else None
+    with patch.object(ple_storage, "_open_readonly_mmap", side_effect=tracking_open):
+        with pytest.raises(ValueError, match="byte range exceeds"):
+            QuantizedMMapNGramEmbedding(bad_manifest_path)
+    assert len(opened) == num_files
+    assert all(mapping.closed for mapping in opened)
+    if fds_before is not None:
+        assert len(os.listdir(fd_dir)) == fds_before
+
+    opened.clear()
+    with patch.object(ple_storage, "_open_readonly_mmap", side_effect=tracking_open):
+        with pytest.raises(ValueError, match="cache_rows must be non-negative"):
+            QuantizedMMapNGramEmbedding(manifest_path, cache_rows=-1)
+    assert len(opened) == num_files
+    assert all(mapping.closed for mapping in opened)
+
+
+def test_qwen4_exp_offloaded_ngram_shared_mmap(tmp_path):
+    file_a = "model-00001-of-00002.safetensors"
+    file_b = "model-00002-of-00002.safetensors"
+    width = 16
+    table_a0 = mx.random.normal((6, width), dtype=mx.bfloat16, key=mx.random.key(10))
+    table_a1 = mx.random.normal((3, width), dtype=mx.bfloat16, key=mx.random.key(11))
+    table_b = mx.random.normal((9, width), dtype=mx.bfloat16, key=mx.random.key(12))
+    mx.save_safetensors(
+        str(tmp_path / file_a), {"src.a0": table_a0, "src.a1": table_a1}
+    )
+    mx.save_safetensors(str(tmp_path / file_b), {"src.b": table_b})
+
+    alias_a = "alias-a.safetensors"
+    try:
+        os.symlink(tmp_path / file_a, tmp_path / alias_a)
+    except OSError:
+        alias_a = file_a
+
+    (tmp_path / "model.safetensors.index.json").write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "src.a0": file_a,
+                    "src.a1": alias_a,
+                    "src.b": file_b,
+                }
+            }
+        )
+    )
+
+    layers = [
+        SimpleNamespace(
+            ple=SimpleNamespace(
+                ple_embedding=SimpleNamespace(
+                    ngram_embedding=SimpleNamespace(
+                        shards=[nn.Embedding(3, width) for _ in range(3)]
+                    )
+                )
+            )
+        )
+        for _ in range(2)
+    ]
+    model = SimpleNamespace(
+        config=SimpleNamespace(model_path=str(tmp_path)),
+        language_model=SimpleNamespace(layers=layers),
+    )
+
+    specs = [
+        (0, 0, "src.a0", 0, table_a0[0:3]),
+        (0, 1, "src.a0", 3, table_a0[3:6]),
+        (0, 2, "src.a1", 0, table_a1[0:3]),
+        (1, 0, "src.b", 0, table_b[0:3]),
+        (1, 1, "src.b", 3, table_b[3:6]),
+        (1, 2, "src.b", 6, table_b[6:9]),
+    ]
+    weights = {}
+    sources = {}
+    for layer_idx, shard_idx, source_key, row_offset, expected_slice in specs:
+        key = (
+            f"language_model.model.layers.{layer_idx}.ple.ple_embedding."
+            f"ngram_embedding.shards.{shard_idx}.weight"
+        )
+        weights[key] = expected_slice
+        sources[key] = (source_key, row_offset)
+
+    offload_ngram_embeddings(model, weights, sources)
+    assert weights == {}
+
+    shards = [
+        layer.ple.ple_embedding.ngram_embedding.shards[shard_idx]
+        for layer in layers
+        for shard_idx in range(3)
+    ]
+    assert all(isinstance(shard, OffloadedNGramEmbedding) for shard in shards)
+    bases = {id(shard._rows.base): shard._rows.base for shard in shards}
+    assert len(bases) == 2
+    assert all(isinstance(mapping, mmap.mmap) for mapping in bases.values())
+
+    ids = mx.array([2, 0, 1])
+    for shard, (*_, expected_slice) in zip(shards, specs):
+        assert mx.array_equal(shard(ids), expected_slice[ids])
+
+    for shard in shards:
+        shard._rows = None
+    for mapping in bases.values():
+        mapping.close()
+
+
+def test_qwen4_exp_materialize_interleaved_shared_mmap(tmp_path):
+    source = tmp_path / "source"
+    manifest_path = tmp_path / "store" / "ple-store.json"
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    num_files = 3
+    shard_rows = (4,) * 12
+    resident, _ = _write_multi_file_ple_checkpoint(
+        source, shard_rows, quantization, num_files=num_files, width=64
+    )
+
+    opened = []
+    real_open = ple_storage._open_readonly_mmap
+
+    def tracking_open(path):
+        mapping = real_open(path)
+        opened.append(mapping)
+        return mapping
+
+    with patch.object(ple_storage, "_open_readonly_mmap", side_effect=tracking_open):
+        materialize_interleaved_ple_store(source, manifest_path, chunk_rows=3)
+
+    assert len(opened) == num_files
+    assert all(mapping.closed for mapping in opened)
+
+    with QuantizedMMapNGramEmbedding(manifest_path) as store:
+        assert len(store._mmaps) == 1
+        all_ids = np.arange(sum(shard_rows), dtype=np.int64)
+        actual = store(all_ids)
+        mx.eval(actual)
+        np.testing.assert_array_equal(
+            np.asarray(actual.astype(mx.float32)),
+            np.asarray(resident.astype(mx.float32)),
+        )
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="RLIMIT_NOFILE is POSIX-only")
+def test_qwen4_exp_ple_fd_limit_subprocess(tmp_path):
+    source = tmp_path / "source"
+    manifest_path = tmp_path / "store" / "ple-store.json"
+    expected_path = tmp_path / "expected.npy"
+    quantization = {"bits": 4, "group_size": 32, "mode": "affine"}
+    num_files = 5
+    shard_rows = (2,) * 128
+    resident, _ = _write_multi_file_ple_checkpoint(
+        source, shard_rows, quantization, num_files=num_files, width=32
+    )
+    build_quantized_ple_manifest(source, manifest_path)
+
+    sample_ids = np.array([0, 1, 63, 64, 127, 200, 255], dtype=np.int64)
+    np.save(expected_path, np.asarray(resident.astype(mx.float32))[sample_ids])
+
+    script = (
+        "import resource, sys\n"
+        "import mlx.core as mx\n"
+        "import numpy as np\n"
+        "from mlx_vlm.models.qwen4_exp.ple_storage import "
+        "QuantizedMMapNGramEmbedding\n"
+        "mx.eval(mx.zeros((1,)))\n"
+        "soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)\n"
+        "resource.setrlimit(resource.RLIMIT_NOFILE, (min(64, hard), hard))\n"
+        "ids = np.array([0, 1, 63, 64, 127, 200, 255], dtype=np.int64)\n"
+        "with QuantizedMMapNGramEmbedding(sys.argv[1]) as store:\n"
+        "    assert len(store._mmaps) == 5, len(store._mmaps)\n"
+        "    actual = store(ids)\n"
+        "    mx.eval(actual)\n"
+        "    expected = np.load(sys.argv[2])\n"
+        "    np.testing.assert_array_equal(\n"
+        "        np.asarray(actual.astype(mx.float32)), expected\n"
+        "    )\n"
+    )
+    repo_root = str(Path(__file__).resolve().parents[2])
+    env = os.environ.copy()
+    existing_pythonpath = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = (
+        f"{repo_root}{os.pathsep}{existing_pythonpath}"
+        if existing_pythonpath
+        else repo_root
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(manifest_path), str(expected_path)],
+        capture_output=True,
+        text=True,
+        env=env,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
 
 
 # Loading and utility contracts

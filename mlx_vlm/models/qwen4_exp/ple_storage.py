@@ -6,6 +6,7 @@ ranges and materialize only the rows selected for the current token.
 
 import json
 import math
+import mmap
 import os
 import shutil
 import struct
@@ -35,10 +36,28 @@ _QUANTIZATION_LAYOUTS = {
 }
 
 
+def _open_readonly_mmap(path):
+    with open(path, "rb") as stream:
+        return mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ)
+
+
+def _mmap_view(mapping, *, dtype, offset, shape):
+    return np.ndarray(shape=shape, dtype=dtype, buffer=mapping, offset=offset)
+
+
 class OffloadedNGramEmbedding(nn.Embedding):
     """Floating-point checkpoint rows, with lazy parameters retained for export."""
 
-    def __init__(self, weight, file_path, tensor, payload_offset, row_offset=0):
+    def __init__(
+        self,
+        weight,
+        file_path,
+        tensor,
+        payload_offset,
+        row_offset=0,
+        *,
+        file_mmap=None,
+    ):
         nn.Module.__init__(self)
         # Like DeepSeek's Engram loader, hide the full tensor during the loader's
         # eager evaluation. The model_path setter restores it afterwards so
@@ -57,17 +76,25 @@ class OffloadedNGramEmbedding(nn.Embedding):
             or dtype[1] != weight.dtype
             or len(shape) != 2
             or shape[1] != weight.shape[1]
+            or row_offset < 0
             or row_offset + weight.shape[0] > shape[0]
             or end - start != math.prod(shape) * np.dtype(dtype[0]).itemsize
         ):
             raise ValueError("N-gram checkpoint tensor does not match embedding")
-        self._rows = np.memmap(
-            file_path,
-            mode="r",
+        byte_offset = (
+            payload_offset + start + row_offset * weight.shape[1] * weight.itemsize
+        )
+        byte_count = math.prod(weight.shape) * np.dtype(dtype[0]).itemsize
+        owns_mmap = file_mmap is None
+        mapping = _open_readonly_mmap(file_path) if owns_mmap else file_mmap
+        if byte_offset < 0 or len(mapping) < byte_offset + byte_count:
+            if owns_mmap:
+                mapping.close()
+            raise ValueError("N-gram checkpoint tensor does not match embedding")
+        self._rows = _mmap_view(
+            mapping,
             dtype=dtype[0],
-            offset=payload_offset
-            + start
-            + row_offset * weight.shape[1] * weight.itemsize,
+            offset=byte_offset,
             shape=weight.shape,
         )
 
@@ -94,6 +121,7 @@ def offload_ngram_embeddings(model, weights, sources):
         json.loads(index_path.read_text())["weight_map"] if index_path.exists() else {}
     )
     headers = {}
+    mmaps = {}
 
     def read_header(file_path):
         if file_path not in headers:
@@ -101,6 +129,14 @@ def offload_ngram_embeddings(model, weights, sources):
                 length = struct.unpack("<Q", handle.read(8))[0]
                 headers[file_path] = (8 + length, json.loads(handle.read(length)))
         return headers[file_path]
+
+    def get_mmap(file_path):
+        resolved = file_path.resolve()
+        mapping = mmaps.get(resolved)
+        if mapping is None:
+            mapping = _open_readonly_mmap(resolved)
+            mmaps[resolved] = mapping
+        return mapping
 
     if not index:
         for file_path in sorted(path.glob("*.safetensors")):
@@ -133,7 +169,12 @@ def offload_ngram_embeddings(model, weights, sources):
                 continue
             embedding.shards[shard_idx].load_weights([("weight", weight)])
             embedding.shards[shard_idx] = OffloadedNGramEmbedding(
-                weight, file_path, header[source_key], offset, row_offset
+                weight,
+                file_path,
+                header[source_key],
+                offset,
+                row_offset,
+                file_mmap=get_mmap(file_path),
             )
             del weights[key]
 
@@ -208,6 +249,9 @@ class QuantizedMMapNGramEmbedding:
         # MLX packs each row as a dense little-endian bit stream of uint32 words.
         self._packed_bytes = self.row_width * self._bits // 8
 
+        self._mmaps = []
+        self._closed = False
+        self._cache = OrderedDict()
         self._interleaved = None
         layout = manifest.get("layout", "safetensors_ranges")
         # "interleaved_q4" predates other bit widths; the manifest quantization
@@ -232,10 +276,12 @@ class QuantizedMMapNGramEmbedding:
                     "interleaved PLE size mismatch: "
                     f"expected {expected_size}, got {data_path.stat().st_size}"
                 )
-            self._interleaved = np.memmap(
-                data_path,
+            mapping = _open_readonly_mmap(data_path)
+            self._mmaps = [mapping]
+            self._interleaved = _mmap_view(
+                mapping,
                 dtype=np.uint8,
-                mode="r",
+                offset=0,
                 shape=(self.row_count, row_stride),
             )
             self._shards = []
@@ -251,8 +297,8 @@ class QuantizedMMapNGramEmbedding:
         )
         self.cache_rows = int(configured_cache)
         if self.cache_rows < 0:
+            self.close()
             raise ValueError("cache_rows must be non-negative")
-        self._cache = OrderedDict()
         self._lookups = 0
         self._rows = 0
         self._hits = 0
@@ -262,53 +308,90 @@ class QuantizedMMapNGramEmbedding:
 
     def _init_safetensors_ranges(self, manifest, source_root):
         self._shards = []
+        mmaps = {}
         expected_start = 0
-        for entry in manifest["shards"]:
-            start = int(entry["row_start"])
-            count = int(entry["row_count"])
-            if start != expected_start or count <= 0:
-                raise ValueError("PLE shards must be positive, contiguous, and ordered")
-            arrays = {}
-            for name, expected_dtype in self._tensor_layout:
-                tensor = entry[name]
-                if tensor["dtype"] != expected_dtype:
-                    raise ValueError(f"unexpected {name} dtype: {tensor['dtype']}")
-                file_name = Path(tensor["file"])
-                if file_name.is_absolute() or file_name.name != str(file_name):
-                    raise ValueError("tensor files must be filenames under source_root")
-                path = source_root / file_name
-                offset = int(tensor["offset"])
-                shape = tuple(int(dim) for dim in tensor["shape"])
-                if shape[0] != count:
-                    raise ValueError(f"{name} row count does not match shard")
-                dtype = _DTYPES[expected_dtype]
-                byte_count = int(np.prod(shape)) * dtype.itemsize
-                if offset < 0 or path.stat().st_size < offset + byte_count:
-                    raise ValueError(f"{name} byte range exceeds {path}")
-                arrays[name] = np.memmap(
-                    path,
-                    dtype=dtype,
-                    mode="r",
-                    offset=offset,
-                    shape=shape,
-                )
-            if arrays["weight"].shape[1] * 4 != self._packed_bytes:
-                raise ValueError("packed weight width does not match row_width")
-            groups = self.row_width // self._group_size
-            expected_aux_shape = (groups,)
-            if any(
-                arrays[name].shape[1:] != expected_aux_shape
-                for name in self._tensor_names
-                if name != "weight"
-            ):
-                raise ValueError(
-                    "auxiliary tensor shape does not match quantization group layout"
-                )
-            self._shards.append((start, start + count, arrays))
-            expected_start += count
+        try:
+            for entry in manifest["shards"]:
+                start = int(entry["row_start"])
+                count = int(entry["row_count"])
+                if start != expected_start or count <= 0:
+                    raise ValueError(
+                        "PLE shards must be positive, contiguous, and ordered"
+                    )
+                arrays = {}
+                for name, expected_dtype in self._tensor_layout:
+                    tensor = entry[name]
+                    if tensor["dtype"] != expected_dtype:
+                        raise ValueError(f"unexpected {name} dtype: {tensor['dtype']}")
+                    file_name = Path(tensor["file"])
+                    if file_name.is_absolute() or file_name.name != str(file_name):
+                        raise ValueError(
+                            "tensor files must be filenames under source_root"
+                        )
+                    path = source_root / file_name
+                    offset = int(tensor["offset"])
+                    shape = tuple(int(dim) for dim in tensor["shape"])
+                    if shape[0] != count:
+                        raise ValueError(f"{name} row count does not match shard")
+                    dtype = _DTYPES[expected_dtype]
+                    byte_count = int(np.prod(shape)) * dtype.itemsize
+                    resolved = path.resolve()
+                    mapping = mmaps.get(resolved)
+                    if mapping is None:
+                        if offset < 0 or path.stat().st_size < offset + byte_count:
+                            raise ValueError(f"{name} byte range exceeds {path}")
+                        mapping = _open_readonly_mmap(resolved)
+                        mmaps[resolved] = mapping
+                    elif offset < 0 or len(mapping) < offset + byte_count:
+                        raise ValueError(f"{name} byte range exceeds {path}")
+                    arrays[name] = _mmap_view(
+                        mapping,
+                        dtype=dtype,
+                        offset=offset,
+                        shape=shape,
+                    )
+                if arrays["weight"].shape[1] * 4 != self._packed_bytes:
+                    raise ValueError("packed weight width does not match row_width")
+                groups = self.row_width // self._group_size
+                expected_aux_shape = (groups,)
+                if any(
+                    arrays[name].shape[1:] != expected_aux_shape
+                    for name in self._tensor_names
+                    if name != "weight"
+                ):
+                    raise ValueError(
+                        "auxiliary tensor shape does not match "
+                        "quantization group layout"
+                    )
+                self._shards.append((start, start + count, arrays))
+                expected_start += count
+        except Exception:
+            self._shards = []
+            for mapping in mmaps.values():
+                mapping.close()
+            raise
+        self._mmaps = list(mmaps.values())
         self.row_count = expected_start
 
+    def close(self):
+        """Release the underlying memory mappings and file descriptors."""
+        self._closed = True
+        self._shards = []
+        self._interleaved = None
+        self._cache.clear()
+        for mapping in self._mmaps:
+            mapping.close()
+        self._mmaps = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc_info):
+        self.close()
+
     def _read_row(self, row_id):
+        if self._closed:
+            raise ValueError("PLE storage is closed")
         cached = self._cache.get(row_id)
         if cached is not None:
             self._hits += 1
@@ -355,6 +438,8 @@ class QuantizedMMapNGramEmbedding:
 
     def _read_rows(self, row_ids):
         """Read each distinct row once, coalescing storage access by layout."""
+        if self._closed:
+            raise ValueError("PLE storage is closed")
         row_ids = np.asarray(row_ids, dtype=np.int64)
         if row_ids.ndim != 1:
             raise ValueError("row_ids must be one-dimensional")
@@ -439,6 +524,8 @@ class QuantizedMMapNGramEmbedding:
         )
 
     def __call__(self, row_ids):
+        if self._closed:
+            raise ValueError("PLE storage is closed")
         started = time.perf_counter()
         ids = np.asarray(row_ids).astype(np.int64, copy=False)
         if ids.size and (ids.min() < 0 or ids.max() >= self.row_count):
@@ -629,44 +716,55 @@ def materialize_interleaved_ple_store(
         with partial_path.open("wb") as stream:
             stream.truncate(total_size)
         source_root = (manifest_path.parent / range_manifest["source_root"]).resolve()
-        for shard in range_manifest["shards"]:
-            arrays = {}
-            for name, _dtype in tensor_layout:
-                tensor = shard[name]
-                arrays[name] = np.memmap(
-                    source_root / tensor["file"],
-                    dtype=_DTYPES[tensor["dtype"]],
-                    mode="r",
-                    offset=int(tensor["offset"]),
-                    shape=tuple(tensor["shape"]),
-                )
-            row_start = int(shard["row_start"])
-            row_count = int(shard["row_count"])
-            for local_start in range(0, row_count, chunk_rows):
-                local_end = min(local_start + chunk_rows, row_count)
-                output = np.memmap(
-                    partial_path,
-                    dtype=np.uint8,
-                    mode="r+",
-                    offset=(row_start + local_start) * row_stride,
-                    shape=(local_end - local_start, row_stride),
-                )
-                offset = 0
-                for name, dtype_name in tensor_layout:
-                    byte_count = (
-                        packed_bytes
-                        if name == "weight"
-                        else row_width // group_size * _DTYPES[dtype_name].itemsize
+        source_mmaps = {}
+        arrays = None
+        try:
+            for shard in range_manifest["shards"]:
+                arrays = {}
+                for name, _dtype in tensor_layout:
+                    tensor = shard[name]
+                    resolved = (source_root / tensor["file"]).resolve()
+                    mapping = source_mmaps.get(resolved)
+                    if mapping is None:
+                        mapping = _open_readonly_mmap(resolved)
+                        source_mmaps[resolved] = mapping
+                    arrays[name] = _mmap_view(
+                        mapping,
+                        dtype=_DTYPES[tensor["dtype"]],
+                        offset=int(tensor["offset"]),
+                        shape=tuple(tensor["shape"]),
                     )
-                    output[:, offset : offset + byte_count] = (
-                        np.asarray(arrays[name][local_start:local_end])
-                        .view(np.uint8)
-                        .reshape(local_end - local_start, byte_count)
+                row_start = int(shard["row_start"])
+                row_count = int(shard["row_count"])
+                for local_start in range(0, row_count, chunk_rows):
+                    local_end = min(local_start + chunk_rows, row_count)
+                    output = np.memmap(
+                        partial_path,
+                        dtype=np.uint8,
+                        mode="r+",
+                        offset=(row_start + local_start) * row_stride,
+                        shape=(local_end - local_start, row_stride),
                     )
-                    offset += byte_count
-                output.flush()
-                del output
-            del arrays
+                    offset = 0
+                    for name, dtype_name in tensor_layout:
+                        byte_count = (
+                            packed_bytes
+                            if name == "weight"
+                            else row_width // group_size * _DTYPES[dtype_name].itemsize
+                        )
+                        output[:, offset : offset + byte_count] = (
+                            np.asarray(arrays[name][local_start:local_end])
+                            .view(np.uint8)
+                            .reshape(local_end - local_start, byte_count)
+                        )
+                        offset += byte_count
+                    output.flush()
+                    del output
+                arrays = None
+        finally:
+            arrays = None
+            for mapping in source_mmaps.values():
+                mapping.close()
         os.link(partial_path, data_path)
     finally:
         partial_path.unlink(missing_ok=True)
