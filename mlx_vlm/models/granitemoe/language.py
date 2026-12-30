@@ -144,11 +144,8 @@ class GraniteMoEModel(nn.Module):
         self.embedding_multiplier = args.embedding_multiplier
 
     def __call__(self, inputs: mx.array, cache=None, inputs_embeds=None):
-        h = (
-            self.embed_tokens(inputs)
-            if inputs_embeds is None
-            else inputs_embeds * self.embedding_multiplier
-        )
+        h = self.embed_tokens(inputs) if inputs_embeds is None else inputs_embeds
+        h = h * self.embedding_multiplier
 
         if cache is None:
             cache = [None] * len(self.layers)
