@@ -4,6 +4,7 @@ import json
 import re
 import uuid
 
+from .extractor import find_tool_call_end
 from .parsers import inkling
 from .types import ToolCallParseError
 
@@ -204,6 +205,7 @@ class ToolCallDeltaState:
             "inkling",
         ):
             return []
+        previous_length = len(self.buffer) if self.inside else 0
         self.buffer += text or ""
         deltas = []
         start = self.module.tool_call_start
@@ -216,7 +218,12 @@ class ToolCallDeltaState:
                     break
                 self.buffer = self.buffer[position + len(start) :]
                 self.inside = True
-            position = self.buffer.find(end)
+            # Only rescan quoted strings when a new marker has arrived,
+            # including one split across two chunks.
+            position = -1
+            if self.buffer.find(end, max(0, previous_length - len(end) + 1)) >= 0:
+                position = find_tool_call_end(self.buffer, end)
+            previous_length = 0
             body = self.buffer if position < 0 else self.buffer[:position]
             if position < 0:
                 body = _without_marker_tail(body, end)

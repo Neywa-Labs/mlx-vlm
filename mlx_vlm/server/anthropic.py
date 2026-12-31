@@ -19,6 +19,7 @@ from ..tools import (
     _prepare_chat_tool_choice,
     load_tool_module,
 )
+from ..tools.extractor import find_tool_call_end
 from ..utils import prepare_inputs
 from .generation import (
     GenerationMetrics,
@@ -735,7 +736,9 @@ async def anthropic_messages_endpoint(http_request: Request):
                         # Match the extractor's non-overlapping call spans,
                         # including parsers whose calls end at a newline/EOF.
                         marker = tc_end or "\n"
-                        call_end = full_output.find(marker, call_start + len(tc_start))
+                        call_end = find_tool_call_end(
+                            full_output, marker, call_start + len(tc_start)
+                        )
                         if call_end < 0:
                             if tc_end:
                                 break

@@ -16,6 +16,51 @@ from .types import ParseResult
 
 logger = logging.getLogger("mlx_vlm.server")
 
+_JSON_BODY = re.compile(r"\s*(?:\[\s*)?\{")
+_JSON_STRING = re.compile(r'"[^"\\]*(?:\\.[^"\\]*)*"', re.DOTALL)
+_AFTER_STRING = re.compile(r"\s*(?:[:,}\]]|\Z)")
+
+
+def find_tool_call_end(text: str, marker: str, start: int = 0) -> int:
+    """Find an end marker outside strings in a JSON object or array of calls."""
+    pos = text.find(marker, start)
+    if pos < 0 or marker == "\n" or not _JSON_BODY.match(text, start):
+        return pos
+
+    # Scan only when a marker has arrived. Quoted arguments can contain
+    # escaped quotes, backslashes and any number of literal end markers.
+    while pos >= 0:
+        quote = text.find('"', start, pos)
+        if quote < 0:
+            break
+        string = _JSON_STRING.match(text, quote)
+        if string is None:
+            return -1  # Still inside the argument.
+        start = string.end()
+        if start > pos:
+            # A missing quote must not consume a subsequent valid call.
+            # Its opening key quote cannot end the preceding JSON string.
+            if not _AFTER_STRING.match(text, start):
+                break
+            pos = text.find(marker, start)
+    return pos
+
+
+def _split_tool_calls(text: str, start: str, end: str):
+    """Collect closed calls and the intervening text in one pass."""
+    marker = end or "\n"
+    matches, parts = [], []
+    offset = 0
+    while (begin := text.find(start, offset)) >= 0:
+        close = find_tool_call_end(text, marker, begin + len(start))
+        if close < 0 and end:
+            break
+        parts.append(text[offset:begin])
+        offset = len(text) if close < 0 else close + len(marker)
+        matches.append(text[begin:offset])
+    parts.append(text[offset:])
+    return matches, parts
+
 
 def process_tool_calls(
     model_output: str, tool_module: ToolParser, tools
@@ -25,20 +70,12 @@ def process_tool_calls(
     errors = []
     remaining = model_output
 
-    if tool_module.tool_call_start in model_output:
-        if tool_module.tool_call_end == "":
-            pattern = re.compile(
-                f"{re.escape(tool_module.tool_call_start)}.*?(?:\n|$)", re.DOTALL
-            )
-        else:
-            pattern = re.compile(
-                f"{re.escape(tool_module.tool_call_start)}.*?{re.escape(tool_module.tool_call_end)}",
-                re.DOTALL,
-            )
-
-        matches = re.findall(pattern, model_output)
+    if tool_module.tool_call_start and tool_module.tool_call_start in model_output:
+        matches, parts = _split_tool_calls(
+            model_output, tool_module.tool_call_start, tool_module.tool_call_end
+        )
         if matches:
-            remaining = re.sub(pattern, " ", model_output).strip()
+            remaining = " ".join(parts).strip()
             for match in matches:
                 call = (
                     match.strip()

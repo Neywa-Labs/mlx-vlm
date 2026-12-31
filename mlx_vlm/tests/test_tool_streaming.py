@@ -344,6 +344,31 @@ def _assert_streamed_calls(parser, tools, text, chunk_size, expected):
         assert received[index]["id"] == final[index]["id"]
 
 
+@pytest.mark.parametrize("parser", ["json_tools", "ergo", "cohere2_moe"])
+@pytest.mark.parametrize("chunk_size", [1, 7, 8192])
+def test_end_marker_in_json_string(parser, chunk_size):
+    end = load_tool_module(parser).tool_call_end
+    contents = [f'print("{end} and {end}")\\', "next"]
+    text = "".join(encoded_call(parser, content) for content in contents)
+    expected = [
+        ("write_file", {"path": "demo.py", "content": content}) for content in contents
+    ]
+    _assert_streamed_calls(parser, TOOLS, text, chunk_size, expected)
+
+
+@pytest.mark.parametrize("chunk_size", [1, 8192])
+def test_broken_string_does_not_consume_the_next_call(chunk_size):
+    bad = '<tool_call>{"name":"broken</tool_call>'
+    text = bad + encoded_call("json_tools", "ok")
+    _assert_streamed_calls(
+        "json_tools",
+        TOOLS,
+        text,
+        chunk_size,
+        [("write_file", {"path": "demo.py", "content": "ok"})],
+    )
+
+
 @pytest.mark.parametrize("chunk_size", [1, 7, 31, 8192])
 @pytest.mark.parametrize("no_param_index", [0, 1, 2])
 def test_cohere_parallel_calls_allow_missing_parameters(chunk_size, no_param_index):
