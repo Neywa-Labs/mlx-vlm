@@ -24,6 +24,7 @@ class TextConfig(BaseModelConfig):
     mm_tokens_per_image: int = 256
     sliding_window_pattern: int = 6
     max_position_embeddings: int = 4096
+    tie_word_embeddings: bool = True
 
 
 @dataclass
@@ -50,3 +51,4 @@ class ModelConfig(BaseModelConfig):
     hidden_size: int = 2048
     pad_token_id: int = 0
     eos_token_id: Optional[List[int]] = None
+    tie_word_embeddings: bool = True

@@ -5389,6 +5389,90 @@ def gemma3_tiny_model(sliding_window=2, *, hidden_size=TINY_DEFAULTS["hidden_siz
     return model
 
 
+def gemma3_checkpoint_config(module_name):
+    text = TINY_DEFAULTS | dict(
+        model_type="gemma3_text",
+        hidden_size=64,
+        num_hidden_layers=2,
+        intermediate_size=64,
+        head_dim=32,
+        sliding_window_pattern=2,
+        mm_tokens_per_image=4,
+    )
+    if module_name == "gemma3_text":
+        return text
+    vision = dict(
+        model_type="siglip_vision_model",
+        num_hidden_layers=1,
+        hidden_size=16,
+        intermediate_size=32,
+        num_attention_heads=2,
+        patch_size=2,
+        image_size=4,
+    )
+    return dict(model_type="gemma3", text_config=text, vision_config=vision)
+
+
+def save_checkpoint(path, weights, config):
+    mx.save_safetensors(str(path / "model.safetensors"), weights)
+    (path / "config.json").write_text(json.dumps(config))
+
+
+@pytest.mark.parametrize("module_name", ["gemma3", "gemma3_text"])
+@pytest.mark.parametrize("ships_head", [False, True])
+def test_gemma3_loads_quantized_tied_checkpoint(tmp_path, module_name, ships_head):
+    module = importlib.import_module(f"mlx_vlm.models.{module_name}")
+    config = gemma3_checkpoint_config(module_name)
+    source = module.Model(build_config(module, config))
+    quantization = {"group_size": 64, "bits": 4}
+    nn.quantize(
+        source.language_model,
+        **quantization,
+        class_predicate=lambda path, _: path == "model.embed_tokens",
+    )
+    weights = dict(tree_flatten(source.parameters()))
+    if ships_head:
+        for name in ("weight", "scales", "biases"):
+            weights[f"language_model.lm_head.{name}"] = weights[
+                f"language_model.model.embed_tokens.{name}"
+            ]
+    save_checkpoint(tmp_path, weights, config | {"quantization": quantization})
+
+    model = load_model(tmp_path)
+
+    ids = mx.array([[1, 2, 3]])
+    expected = source.language_model(ids).logits
+    np.testing.assert_allclose(model.language_model(ids).logits, expected, atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    "module_name,flag_location",
+    [("gemma3", "top_level"), ("gemma3", "text_config"), ("gemma3_text", "top_level")],
+)
+def test_gemma3_loads_untied_checkpoint(tmp_path, module_name, flag_location):
+    module = importlib.import_module(f"mlx_vlm.models.{module_name}")
+    config = gemma3_checkpoint_config(module_name)
+    owner = config if flag_location == "top_level" else config["text_config"]
+    owner["tie_word_embeddings"] = False
+    source = module.Model(build_config(module, config))
+    # Hugging Face stores an untied head at the root of the checkpoint.
+    weights = {
+        k.replace("language_model.lm_head.", "lm_head."): v
+        for k, v in tree_flatten(source.parameters())
+    }
+    if module_name == "gemma3_text":
+        weights = {k.removeprefix("language_model."): v for k, v in weights.items()}
+    assert "lm_head.weight" in weights
+    save_checkpoint(tmp_path, weights, config)
+
+    language = load_model(tmp_path).language_model
+
+    assert mx.array_equal(language.lm_head.weight, weights["lm_head.weight"])
+    ids = mx.array([[1, 2, 3]])
+    expected = source.language_model(ids).logits
+    np.testing.assert_allclose(language(ids).logits, expected, atol=1e-5)
+
+
 @pytest.mark.parametrize("hidden_size", [2560, 3840, 5376])
 @pytest.mark.parametrize("dtype", [mx.float32, mx.float16, mx.bfloat16])
 def test_gemma3_first_decoder_layer_receives_projected_image_features(
@@ -5551,10 +5635,12 @@ def test_gemma3_direct_image_prefill_composes_padding_and_limits_projection():
         model(changed, pixels, padding).logits[:, 2:-1], actual[:, 2:-1], atol=2e-5
     )
 
-    projection = MagicMock(wraps=model.language_model.lm_head)
-    model.language_model.lm_head = projection
-    last = model(padded, pixels, padding, logits_to_keep=2).logits
-    assert projection.call_args.args[0].shape[1] == 2
+    project = nn.Embedding.as_linear
+    with patch.object(
+        nn.Embedding, "as_linear", autospec=True, side_effect=project
+    ) as projection:
+        last = model(padded, pixels, padding, logits_to_keep=2).logits
+    assert projection.call_args.args[1].shape[1] == 2
     np.testing.assert_allclose(last, expected[:, -2:], atol=2e-5)
 
 
