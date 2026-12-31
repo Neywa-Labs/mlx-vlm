@@ -3169,6 +3169,39 @@ def test_anthropic_tool_result_normalization(client, image):
         )
 
 
+def test_anthropic_tool_results_precede_user_text(client):
+    call_ids = ["toolu_1", "toolu_2"]
+    call = dict(type="tool_use", name="get_weather", input={"location": "SF"})
+    inputs = [
+        _msg("Compare the weather."),
+        _msg([dict(call, id=call_id) for call_id in call_ids], "assistant"),
+        _msg(
+            [
+                *(
+                    dict(type="tool_result", tool_use_id=call_id, content="72F")
+                    for call_id in call_ids
+                ),
+                dict(type="text", text="Answer in Celsius."),
+            ]
+        ),
+    ]
+    function = dict(name="get_weather", arguments=json.dumps(call["input"]))
+    expected = [
+        _msg("Compare the weather."),
+        _msg(
+            "",
+            "assistant",
+            tool_calls=[
+                dict(id=call_id, type="function", function=function)
+                for call_id in call_ids
+            ],
+        ),
+        *(_msg("72F", "tool", tool_call_id=i, name=None) for i in call_ids),
+        _msg("Answer in Celsius."),
+    ]
+    _normalized(client, "messages", inputs, expected)
+
+
 def test_anthropic_tool_image_payloads_follow_normalized_message_order(client):
     def image(url):
         return dict(type="image", source=dict(type="url", url=url))
@@ -3192,8 +3225,8 @@ def test_anthropic_tool_image_payloads_follow_normalized_message_order(client):
     prompt = fake.generate.call_args.kwargs["prompt"]
     assert prompt.count("<image>") == 2
     assert "Compare with <image>" in prompt
-    assert prompt.index("Compare with") < prompt.index("Tool:")
-    assert fake.generate.call_args.kwargs["image"] == [user_url, tool_url]
+    assert prompt.index("Tool:") < prompt.index("Compare with")
+    assert fake.generate.call_args.kwargs["image"] == [tool_url, user_url]
 
 
 def _assert_chat_and_responses_messages(client, messages, expected, **extra):
