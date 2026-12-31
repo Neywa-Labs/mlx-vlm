@@ -15,6 +15,11 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
+from mlx_vlm.models.qwen4_exp.qsa_kernel import (
+    QSAExecutionPlan,
+    qsa_sparse_attention,
+    select_qsa_execution_plan,
+)
 from mlx_vlm.tests.test_models import tiny_config
 from mlx_vlm.trainer.datasets.next_token import VisionDataset
 from mlx_vlm.trainer.peft import DoRAEmbedding
@@ -548,6 +553,86 @@ def test_rotary_gradients_match_pure_mlx(monkeypatch, kind, style, pos_ndim):
     for gradient, reference in zip(actual, expected):
         assert mx.all(mx.isfinite(gradient)).item()
         assert mx.allclose(gradient, reference, atol=1e-4, rtol=1e-4).item()
+
+
+QSA_BLOCK, QSA_SCALE = 4, 32**-0.5
+
+
+def qsa_inputs(length, topk, batch=1, seed=0):
+    """Random q/k/v, and per query `topk` random complete blocks (-1 if fewer)."""
+    mx.random.seed(seed)
+    q = mx.random.normal((batch, 4, length, 32)).astype(mx.bfloat16)
+    k = mx.random.normal((batch, 2, length, 32)).astype(mx.bfloat16)
+    v = mx.random.normal((batch, 2, length, 32)).astype(mx.bfloat16)
+    ends = mx.broadcast_to(mx.arange(1, length + 1, dtype=mx.int32), (batch, length))
+    blocks = max(length // QSA_BLOCK, topk)
+    scores = mx.random.uniform(shape=(batch, length, blocks))
+    complete = (ends // QSA_BLOCK)[..., None]
+    scores = mx.where(mx.arange(blocks) < complete, scores, -1.0)
+    picks = mx.argsort(-scores, axis=-1)[..., :topk].astype(mx.int32)
+    return q, k, v, mx.where(picks < complete, picks, -1), ends
+
+
+def qsa_reference_mask(picks, ends, length):
+    """Written with loops on purpose, independently of the implementation."""
+    rows = []
+    for row_picks, row_ends in zip(picks.tolist(), ends.tolist()):
+        rows.append([])
+        for chosen, end in zip(row_picks, row_ends):
+            read = {
+                b * QSA_BLOCK + i for b in chosen if b >= 0 for i in range(QSA_BLOCK)
+            }
+            read |= set(range(end // QSA_BLOCK * QSA_BLOCK, end))
+            rows[-1].append([p in read and p < end for p in range(length)])
+    return mx.array(rows)[:, None]
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available(), reason="the indexed QSA kernel needs Metal"
+)
+@pytest.mark.parametrize(
+    "length,topk,batch", [(7, 8, 1), (33, 16, 1), (62, 4, 1), (62, 4, 2)]
+)
+def test_qsa_kernel_gradient_matches_dense_attention(length, topk, batch):
+    q, k, v, picks, ends = qsa_inputs(length, topk, batch)
+    plan = select_qsa_execution_plan(
+        q, k, v, picks, ends, block_size=QSA_BLOCK, causal=True
+    )
+    assert plan is QSAExecutionPlan.INDEXED_SPARSE_PREFILL
+    weight = mx.random.normal(q.shape)
+    mask = qsa_reference_mask(picks, ends, length)
+
+    def sparse(q, k, v):
+        out = qsa_sparse_attention(
+            q, k, v, picks, ends, scale=QSA_SCALE, block_size=QSA_BLOCK
+        )
+        return (out.astype(mx.float32) * weight).sum()
+
+    def dense(q, k, v):
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=QSA_SCALE, mask=mask)
+        return (out.astype(mx.float32) * weight).sum()
+
+    value, grads = mx.value_and_grad(sparse, argnums=(0, 1, 2))(q, k, v)
+    expected_value, expected = mx.value_and_grad(dense, argnums=(0, 1, 2))(q, k, v)
+    assert mx.allclose(value, expected_value, rtol=2e-2, atol=2e-1)
+    for grad, reference in zip(grads, expected):
+        assert mx.abs(reference).max() > 0
+        assert mx.array_equal(grad, reference)
+
+
+@pytest.mark.skipif(
+    not mx.metal.is_available(), reason="the indexed QSA kernel needs Metal"
+)
+def test_qsa_kernel_gradient_through_checkpoint():
+    q, k, v, picks, ends = qsa_inputs(33, 16)
+
+    def loss(q):
+        out = qsa_sparse_attention(
+            q, k, v, picks, ends, scale=QSA_SCALE, block_size=QSA_BLOCK
+        )
+        return out.astype(mx.float32).square().sum()
+
+    assert mx.array_equal(mx.grad(mx.checkpoint(loss))(q), mx.grad(loss)(q))
 
 
 @pytest.mark.parametrize("family", ["glm", "deepseek"])

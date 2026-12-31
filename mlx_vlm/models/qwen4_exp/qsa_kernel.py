@@ -266,6 +266,29 @@ def select_qsa_execution_plan(
     return QSAExecutionPlan.INDEXED_SPARSE_PREFILL
 
 
+def _qsa_attended_mask(
+    block_indices: mx.array, query_ends: mx.array, key_length: int, block_size: int
+) -> mx.array:
+    """Boolean mask [B, 1, L, K] of the tokens the indexed kernel attends."""
+
+    batch, query_length, _ = block_indices.shape
+    ends = query_ends[..., None]
+    selected = (
+        block_indices[..., None] * block_size + mx.arange(block_size, dtype=mx.int32)
+    ).reshape(batch, query_length, -1)
+    valid = (selected >= 0) & (selected < mx.minimum(ends, key_length))
+    # Unused slots go to one extra column, which is dropped again.
+    chosen = mx.put_along_axis(
+        mx.zeros((batch, query_length, key_length + 1), dtype=mx.bool_),
+        mx.where(valid, selected, key_length),
+        valid,
+        axis=-1,
+    )[..., :key_length]
+    positions = mx.arange(key_length, dtype=mx.int32)
+    tail = (positions >= ends // block_size * block_size) & (positions < ends)
+    return (chosen | tail)[:, None]
+
+
 def qsa_sparse_attention(
     queries: mx.array,
     keys: mx.array,
@@ -319,32 +342,58 @@ def qsa_sparse_attention(
         int(q_heads),
         int(kv_heads),
     )
-    return kernel(
-        inputs=[
-            queries,
-            keys,
-            values,
-            block_indices,
-            query_ends,
-            scale_array,
-            key_length_array,
-        ],
-        template=[
-            ("T", queries.dtype),
-            ("D_SIZE", int(d_size)),
-            ("Q_LEN", int(query_length)),
-            ("NUM_Q_HEADS", int(q_heads)),
-            ("NUM_KV_HEADS", int(kv_heads)),
-            ("GQA_FACTOR", int(q_heads // kv_heads)),
-            ("BLOCK_SIZE", int(block_size)),
-            ("TOPK_BLOCKS", int(topk_blocks)),
-            ("SELECTED_LENGTH", int(selected_length)),
-        ],
-        grid=(1024, batch * q_heads * query_length, 1),
-        threadgroup=(1024, 1, 1),
-        output_shapes=[queries.shape],
-        output_dtypes=[queries.dtype],
-    )[0]
+
+    # A raw metal_kernel has no VJP, so training through it fails. Keep the
+    # kernel for the forward pass and take the gradient through dense attention
+    # over exactly the tokens the kernel reads. The block choice is discrete
+    # and gets a zero cotangent.
+    @mx.custom_function
+    def attend(queries, keys, values, block_indices, query_ends):
+        return kernel(
+            inputs=[
+                queries,
+                keys,
+                values,
+                block_indices,
+                query_ends,
+                scale_array,
+                key_length_array,
+            ],
+            template=[
+                ("T", queries.dtype),
+                ("D_SIZE", int(d_size)),
+                ("Q_LEN", int(query_length)),
+                ("NUM_Q_HEADS", int(q_heads)),
+                ("NUM_KV_HEADS", int(kv_heads)),
+                ("GQA_FACTOR", int(q_heads // kv_heads)),
+                ("BLOCK_SIZE", int(block_size)),
+                ("TOPK_BLOCKS", int(topk_blocks)),
+                ("SELECTED_LENGTH", int(selected_length)),
+            ],
+            grid=(1024, batch * q_heads * query_length, 1),
+            threadgroup=(1024, 1, 1),
+            output_shapes=[queries.shape],
+            output_dtypes=[queries.dtype],
+        )[0]
+
+    @attend.vjp
+    def attend_vjp(primals, cotangent, _output):
+        queries, keys, values, block_indices, query_ends = primals
+        mask = _qsa_attended_mask(block_indices, query_ends, key_length, block_size)
+        _, gradients = mx.vjp(
+            lambda q, k, v: mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=scale, mask=mask
+            ),
+            [queries, keys, values],
+            [cotangent],
+        )
+        return (
+            *gradients,
+            mx.zeros_like(block_indices),
+            mx.zeros_like(query_ends),
+        )
+
+    return attend(queries, keys, values, block_indices, query_ends)
 
 
 def dispatch_qsa_attention(
