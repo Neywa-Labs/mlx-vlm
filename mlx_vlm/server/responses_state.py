@@ -13,6 +13,7 @@ from transformers.utils.chat_parsing.response_templates import load_response_tem
 
 from ..prompt_utils import _normalize_tool_message
 from ..tools import process_tool_calls
+from ..tools.extractor import find_tool_call_end
 
 logger = logging.getLogger("mlx_vlm.server")
 
@@ -372,6 +373,11 @@ class ToolCallStreamState:
                 marker = self.tc_start
 
             marker_at = self.buffer.find(marker)
+            if marker_at >= 0 and self.in_tool_call and self.tc_end:
+                # Earlier chunks can contain the quote that opened the string.
+                self.buffer = self.call_text + self.buffer
+                self.call_text = ""
+                marker_at = find_tool_call_end(self.buffer, marker, len(self.tc_start))
             if marker_at >= 0:
                 if self.in_tool_call:
                     # process_tool_calls replaces each call with a space.

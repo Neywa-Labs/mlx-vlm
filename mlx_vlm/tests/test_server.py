@@ -4449,6 +4449,29 @@ def test_anthropic_stream_discards_tool_calls_after_stop(
     )
 
 
+def test_anthropic_stop_after_quoted_tool_markers(client):
+    first = 'Before<tool_call>{"name":"get_time","arguments":{"text":"</tool_'
+    last = (
+        'call> STOP <tool_call>"}}</tool_call>After STOP'
+        '<tool_call>{"name":"get_weather","arguments":{}}</tool_call>'
+    )
+    streamed = _stream_response(
+        client,
+        [_token(first), _token(last, finish_reason="stop")],
+        "messages",
+        endpoint=dict(parser=_JSON_TOOLS),
+        tools=[_tool(name, "messages") for name in ("get_time", "get_weather")],
+        stop_sequences=["STOP"],
+    )
+    assert _joined(_deltas(streamed, "messages"), "text") == "Before After "
+    calls = [
+        event["content_block"]["name"]
+        for event in _data(streamed)
+        if event.get("content_block", {}).get("type") == "tool_use"
+    ]
+    assert calls == ["get_time"]
+
+
 @pytest.mark.parametrize("reasoning", ["STOP", "STOP <tool_call>example"])
 @pytest.mark.parametrize("previous_call", [False, True])
 def test_anthropic_stream_stop_ignores_thinking_and_tool_arguments(
@@ -9924,6 +9947,8 @@ _CALL = '<tool_call>{"name": "get_weather", "arguments": {}}</tool_call>'
         ("json_tools", f"A{_CALL}B"),
         ("json_tools", f"A{_CALL}\nB<tool_call>unfinished"),
         ("json_tools", "A <tool_call>unfinished"),
+        ("json_tools", '<tool_call>{"name":"f","arguments":{"x":"</tool_call>"}}'),
+        ("json_tools", 'A<tool_call>{"name":"broken</tool_call>B' + _CALL + "C"),
         ("json_tools", "No calls\n\n"),
         ("minicpm5", '<function name="get_time"></function>Use <function as a prefix.'),
         ("mistral", 'Before [TOOL_CALLS]foo[ARGS]{"a": 1}\nAfter'),
