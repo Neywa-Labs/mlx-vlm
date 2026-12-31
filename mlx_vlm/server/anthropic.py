@@ -352,10 +352,10 @@ def _anthropic_content_blocks_to_text_and_tools(
         elif item.get("text"):
             content_parts.append({"type": "text", "text": str(item["text"])})
 
-    # The caller emits the ordinary message before its tool results; keep the
+    # The caller emits the tool results before the ordinary message; keep the
     # image payloads in that same order, including interleaved tool_result blocks.
-    images.extend(content_images)
     images.extend(tool_images)
+    images.extend(content_images)
     content = (
         content_parts
         if content_images
@@ -380,6 +380,9 @@ def _anthropic_messages_to_internal(
         content, tool_calls, tool_results = _anthropic_content_blocks_to_text_and_tools(
             message.role, message.content, images
         )
+        # Tool results answer the preceding assistant turn, so they come before
+        # any text or images the user sent along with them.
+        processed_messages.extend(tool_results)
         if content or tool_calls or not tool_results:
             msg: Dict[str, Any] = {"role": message.role, "content": content}
             if tool_calls:
@@ -387,7 +390,6 @@ def _anthropic_messages_to_internal(
                 if not content:
                     msg["content"] = ""
             processed_messages.append(msg)
-        processed_messages.extend(tool_results)
 
     tools = _anthropic_tools_to_openai(request.tools)
     tool_choice = _anthropic_tool_choice_to_openai(request.tool_choice)
