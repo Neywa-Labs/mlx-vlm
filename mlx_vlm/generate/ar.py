@@ -41,6 +41,7 @@ from ..speculative.utils import (
 )
 from ..turboquant import BatchTurboQuantKVCache, turboquant_enabled
 from ..utils import group_images_by_shape, prepare_inputs, should_add_special_tokens
+from ..vision_pruning import prune_visual_embeddings, resolve_vision_pruning_config
 from .common import (
     DEFAULT_COMPLETION_BATCH_SIZE,
     DEFAULT_KV_GROUP_SIZE,
@@ -231,6 +232,11 @@ def generate_step(
     prompt_cache_checkpoint: Optional[Callable[[int, List[Any]], None]] = None,
     prompt_cache_checkpoint_len: Optional[int] = None,
     prompt_cache_checkpoint_lengths: Optional[List[int]] = None,
+    vision_keep_ratio: Optional[float] = None,
+    vision_prune_strategy: Optional[str] = None,
+    vision_prune_min_span_ratio: Optional[float] = None,
+    vision_prune_position_mode: Optional[str] = None,
+    vision_pruning_stats: Optional[Dict[str, Any]] = None,
     seed: Optional[int] = None,
     verbose: bool = False,
     **kwargs,
@@ -460,6 +466,38 @@ def generate_step(
         embedding_output = model.get_input_embeddings(
             input_ids, pixel_values, mask=mask, **cache_kwargs, **kwargs
         )
+
+        pruning_cfg = resolve_vision_pruning_config(
+            vision_keep_ratio=vision_keep_ratio,
+            vision_prune_strategy=vision_prune_strategy,
+            vision_prune_min_span_ratio=vision_prune_min_span_ratio,
+            vision_prune_position_mode=vision_prune_position_mode,
+        )
+        if pruning_cfg is not None:
+            prune_meta = dict(explicit_prompt_metadata)
+            if "image_token_index" in kwargs and "image_token_index" not in prune_meta:
+                prune_meta["image_token_index"] = kwargs["image_token_index"]
+            (
+                input_ids,
+                embedding_output,
+                mask,
+                prune_meta,
+                p_stats,
+            ) = prune_visual_embeddings(
+                input_ids=input_ids,
+                embedding_output=embedding_output,
+                model_config=getattr(model, "config", None),
+                mask=mask,
+                config=pruning_cfg,
+                extra_kwargs=prune_meta,
+            )
+            explicit_prompt_metadata = {
+                k: v for k, v in prune_meta.items() if k in ("position_ids", "rope_deltas")
+            }
+            if p_stats is not None:
+                tokens = input_ids.flatten()
+                if vision_pruning_stats is not None:
+                    vision_pruning_stats.update(p_stats.to_dict())
 
         inputs_embeds = embedding_output.inputs_embeds
         padding_mask = None

@@ -28,6 +28,14 @@ from ..utils import (
     should_add_special_tokens,
 )
 from ..vision_cache import processed_image_key
+from ..vision_pruning import (
+    DEFAULT_MIN_SPAN_RATIO,
+    DEFAULT_POSITION_MODE,
+    DEFAULT_PRUNING_STRATEGY,
+    VALID_POSITION_MODES,
+    VALID_PRUNING_STRATEGIES,
+    resolve_vision_pruning_config,
+)
 from .audio import generate_audio
 from .common import (
     DEFAULT_DIFFUSION_MAX_DENOISING_STEPS,
@@ -661,6 +669,45 @@ def parse_arguments():
         default=DEFAULT_THINKING_END_TOKEN,
         help="Token that marks the end of a thinking block (default: %(default)s).",
     )
+    parser.add_argument(
+        "--vision-keep-ratio",
+        type=float,
+        default=None,
+        help=(
+            "Fraction of projected visual tokens to retain before LLM prefill "
+            "(in (0.0, 1.0]; e.g. 0.5 drops 50%% of visual tokens). Disabled by default."
+        ),
+    )
+    parser.add_argument(
+        "--vision-prune-strategy",
+        type=str,
+        choices=VALID_PRUNING_STRATEGIES,
+        default=DEFAULT_PRUNING_STRATEGY,
+        help=(
+            "Visual token pruning strategy when --vision-keep-ratio < 1.0 "
+            "(default: %(default)s)."
+        ),
+    )
+    parser.add_argument(
+        "--vision-prune-min-span-ratio",
+        type=float,
+        default=DEFAULT_MIN_SPAN_RATIO,
+        help=(
+            "Minimum fraction of tokens retained per contiguous visual span/tile "
+            "under l2_span_floor pruning (default: %(default)s)."
+        ),
+    )
+    parser.add_argument(
+        "--vision-prune-position-mode",
+        type=str,
+        choices=VALID_POSITION_MODES,
+        default=DEFAULT_POSITION_MODE,
+        help=(
+            "1D RoPE position numbering after pruning for implicit 1D RoPE models: "
+            "'contiguous' re-indexes 0..L_pruned-1, 'gapped' preserves original "
+            "1D token indices and shifts decode offset (default: %(default)s)."
+        ),
+    )
 
     return parser.parse_args()
 
@@ -974,6 +1021,18 @@ def stream_generate(
             multimodal_token_ids,
         )
 
+    pruning_cfg = resolve_vision_pruning_config(
+        vision_keep_ratio=kwargs.get("vision_keep_ratio"),
+        vision_prune_strategy=kwargs.get("vision_prune_strategy"),
+        vision_prune_min_span_ratio=kwargs.get("vision_prune_min_span_ratio"),
+        vision_prune_position_mode=kwargs.get("vision_prune_position_mode"),
+    )
+    if pruning_cfg is not None:
+        # Pruned prompts change KV-cache sequence length relative to raw input_ids,
+        # so bypass cross-turn / APC prefix cache reuse safely.
+        apc_manager = None
+        prompt_cache_state = None
+
     if apc_manager is not None:
         apc_coordinator = _apc.APCCoordinator(apc_manager, model.language_model)
         if not apc_coordinator.enabled:
@@ -985,6 +1044,18 @@ def stream_generate(
     video_timing = ()
     if apc_manager is not None or prompt_cache_state is not None:
         video_timing = _apc.video_timing_key(kwargs)
+
+    pruning_cfg = resolve_vision_pruning_config(
+        vision_keep_ratio=kwargs.get("vision_keep_ratio"),
+        vision_prune_strategy=kwargs.get("vision_prune_strategy"),
+        vision_prune_min_span_ratio=kwargs.get("vision_prune_min_span_ratio"),
+        vision_prune_position_mode=kwargs.get("vision_prune_position_mode"),
+    )
+    if pruning_cfg is not None:
+        # Pruned prompts change KV-cache sequence length relative to raw input_ids,
+        # so bypass cross-turn / APC prefix cache reuse safely.
+        apc_manager = None
+        prompt_cache_state = None
 
     if apc_manager is not None:
         image_hash = _apc.hash_image_payload(pixel_values=pixel_values, image_ref=image)
@@ -1132,6 +1203,7 @@ def stream_generate(
                     extra_hash=apc_extra_hash,
                 )
 
+        vision_pruning_stats: Dict[str, Any] = {}
         gen = generate_step(
             input_ids,
             model,
@@ -1140,6 +1212,7 @@ def stream_generate(
             prompt_cache_checkpoint=exact_checkpoint,
             prompt_cache_checkpoint_len=exact_checkpoint_len,
             prompt_cache_checkpoint_lengths=exact_checkpoint_lengths,
+            vision_pruning_stats=vision_pruning_stats,
             verbose=verbose,
             **kwargs,
         )
@@ -1147,8 +1220,16 @@ def stream_generate(
         tic = time.perf_counter() - vision_time
         generated_tokens = []
         finish_reason: Optional[str] = None
+        pruned_visual_tokens = 0
         for n, (token, logprobs) in enumerate(gen):
             if n == 0:
+                if vision_pruning_stats:
+                    pruned_visual_tokens = int(
+                        vision_pruning_stats.get("dropped_visual_tokens", 0)
+                    )
+                    total_prompt_tokens = reused_prefix_len + int(
+                        vision_pruning_stats.get("pruned_seq_len", input_ids.size)
+                    )
                 prompt_time = time.perf_counter() - tic
                 prompt_tps = total_prompt_tokens / prompt_time
                 tic = time.perf_counter()
@@ -1178,6 +1259,7 @@ def stream_generate(
                 generation_tps=(n + 1) / (time.perf_counter() - tic),
                 peak_memory=mx.get_peak_memory() / 1e9,
                 cached_tokens=reused_prefix_len,
+                pruned_visual_tokens=pruned_visual_tokens,
             )
         else:
             # generate_step exhausted its budget without stopping_criteria firing.
@@ -1214,6 +1296,7 @@ def stream_generate(
             generation_tps=(n + 1) / (time.perf_counter() - tic),
             peak_memory=mx.get_peak_memory() / 1e9,
             cached_tokens=reused_prefix_len,
+            pruned_visual_tokens=pruned_visual_tokens,
             finish_reason=finish_reason,
             token_ids=[
                 int(t.item()) if hasattr(t, "item") else int(t)
@@ -1353,6 +1436,11 @@ def generate(
         print(
             f"Prompt: {last_response.prompt_tokens} tokens, "
             f"{last_response.prompt_tps:.3f} tokens-per-sec"
+            + (
+                f" (pruned {last_response.pruned_visual_tokens} visual tokens)"
+                if last_response.pruned_visual_tokens
+                else ""
+            )
         )
         print(
             f"Generation: {last_response.generation_tokens} tokens, "
@@ -1372,6 +1460,7 @@ def generate(
         generation_tps=last_response.generation_tps,
         peak_memory=last_response.peak_memory,
         cached_tokens=last_response.cached_tokens,
+        pruned_visual_tokens=last_response.pruned_visual_tokens,
         finish_reason=last_response.finish_reason,
         diffusion_canvas_tokens=last_response.diffusion_canvas_tokens,
         diffusion_denoising_steps=last_response.diffusion_denoising_steps,
@@ -1602,6 +1691,13 @@ def main():
     # Add generation kwargs from JSON
     if args.gen_kwargs:
         kwargs.update(args.gen_kwargs)
+
+    # Add visual token pruning kwargs
+    if getattr(args, "vision_keep_ratio", None) is not None:
+        kwargs["vision_keep_ratio"] = args.vision_keep_ratio
+        kwargs["vision_prune_strategy"] = args.vision_prune_strategy
+        kwargs["vision_prune_min_span_ratio"] = args.vision_prune_min_span_ratio
+        kwargs["vision_prune_position_mode"] = args.vision_prune_position_mode
 
     # Add thinking kwargs
     if args.enable_thinking is not None:
