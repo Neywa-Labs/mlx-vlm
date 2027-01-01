@@ -1960,6 +1960,81 @@ def test_inkling_audio_prefix_reuse_with_text_only_suffix(mock_processor, monkey
     assert mx.array_equal(follow_up(True), follow_up(False)).item()
 
 
+@pytest.mark.parametrize(
+    "name, edited",
+    [
+        ("mamba2", False),
+        ("inkling2", False),
+        ("TestGetInputEmbeddings.qwen2_5_vl_input_embeddings", True),
+    ],
+)
+def test_interrupted_stream_discards_borrowed_prompt_cache(
+    name, edited, mock_processor, monkeypatch
+):
+    from mlx_vlm.models import mamba2
+    from mlx_vlm.tests.test_models import build_config, model_case
+
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    if name == "mamba2":
+        model = mamba2.Model(
+            mamba2.ModelConfig(
+                model_type="mamba2",
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_heads=4,
+                head_dim=16,
+                state_size=8,
+                n_groups=1,
+                conv_kernel=4,
+                use_bias=False,
+                use_conv_bias=True,
+                layer_norm_epsilon=1e-5,
+                time_step_rank=2,
+                time_step_limit=(0.0, float("inf")),
+                tie_word_embeddings=True,
+            )
+        )
+    else:
+        case = model_case(name)
+        module = importlib.import_module(f"mlx_vlm.models.{case['module']}")
+        model = module.Model(build_config(module, case["config"]))
+    model.eval()
+
+    def run(ids, state=None, n=1):
+        return dispatch_module.stream_generate(
+            model,
+            mock_processor,
+            prompt="",
+            max_tokens=n,
+            temperature=0,
+            input_ids=mx.array([ids]),
+            prompt_cache_state=state,
+        )
+
+    state = PromptCacheState()
+    list(run([1, 3, 4, 5, 6], state))
+    turn = state.token_ids + [12]
+    interrupted = turn[:3] + [9, 9, 9, 9] if edited else turn
+
+    stream = run(interrupted, state, n=3)
+    assert next(stream).cached_tokens == (3 if edited else 6)
+    stream.close()
+    assert state.cache is None
+
+    resumed = list(run(turn + [4], state))[-1]
+    fresh = list(run(turn + [4]))[-1]
+    assert resumed.cached_tokens == 0
+    assert mx.allclose(resumed.logprobs, fresh.logprobs, atol=1e-4).item()
+
+    # The completed turn is reusable again.
+    follow_up = state.token_ids + [7]
+    assert list(run(follow_up, state))[-1].cached_tokens == len(follow_up) - 1
+
+
 def test_cached_prefix_rope_keeps_legacy_signature_working():
     seen = {}
     position_ids = mx.array([[0, 1, 2]], dtype=mx.int32)

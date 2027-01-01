@@ -1018,6 +1018,9 @@ def stream_generate(
             and _apc_suffix_is_text_only(prefix_len)
             and _prime_cached_prefix_rope_state(model, input_ids, mask, kwargs)
         ):
+            # Generation advances this cache in place, so the saved state gives it
+            # up until update(); an interrupted stream must not leave it behind.
+            prompt_cache_state.cache = None
             # Drop cached tokens past the shared prefix via each cache's own trim().
             for c in kv_cache:
                 if n_drop:
