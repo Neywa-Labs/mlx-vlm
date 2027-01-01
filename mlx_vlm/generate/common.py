@@ -382,3 +382,9 @@ class PromptCacheState:
         self.token_ids = list(token_ids)
         self.cache = kv_cache
         self.video_timing = video_timing
+
+    def clear(self):
+        """Discard any cached KV state and token history."""
+        self.cache = None
+        self.token_ids = None
+        self.video_timing = ()
