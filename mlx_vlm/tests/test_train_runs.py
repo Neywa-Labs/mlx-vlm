@@ -73,6 +73,9 @@ def test_describe_lists_every_registered_algorithm_and_its_options():
         assert {"model", "iters", "batch_size", "learning_rate"} <= names
     grpo = report["tasks"]["vlm"]["algorithms"]["grpo"]
     assert "accuracy_reward" in grpo["reward_functions"]
+    ppo = report["tasks"]["vlm"]["algorithms"]["ppo"]
+    assert ppo["reward_functions"] == grpo["reward_functions"]
+    assert "ppo_epochs" in {o["name"] for o in ppo["options"]}
     options = {o["name"]: o for o in grpo["options"]}
     assert options["iters"]["type"] == "int" and options["iters"]["group"] == "training"
     assert options["grad_clip"]["type"] == "float"  # Optional[float] unwrapped
@@ -90,30 +93,30 @@ def test_new_algorithm_and_modality_appear_without_cli_changes():
 
     extra = {
         ("vlm", "echo"): ("vlm.echo.runtime", EchoConfig),
-        ("asr", "ctc"): ("asr.ctc.runtime", EchoConfig),
+        ("tts", "flow"): ("tts.flow.runtime", EchoConfig),
     }
     with patch.dict(TASKS, extra):
         report = describe()
         echo = report["tasks"]["vlm"]["algorithms"]["echo"]
         assert echo["description"] == "Settings for an imaginary echo objective."
         assert "echo_strength" in {o["name"] for o in echo["options"]}
-        assert "ctc" in report["tasks"]["asr"]["algorithms"]
+        assert "flow" in report["tasks"]["tts"]["algorithms"]
         assert report["tasks"]["vlm"]["default_algorithm"] == "sft"
-        assert report["tasks"]["asr"]["default_algorithm"] == "ctc"  # no sft there
+        assert report["tasks"]["tts"]["default_algorithm"] == "flow"  # no sft there
         args, settings = parse_args(
             [
                 "--task",
-                "asr",
+                "tts",
                 "--algorithm",
-                "ctc",
+                "flow",
                 "--model",
                 "m",
                 "--echo-strength",
                 "2",
             ]
         )
-        assert args.task == "asr" and settings.echo_strength == 2.0
-    assert "asr" not in describe()["tasks"]
+        assert args.task == "tts" and settings.echo_strength == 2.0
+    assert "tts" not in describe()["tasks"]
 
 
 def test_dry_run_validates_without_loading_anything(capsys):
@@ -182,6 +185,7 @@ def test_run_saves_weights_when_a_cap_stops_training(tmp_path):
     import mlx.core as mx
 
     trainer = MagicMock()
+    trainer.task = SimpleNamespace(save_state=None, load_state=None)
     trainer.args.iters = settings.iters
     trainer.args.adapter_file = str(tmp_path / "adapters.safetensors")
     trainer.optimizer.state = {"step": mx.array(10), "weight": {"m": mx.zeros(2)}}
@@ -431,6 +435,46 @@ def test_legacy_accumulation_state_and_incompatible_windows(tmp_path):
         train_cli.restore_trainer_state(trainer, path)
 
 
+def test_restore_seeks_training_batches_instead_of_replaying_them(tmp_path):
+    import mlx.core as mx
+
+    path = tmp_path / "trainer_state.safetensors"
+    mx.save_safetensors(
+        str(path),
+        {
+            "optimizer.m": mx.zeros((1,), dtype=mx.float32),
+            "random.key": mx.zeros((2,), dtype=mx.uint32),
+        },
+        metadata={
+            "iteration": "3",
+            "optimizer_step": "1",
+            "pending_microsteps": "0",
+        },
+    )
+    calls = []
+
+    def batches(dataset, train=False, seed=None, start=0):
+        calls.append((train, start))
+        for index in range(start, start + 3):
+            yield {"index": index}
+
+    trainer = SimpleNamespace(
+        args=SimpleNamespace(
+            iters=6,
+            gradient_accumulation_steps=2,
+            adapter_file=str(tmp_path / "adapters.safetensors"),
+        ),
+        optimizer=SimpleNamespace(state={}, init=lambda parameters: None),
+        task=SimpleNamespace(batches=batches),
+    )
+    assert train_cli.restore_trainer_state(trainer, path) == (3, 6)
+    iterator = trainer.task.batches("dataset", train=True, seed=0)
+    assert next(iterator)["index"] == 3
+    validation = trainer.task.batches("dataset", train=False, seed=0)
+    assert next(validation)["index"] == 0
+    assert calls == [(True, 3), (False, 0)]
+
+
 def test_stop_and_caps_exit_all_ranks_at_the_same_report(tmp_path):
     import mlx.core as mx
 
@@ -520,6 +564,37 @@ def test_run_lifecycle_completes_and_reports_progress(manager):
     assert manager.get(run["id"][:15])["id"] == run["id"]
     # A new manager (the host restarted) still knows the run.
     assert RunManager(manager.root).get()["status"] == "completed"
+
+
+def test_duplicate_run_names_require_a_run_id_for_lookup_and_delete(tmp_path):
+    manager = RunManager(tmp_path, Limits())
+    runs = [
+        dict(
+            id="run-old",
+            name="duplicate",
+            status="completed",
+            created_at="2026-01-01T00:00:00+00:00",
+        ),
+        dict(
+            id="run-new",
+            name="duplicate",
+            status="completed",
+            created_at="2026-01-02T00:00:00+00:00",
+        ),
+    ]
+    for run in runs:
+        (manager.root / run["id"]).mkdir(parents=True)
+        manager._save(run)
+
+    with pytest.raises(LookupError, match="Multiple runs named 'duplicate'"):
+        manager.get("duplicate")
+    with pytest.raises(LookupError, match="Multiple runs named 'duplicate'"):
+        manager.delete("duplicate")
+
+    # Exact run ids remain usable and no directory is removed by the failed delete.
+    assert manager.get("run-old")["id"] == "run-old"
+    assert manager.get("run-new")["id"] == "run-new"
+    assert all((manager.root / run["id"]).is_dir() for run in runs)
 
 
 def test_check_reads_nested_schedule_as_json(tmp_path):

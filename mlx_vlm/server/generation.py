@@ -4,6 +4,7 @@ import time
 from collections import deque
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field
+from pathlib import Path
 from queue import Empty as QueueEmpty
 from queue import Queue
 from threading import Event, Lock, Thread
@@ -30,7 +31,7 @@ from ..generate import (  # noqa: F401 - compatibility re-exported by server.__i
     _make_cache,
     wired_limit,
 )
-from ..generate.common import DiffusionRNG, generation_stream
+from ..generate.common import DiffusionRNG, generation_stream, validate_pixel_limits
 from ..generate.diffusion import (
     is_diffusion_model,
     stream_diffusion_generate_from_kwargs,
@@ -759,16 +760,7 @@ class GenerationArguments:
 
     def __post_init__(self):
         self.temperature = clamp_temperature(self.temperature)
-        for name in ("min_pixels", "max_pixels"):
-            value = getattr(self, name)
-            if value is not None and value <= 0:
-                raise ValueError(f"{name} must be positive")
-        if (
-            self.min_pixels is not None
-            and self.max_pixels is not None
-            and self.min_pixels > self.max_pixels
-        ):
-            raise ValueError("min_pixels must not exceed max_pixels")
+        validate_pixel_limits(self.min_pixels, self.max_pixels)
 
     def preprocessing_kwargs(self) -> dict:
         """Per-request image options; never mutate the shared processor."""
@@ -1187,6 +1179,9 @@ class ResponseGenerator:
         self._cancelled: set = set()
         self._cancel_lock = Lock()
         self._tokenizer_lock = Lock()
+        self._gpu_drained = False
+        if runtime.distributed_worker is not None:
+            runtime.distributed_worker.track_generator(self)
         self._thread = Thread(target=self._run, daemon=True)
         self._thread.start()
 
@@ -1943,6 +1938,10 @@ class ResponseGenerator:
             with self._admission_lock:
                 self._stop = True
             self._fail_queued_requests()
+            # Never release a loader's CPU producers/arrays while Metal may
+            # still be waiting on them, including the cancelled-init path.
+            if runtime.distributed_worker is not None:
+                self._synchronize_streams()
             wire_context = getattr(self, "_wire_context", None)
             if wire_context is not None:
                 wire_context.__exit__(None, None, None)
@@ -1961,6 +1960,9 @@ class ResponseGenerator:
                 self.apc_manager = None
                 clear_mlx_streams()
                 mx.clear_cache()
+                self._gpu_drained = True
+                if runtime.distributed_worker is not None:
+                    runtime.distributed_worker.generator_drained(self)
 
     def _new_batch(self, args):
         return BatchGenerator(
@@ -2195,10 +2197,39 @@ class ResponseGenerator:
                     stack.enter_context(session.generating())
             self._step(engine, active)
 
+    @staticmethod
+    def _synchronize_streams():
+        mx.synchronize(mx.default_stream(mx.cpu))
+        mx.synchronize(mx.default_stream(mx.default_device()))
+        mx.synchronize(generation_stream)
+
+    def _initialize_distributed(self, worker):
+        # All ranks exchange exactly one result, even if a target failed
+        # before other ranks had a chance to initialize their drafter.
+        error = draft = None
+        try:
+            self._initialize_model()
+            if self.draft_model_path:
+                draft = {
+                    "snapshot": Path(self.draft_model_path).name,
+                    "kind": self.draft_kind,
+                    "block_size": self._effective_draft_block_size(),
+                }
+            worker.check_loading_cancelled()
+        except Exception as exc:
+            # Retain the loader frames and their arrays until GPU completion.
+            error = exc
+        self._synchronize_streams()
+        worker.finish_loading(error, draft)
+
     def _run_impl(self):
         """Own batch scheduling and publish each decode phase before prefill."""
         try:
-            self._initialize_model()
+            worker = runtime.distributed_worker
+            if worker is None:
+                self._initialize_model()
+            else:
+                self._initialize_distributed(worker)
         except ModelLoadCancelled as e:
             # Do not retain loader frames and their partially materialized weights.
             self._load_error = ModelLoadCancelled(str(e))

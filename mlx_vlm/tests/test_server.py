@@ -3486,6 +3486,117 @@ def test_responses_native_tool_calls(client, kind, stream):
         assert json.loads(done["arguments"]) == args
 
 
+_NAMESPACE_TOOL = dict(
+    type="namespace",
+    name="my_server",
+    description="Tools from an MCP server",
+    tools=[
+        dict(
+            type="function",
+            name="get_status",
+            description="Report status",
+            parameters=dict(type="object", properties={}),
+        ),
+        dict(type="custom", name="freeform"),
+    ],
+)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_responses_namespace_tools_are_unpacked(client, stream):
+    server.response_store.clear()
+    server.response_store_order.clear()
+    call = '<tool_call>{"name":"my_server__get_status","arguments":{}}</tool_call>'
+    result = _result(call, finish_reason="stop")
+    with _endpoint(result=result, chunks=[result], parser=_JSON_TOOLS) as fake:
+        response = _post(
+            client,
+            "responses",
+            input="status?",
+            tools=[
+                _NAMESPACE_TOOL,
+                dict(_NAMESPACE_TOOL, name="other"),
+                _tool("get_status"),
+            ],
+            stream=stream,
+        )
+    assert response.status_code == 200, response.text
+    tools = fake.template.call_args.kwargs["tools"]
+    assert [t["function"]["name"] for t in tools] == [
+        "my_server__get_status",
+        "other__get_status",
+        "get_status",
+    ]
+    assert tools[0]["function"]["description"] == "Report status"
+    if stream:
+        events = list(_sse_events(response.text))
+        added = next(
+            data["item"]
+            for event, data in events
+            if event == "response.output_item.added"
+            and data["item"]["type"] == "function_call"
+        )
+        assert (added["name"], added["namespace"]) == ("get_status", "my_server")
+        item = next(
+            data["item"]
+            for event, data in events
+            if event == "response.output_item.done"
+            and data["item"]["type"] == "function_call"
+        )
+    else:
+        item = response.json()["output"][0]
+    assert item["type"] == "function_call"
+    assert (item["name"], item["namespace"]) == ("get_status", "my_server")
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        dict(type="function", name="a__b__c"),
+        dict(type="namespace", name="a", tools=[dict(type="function", name="b__c")]),
+    ],
+    ids=["plain", "namespace"],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_responses_reject_ambiguous_namespace_tools(client, other, reverse):
+    tools = [
+        dict(type="namespace", name="a__b", tools=[dict(type="function", name="c")]),
+        other,
+    ]
+    if reverse:
+        tools.reverse()
+    with _endpoint() as fake:
+        error = _response(client, tools=tools, status=400)
+    assert "a__b__c" in error["detail"]
+    fake.template.assert_not_called()
+
+
+@pytest.mark.parametrize("inner", [True, "get_status", {"type": "function"}, None])
+def test_responses_reject_invalid_namespace_tools(client, inner):
+    with _endpoint() as fake:
+        error = _response(
+            client, tools=[dict(_NAMESPACE_TOOL, tools=inner)], status=400
+        )
+    assert "tools" in error["detail"]
+    fake.template.assert_not_called()
+
+
+def test_responses_namespaced_function_call_input_uses_chat_tool_name():
+    items = [
+        dict(
+            type="function_call",
+            name="get_status",
+            namespace="my_server",
+            arguments="{}",
+            call_id="c1",
+        ),
+        dict(type="function_call_output", call_id="c1", output="ok"),
+    ]
+    messages, _ = _response_items_to_chat(items)
+    assert messages[0]["tool_calls"][0]["function"]["name"] == "my_server__get_status"
+    assert messages[1] == dict(role="tool", tool_call_id="c1", content="ok")
+
+
 def _completed_response(response):
     events = _data(response)
     final = next(
@@ -3940,7 +4051,7 @@ def test_response_template_tool_text(
     assert "<|" not in response.text
 
 
-def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
+def _stream_inkling(client, api, chunks, finish_reason, continuous=True, *, tool=None):
     config = NS(model_type="inkling2")
     result = _token if continuous else _result
     chunks = [
@@ -3954,7 +4065,27 @@ def _stream_inkling(client, api, chunks, finish_reason, continuous=True):
         chunks=chunks,
         generator=_streaming(chunks) if continuous else None,
     ):
-        return _post(client, api, tools=[_tool()], stream=True)
+        return _post(client, api, tools=[tool or _tool()], stream=True)
+
+
+@pytest.mark.parametrize("continuous", [True, False])
+def test_responses_incomplete_inkling_call_preserves_namespace(client, continuous):
+    chunks = [
+        "<|message_model|>my_server__get_status<|content_invoke_tool_json|>",
+        '{"name":"my_server__get_status","args":{"id":"ab',
+    ]
+    wire = _stream_inkling(
+        client, "responses", chunks, "length", continuous, tool=_NAMESPACE_TOOL
+    )
+    response = _completed_response(wire)
+    assert response["status"] == "incomplete"
+    [call] = response["output"]
+    assert call["status"] == "incomplete" and call["arguments"] == '{"id":"ab'
+    added = next(
+        e["item"] for e in _data(wire) if e["type"] == "response.output_item.added"
+    )
+    for item in (added, call):
+        assert (item["name"], item.get("namespace")) == ("get_status", "my_server")
 
 
 @pytest.mark.parametrize("api", ["chat", "responses"])
@@ -4029,6 +4160,24 @@ def test_inkling_length_after_a_completed_call(client, api):
         ]
 
 
+def test_chat_stream_failure_is_an_openai_error_object(client):
+    def failing():
+        yield _token("Hel")
+        raise RuntimeError("generation exploded")
+
+    generator = _streaming([])
+    generator.generate.return_value = (
+        server.GenerationContext(uid=1, prompt_tokens=3),
+        failing(),
+    )
+    with _endpoint(generator=generator):
+        events = _data(_post(client, "chat", stream=True))
+    assert events[-1]["error"] == {
+        "message": "generation exploded",
+        "type": "server_error",
+    }
+
+
 @pytest.mark.parametrize("api", ["chat", "responses"])
 @pytest.mark.parametrize(
     "prefix, tail, emits_args",
@@ -4061,6 +4210,59 @@ def test_inkling_malformed_call_reports_error(client, api, prefix, tail, emits_a
         )
         assert events[-1]["type"] == "response.failed"
         assert events[-1]["response"]["error"]["code"] == "tool_call_parse_error"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    "name_chunks", [[], ["get_", "weather"]], ids=["unnamed", "named"]
+)
+def test_inkling_tool_call_after_custom_thinking_markers(client, stream, name_chunks):
+    config = NS(model_type="inkling2")
+    chunks = [
+        "<|message_model|>",
+        *name_chunks,
+        "<|content_thinking|>Check the weather.",
+        "<|end_message|>",
+        "<|message_model|>get_weather<|content_invoke_tool_json|>",
+        '{"name":"get_weather","args":{"city":"Warsaw"}}',
+        "<|end_message|>",
+    ]
+    tokens = [*map(_token, chunks), _token(finish_reason="stop")]
+    with _endpoint(
+        config=config,
+        processor=_inkling_processor(config=config),
+        parser=load_tool_module("inkling"),
+        generator=_streaming(tokens),
+    ):
+        response = _post(
+            client,
+            tools=[_tool()],
+            stream=stream,
+            thinking_budget=2048,
+            thinking_start_token="<|content_thinking|>",
+            thinking_end_token="<|end_message|>",
+        )
+
+    assert response.status_code == 200, response.text
+    if stream:
+        assert _thinking_text(response, "chat") == ("Check the weather.", "")
+        choices = [event["choices"][0] for event in _data(response)]
+        assert choices[-1]["finish_reason"] == "tool_calls"
+        calls = [
+            c for choice in choices for c in choice["delta"].get("tool_calls") or []
+        ]
+        assert [c["function"]["name"] for c in calls if "id" in c] == ["get_weather"]
+        assert json.loads(_joined([c["function"] for c in calls], "arguments")) == {
+            "city": "Warsaw"
+        }
+    else:
+        choice = response.json()["choices"][0]
+        assert choice["finish_reason"] == "tool_calls"
+        assert choice["message"]["reasoning_content"] == "Check the weather."
+        assert not choice["message"]["content"]
+        (call,) = choice["message"]["tool_calls"]
+        assert call["function"]["name"] == "get_weather"
+        assert json.loads(call["function"]["arguments"]) == {"city": "Warsaw"}
 
 
 @pytest.mark.parametrize("api", ["chat", "responses"])
@@ -5572,7 +5774,9 @@ class TestCompaction:
     def test_distributed_chat_never_restores_rank_local_compaction_cache(
         self, mocked, client, monkeypatch
     ):
-        monkeypatch.setattr(server.runtime, "distributed_worker", object())
+        monkeypatch.setattr(
+            server.runtime, "distributed_worker", NS(shutdown_requested=Event())
+        )
         restore = Mock(side_effect=AssertionError("Rank-local compaction cache used"))
         monkeypatch.setattr(compaction.chat_cache, "restore", restore)
         monkeypatch.setitem(client.headers, "X-MLX-Distributed-Request", "a" * 32)
@@ -7845,6 +8049,38 @@ def test_thinking_stream_strips_newlines_after_close(chunks, enabled, expected):
 
 
 @pytest.mark.parametrize(
+    "started,prefix,reasoning",
+    [
+        (
+            False,
+            "<|message_model|>get_weather<|content_thinking|>Plan.<|end_message|>",
+            "Plan.",
+        ),
+        (
+            True,
+            "<|message_model|>get_weather<|content_thinking|>Plan.<|end_message|>",
+            "Plan.",
+        ),
+        (False, "<|content_thinking|>Plan.<|end_message|>", "Plan."),
+        (False, "", ""),
+    ],
+    ids=["named", "preopened", "bare", "no-thinking"],
+)
+def test_inkling_thinking_at_every_chunk_boundary(started, prefix, reasoning):
+    call = (
+        "<|message_model|>get_weather<|content_invoke_tool_json|>"
+        '{"name":"get_weather","args":{}}<|end_message|>'
+    )
+    text = prefix + call
+    for split in range(len(text) + 1):
+        state = server.ThinkingStreamState(
+            started, "<|content_thinking|>", "<|end_message|>"
+        )
+        deltas = _feed_thinking(state, [text[:split], text[split:]], last=True)
+        assert _thoughts(deltas) == (reasoning, call), split
+
+
+@pytest.mark.parametrize(
     "family,enabled",
     [("gemma4", False), ("gemma4", True)],
 )
@@ -9936,7 +10172,9 @@ class _AudioModel:
     def __init__(self, result=None):
         self.result, self.calls = result, []
 
-    def generate(self, value, **kwargs):
+    def generate(self, value, *, transcript_mode=None, **kwargs):
+        if transcript_mode is not None:
+            kwargs["transcript_mode"] = transcript_mode
         key = "text" if self.result is None else "path"
         self.calls.append({key: value, **kwargs})
         if self.result is not None:
@@ -10025,8 +10263,26 @@ def test_audio_speech_stream_bad_model_returns_error_before_headers(
         ),
         ("transcriptions", {"response_format": "text"}, "Plain text transcript.", {}),
         ("translations", {}, "Translated transcript.", {"task": "translate"}),
+        (
+            "transcriptions",
+            {"transcript_mode": "clean", "word_timestamps": "true"},
+            "Hello.",
+            {"transcript_mode": "clean", "word_timestamps": True},
+        ),
+        (
+            "transcriptions",
+            {"transcript_mode": "verbatim"},
+            "Um, hello.",
+            {"transcript_mode": "verbatim"},
+        ),
     ],
-    ids=["transcription-json", "transcription-text", "translation"],
+    ids=[
+        "transcription-json",
+        "transcription-text",
+        "translation",
+        "clean",
+        "verbatim",
+    ],
 )
 def test_audio_transcription_request(
     audio_client, monkeypatch, endpoint, options, text, forwarded
@@ -10045,6 +10301,7 @@ def test_audio_transcription_request(
     else:
         assert response.json() == {"text": text}
     assert {key: fake.calls[0][key] for key in forwarded} == forwarded
+    assert ("transcript_mode" in fake.calls[0]) == ("transcript_mode" in options)
     assert fake.calls[0]["max_tokens"] == 1024
     loader.assert_called_once_with("fake-stt", model_kind="audio_stt")
 
@@ -10258,6 +10515,38 @@ def test_audio_tts_and_stt_caches_are_independent(monkeypatch):
     cached_tts_model, _, _ = server.get_cached_model("fake-tts", model_kind="audio_tts")
 
     assert cached_tts_model is fake_tts
+
+
+@pytest.mark.parametrize("response_format", ["json", "diarized_json"])
+def test_invalid_transcript_mode(audio_client, monkeypatch, response_format):
+    _, loader = _audio_backend(monkeypatch)
+    response = _upload(
+        audio_client, transcript_mode="rewrite", response_format=response_format
+    )
+    assert response.status_code == 400
+    assert "transcript_mode" in response.json()["detail"]
+    loader.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "generate",
+    [
+        lambda audio: None,
+        lambda audio, **kwargs: None,
+        lambda audio, transcript_mode, /, **kwargs: None,
+        lambda audio, *transcript_mode: None,
+        object(),
+    ],
+)
+def test_unsupported_transcript_mode(generate):
+    request = server_audio.AudioTranscriptionRequest(
+        model="test", transcript_mode="clean"
+    )
+    with pytest.raises(HTTPException, match="transcript_mode") as error:
+        server_audio._build_stt_generate_kwargs(
+            NS(generate=generate), request, translate=False
+        )
+    assert error.value.status_code == 400
 
 
 def test_audio_transcriptions_undecodable_upload_returns_400(audio_client, monkeypatch):
@@ -11701,9 +11990,10 @@ def test_diarized_transcription_openai_contract_and_global_speakers(
             ]
         )
 
-    def transcribe(path, **kwargs):
+    def transcribe(path, transcript_mode=None, **kwargs):
         calls.append("transcription")
         assert calls[0] == "diarization"
+        assert transcript_mode == "clean"
         rate, window = read(path)
         assert rate == 16000
         windows.append(window)
@@ -11736,6 +12026,7 @@ def test_diarized_transcription_openai_contract_and_global_speakers(
         response_format="diarized_json",
         stream=str(stream).lower(),
         chunking_strategy="auto",
+        transcript_mode="clean",
         **{"include[]": "diarization"},
     )
     assert response.status_code == 200, response.text
