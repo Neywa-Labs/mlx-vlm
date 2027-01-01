@@ -38,6 +38,7 @@ from mlx_vlm.models.cache import (
     ArraysCache,
     BatchKVCache,
     BufferedRotatingKVCache,
+    CacheList,
     KVCache,
     RotatingKVCache,
 )
@@ -2040,6 +2041,269 @@ class TestPrefixCacheReuseTrim:
         )
         assert dispatch_module._prefix_cache_trim_amount([c], 2) is None
         c.update_and_fetch(mx.zeros((1, 1, 2, 4)), mx.zeros((1, 1, 2, 4)))
+
+    def test_cache_list_with_untrimmable_state_is_not_reusable(self):
+        caches = [CacheList(self._fill(KVCache(), 20), ArraysCache(4))]
+        assert dispatch_module._prefix_cache_trim_amount(caches, 8) is None
+        assert dispatch_module._prefix_cache_trim_amount(caches, 20) == 0
+        assert dispatch_module._rollback_cache_to_prefix(caches, 8) is False
+
+    def test_arrays_cache_only_uses_cached_token_count(self):
+        caches = [ArraysCache(2), ArraysCache(2)]
+        assert (
+            dispatch_module._prefix_cache_trim_amount(caches, 3, cached_tokens=6)
+            is None
+        )
+        assert (
+            dispatch_module._prefix_cache_trim_amount(caches, 6, cached_tokens=6) == 0
+        )
+
+    def test_cache_list_all_trimmable_trims_and_rolls_back(self):
+        caches = [CacheList(self._fill(KVCache(), 10), self._fill(KVCache(), 10))]
+        assert dispatch_module._prefix_cache_trim_amount(caches, 6) == 4
+        assert dispatch_module._rollback_cache_to_prefix(caches, 6) is True
+        assert caches[0][0].offset == 6 and caches[0][1].offset == 6
+
+
+def test_interrupted_stream_generate_mamba2_prompt_cache_matches_fresh(
+    mock_processor, monkeypatch
+):
+    from mlx_vlm.models.mamba2 import Model, ModelConfig
+
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+    previous_device = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(12)
+        model = Model(
+            ModelConfig(
+                model_type="mamba2",
+                vocab_size=64,
+                hidden_size=32,
+                intermediate_size=64,
+                num_hidden_layers=2,
+                num_heads=4,
+                head_dim=16,
+                state_size=8,
+                n_groups=1,
+                conv_kernel=4,
+                use_bias=False,
+                use_conv_bias=True,
+                layer_norm_epsilon=1e-5,
+                time_step_rank=2,
+                time_step_limit=(0.0, float("inf")),
+                tie_word_embeddings=True,
+            )
+        )
+        model.eval()
+
+        def run(ids, state=None, n=1):
+            return dispatch_module.stream_generate(
+                model,
+                mock_processor,
+                prompt="",
+                input_ids=mx.array([ids]),
+                temperature=0,
+                max_tokens=n,
+                prompt_cache_state=state,
+            )
+
+        state = PromptCacheState()
+        prompt = [1, 2, 3, 4, 5]
+        reply = list(run(prompt, state))[-1].token_ids
+        turn = prompt + reply + [12]
+        stream = run(turn, state, n=3)
+        first = next(stream)
+        assert first.cached_tokens == len(prompt) + len(reply)
+        assert not first.finish_reason
+        stream.close()
+
+        assert state.cache is None and state.token_ids is None
+
+        followup = turn + [4]
+        after = list(run(followup, state))[-1]
+        fresh = list(run(followup))[-1]
+        assert after.cached_tokens == 0
+        assert after.token_ids == fresh.token_ids
+
+        clean = PromptCacheState()
+        list(run(prompt, clean))
+        assert list(run(followup, clean))[-1].token_ids == fresh.token_ids
+
+        # Reusing PromptCacheState while a stream is still paused mid-generation
+        # must not observe the mutated recurrent cache either.
+        paused_state = PromptCacheState()
+        reply_paused = list(run(prompt, paused_state))[-1].token_ids
+        paused_stream = run(prompt + reply_paused + [12], paused_state, n=3)
+        first_paused = next(paused_stream)
+        assert first_paused.cached_tokens == len(prompt) + len(reply_paused)
+        res_while_paused = list(run(followup, paused_state))[-1]
+        assert res_while_paused.cached_tokens == 0
+        assert res_while_paused.token_ids == fresh.token_ids
+        paused_stream.close()
+
+        # Editing the prompt to a shorter prefix must not reuse an untrimmable
+        # recurrent cache without trimming.
+        edited_state = PromptCacheState()
+        list(run(prompt, edited_state))
+        edited = [1, 2, 3, 9, 10]
+        edited_res = list(run(edited, edited_state))[-1]
+        assert edited_res.cached_tokens == 0
+        assert edited_res.token_ids == list(run(edited))[-1].token_ids
+    finally:
+        mx.set_default_device(previous_device)
+
+
+def test_interrupted_stream_generate_cache_list_recurrent_invalidates_state(
+    mock_processor, monkeypatch
+):
+    import mlx.nn as nn
+
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+
+    class HybridCacheListLM(nn.Module):
+        def make_cache(self):
+            return [CacheList(KVCache(), ArraysCache(1))]
+
+        def __call__(self, inputs, cache=None, inputs_embeds=None, **kwargs):
+            del inputs_embeds, kwargs
+            kv_cache, rec_cache = cache[0]
+            batch, seq_len = inputs.shape
+            kv = mx.zeros((batch, 1, seq_len, 4))
+            kv_cache.update_and_fetch(kv, kv)
+            running = rec_cache[0]
+            if running is None:
+                running = mx.zeros((batch,), dtype=mx.int32)
+            toks = inputs.astype(mx.int32)
+            # Recurrent rolling sum sensitive to every token fed into cache.
+            outs = []
+            for i in range(seq_len):
+                running = (running * 7 + toks[:, i]) % 31
+                outs.append(running)
+            rec_cache[0] = running
+            targets = mx.stack(outs, axis=1) + 10
+            logits = (mx.arange(64)[None, None, :] == targets[..., None]).astype(
+                mx.float32
+            ) * 10.0
+            return LanguageModelOutput(logits=logits)
+
+    class HybridCacheListModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="test_hybrid", eos_token_id=[2])
+            self.language_model = HybridCacheListLM()
+
+        def get_input_embeddings(self, input_ids, pixel_values=None, **kwargs):
+            del pixel_values, kwargs
+            return InputEmbeddingsFeatures(
+                inputs_embeds=mx.zeros((input_ids.shape[0], input_ids.shape[1], 4))
+            )
+
+    model = HybridCacheListModel()
+
+    def run(ids, state=None, n=1):
+        return dispatch_module.stream_generate(
+            model,
+            mock_processor,
+            prompt="",
+            input_ids=mx.array([ids]),
+            temperature=0,
+            max_tokens=n,
+            prompt_cache_state=state,
+        )
+
+    state = PromptCacheState()
+    prompt = [1, 3, 5]
+    reply = list(run(prompt, state))[-1].token_ids
+    turn = prompt + reply + [6]
+    stream = run(turn, state, n=3)
+    first = next(stream)
+    assert first.cached_tokens == len(prompt) + len(reply)
+    stream.close()
+
+    assert state.cache is None and state.token_ids is None
+
+    followup = turn + [4]
+    after = list(run(followup, state))[-1]
+    fresh = list(run(followup))[-1]
+    assert after.cached_tokens == 0
+    assert after.token_ids == fresh.token_ids
+
+
+def test_interrupted_stream_generate_trimmable_cache_rolls_back_to_prefix(
+    mock_processor, monkeypatch
+):
+    import mlx.nn as nn
+
+    monkeypatch.setattr(
+        dispatch_module, "wired_limit", lambda *args: contextlib.nullcontext()
+    )
+
+    class FlatKVLM(nn.Module):
+        def make_cache(self):
+            return [KVCache()]
+
+        def __call__(self, inputs, cache=None, inputs_embeds=None, **kwargs):
+            del inputs_embeds, kwargs
+            kv_cache = cache[0]
+            vals = inputs.astype(mx.float32)[:, None, :, None]
+            keys, _ = kv_cache.update_and_fetch(vals, vals)
+            # Predict next token from the sum of all tokens in the KV cache.
+            prefix_sum = mx.cumsum(keys[:, 0, :, 0], axis=1)
+            tail = prefix_sum[:, -inputs.shape[1] :].astype(mx.int32) % 31 + 10
+            logits = (mx.arange(64)[None, None, :] == tail[..., None]).astype(
+                mx.float32
+            ) * 10.0
+            return LanguageModelOutput(logits=logits)
+
+    class FlatKVModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.config = SimpleNamespace(model_type="test_kv", eos_token_id=[2])
+            self.language_model = FlatKVLM()
+
+        def get_input_embeddings(self, input_ids, pixel_values=None, **kwargs):
+            del pixel_values, kwargs
+            return InputEmbeddingsFeatures(
+                inputs_embeds=mx.zeros((input_ids.shape[0], input_ids.shape[1], 4))
+            )
+
+    model = FlatKVModel()
+
+    def run(ids, state=None, n=1):
+        return dispatch_module.stream_generate(
+            model,
+            mock_processor,
+            prompt="",
+            input_ids=mx.array([ids]),
+            temperature=0,
+            max_tokens=n,
+            prompt_cache_state=state,
+        )
+
+    state = PromptCacheState()
+    prompt = [1, 3, 5, 7, 9]
+    reply = list(run(prompt, state))[-1].token_ids
+    # Edit after token 3 so the cache is trimmed from 6 to 3, then interrupt
+    # mid-stream after advancing past 3.
+    edited = [1, 3, 5, 11]
+    stream = run(edited, state, n=3)
+    first = next(stream)
+    assert first.cached_tokens == 3
+    stream.close()
+
+    assert state.token_ids == [1, 3, 5]
+    assert state.cache is not None and state.cache[0].offset == 3
+
+    followup = prompt + reply + [4]
+    after = list(run(followup, state))[-1]
+    fresh = list(run(followup))[-1]
+    assert after.cached_tokens == 3
+    assert after.token_ids == fresh.token_ids
 
 
 @pytest.mark.parametrize("honors_hint", [False, True])
