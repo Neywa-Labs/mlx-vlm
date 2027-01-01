@@ -376,6 +376,7 @@ class VisionModel(nn.Module):
         self,
         hidden_states: mx.array,
         grid_thw: mx.array,
+        return_pre_merger: bool = False,
         **kwargs,
     ) -> mx.array:
 
@@ -416,8 +417,11 @@ class VisionModel(nn.Module):
                 ](hidden_states)
                 deepstack_feature_lists.append(deepstack_feature)
 
+        pre_merger = hidden_states if return_pre_merger else None
         hidden_states = self.merger(hidden_states)
 
+        if return_pre_merger:
+            return hidden_states, deepstack_feature_lists, pre_merger
         return hidden_states, deepstack_feature_lists
 
     def sanitize(self, weights):

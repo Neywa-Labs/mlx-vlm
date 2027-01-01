@@ -987,6 +987,7 @@ class Qwen3_5Attention(nn.Module):
         cache: Optional[Any] = None,
         position_ids: Optional[mx.array] = None,
         position_embeddings: Optional[tuple[mx.array, mx.array]] = None,
+        action_tap: Optional[dict] = None,
     ) -> mx.array:
         B, L, D = x.shape
         q_proj_output, keys, values = (
@@ -1002,6 +1003,7 @@ class Qwen3_5Attention(nn.Module):
             position_ids,
             position_embeddings,
             mask,
+            action_tap=action_tap,
         )
 
         left_padded_decode = (
@@ -1032,6 +1034,7 @@ class Qwen3_5Attention(nn.Module):
         position_ids,
         position_embeddings,
         mask,
+        action_tap: Optional[dict] = None,
     ):
         B, L, _ = q_proj_output.shape
         queries, gate = mx.split(
@@ -1039,10 +1042,28 @@ class Qwen3_5Attention(nn.Module):
         )
         gate = gate.reshape(B, L, -1)
 
-        queries = self.q_norm(queries).transpose(0, 2, 1, 3)
-        keys = self.k_norm(keys.reshape(B, L, self.num_key_value_heads, -1)).transpose(
-            0, 2, 1, 3
-        )
+        q_normed = self.q_norm(queries)
+        k_normed = self.k_norm(keys.reshape(B, L, self.num_key_value_heads, -1))
+        if action_tap is not None and position_ids is not None:
+            act_pos = int(action_tap["action_pos"])
+            img_pos = action_tap["image_positions"]
+            cos_t, sin_t = (
+                position_embeddings
+                if position_embeddings is not None
+                else self.rotary_emb(values.astype(mx.float32), position_ids)
+            )
+            action_tap.setdefault("taps", []).append(
+                (
+                    q_normed[0, act_pos],
+                    mx.take(k_normed[0], img_pos, axis=0),
+                    cos_t[0, act_pos],
+                    mx.take(cos_t[0], img_pos, axis=0),
+                    sin_t[0, act_pos],
+                    mx.take(sin_t[0], img_pos, axis=0),
+                )
+            )
+        queries = q_normed.transpose(0, 2, 1, 3)
+        keys = k_normed.transpose(0, 2, 1, 3)
         values = values.reshape(B, L, self.num_key_value_heads, -1).transpose(
             0, 2, 1, 3
         )
@@ -1273,6 +1294,7 @@ class Qwen3_5DecoderLayer(nn.Module):
         cache: Optional[Any] = None,
         position_ids: Optional[mx.array] = None,
         position_embeddings: Optional[tuple[mx.array, mx.array]] = None,
+        action_tap: Optional[dict] = None,
     ) -> mx.array:
         if self.is_linear:
             r = self.linear_attn(
@@ -1287,6 +1309,7 @@ class Qwen3_5DecoderLayer(nn.Module):
                 cache=cache,
                 position_ids=position_ids,
                 position_embeddings=position_embeddings,
+                action_tap=action_tap,
             )
         h = x + r
         return h + self.mlp(self.post_attention_layernorm(h))
@@ -1318,6 +1341,8 @@ class Qwen3_5Model(nn.Module):
         position_ids: Optional[mx.array] = None,
         capture_layer_ids: Optional[List[int]] = None,
         hidden_sink: Optional[list] = None,
+        is_causal: bool = True,
+        action_tap: Optional[dict] = None,
     ):
         if inputs_embeds is None:
             h = self.embed_tokens(inputs)
@@ -1439,7 +1464,7 @@ class Qwen3_5Model(nn.Module):
                         )
                 return mx.concatenate(row_outputs, axis=0)
 
-        fa_mask = _create_qwen3_5_attention_mask(h, cache[self.fa_idx])
+        fa_mask = None if not is_causal else _create_qwen3_5_attention_mask(h, cache[self.fa_idx])
         ssm_mask = _create_qwen3_5_ssm_mask(h, cache[self.ssm_idx])
         decode_left_padding = (
             getattr(cache[self.fa_idx], "_qwen3_5_decode_left_padding", None)
@@ -1467,6 +1492,7 @@ class Qwen3_5Model(nn.Module):
                 cache=c,
                 position_ids=position_ids,
                 position_embeddings=position_embeddings,
+                action_tap=action_tap if not layer.is_linear else None,
             )
             if hidden_sink is not None and i in capture_set:
                 hidden_sink.append(h)
@@ -2072,7 +2098,7 @@ class LanguageModel(nn.Module):
     @property
     def cast_predicate(self):
         def predicate(path: str):
-            if path.endswith("A_log"):
+            if path.endswith("A_log") or path.endswith("linear_attn.norm.weight"):
                 return False
             return True
 
