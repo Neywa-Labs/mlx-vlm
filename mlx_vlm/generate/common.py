@@ -356,7 +356,11 @@ class GenerationResult:
 
 
 class PromptCacheState:
-    """Holds KV cache and token history across conversation turns."""
+    """Holds KV cache and token history across conversation turns.
+
+    ``cache`` is ``None`` while a stream is reusing it and stays ``None`` if that
+    stream is interrupted; the next call then needs the full input, media included.
+    """
 
     def __init__(self):
         self.cache: Optional[List[Any]] = None
