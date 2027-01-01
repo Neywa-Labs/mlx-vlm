@@ -111,6 +111,7 @@ class MLXVisionChat:
             self.model.config,
             self.history,
             num_images=num_images,
+            prepare_for_generation=True,
             **self.chat_template_kwargs,
         )
 

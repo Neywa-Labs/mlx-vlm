@@ -61,8 +61,21 @@ def _chat_message_to_prompt(message):
 def _normalize_instruction_messages(
     chat_messages: List[dict],
     instructions: Optional[str] = None,
+    *,
+    processor=None,
 ) -> Optional[str]:
     """Combine API instructions into the leading system message for templates."""
+    if getattr(processor, "uses_native_chat_encoder", False) is True:
+        if instructions:
+            chat_messages.insert(0, {"role": "system", "content": instructions})
+        return (
+            "\n\n".join(
+                extract_text_from_content(message.get("content", ""))
+                for message in chat_messages
+                if message.get("role") in ("system", "developer")
+            )
+            or None
+        )
     instruction_parts = [instructions] if instructions else []
     conversation = []
 
