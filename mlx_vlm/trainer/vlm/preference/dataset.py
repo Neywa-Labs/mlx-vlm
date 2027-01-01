@@ -198,6 +198,7 @@ def iterate_vlm_preference_batches(
     rank: int | None = None,
     world_size: int | None = None,
     seed: int | None = None,
+    start: int = 0,
 ) -> Iterable[dict[str, dict[str, Any]]]:
     """Use the same homogeneous, distributed batching as supervised VLMs."""
     if rank is None or world_size is None:
@@ -227,6 +228,7 @@ def iterate_vlm_preference_batches(
         rank=rank,
         world_size=world_size,
         seed=seed,
+        start=start,
     )
     for indices in batches:
         rows = [dataset[index] for index in indices]

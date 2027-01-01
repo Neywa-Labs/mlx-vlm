@@ -2,6 +2,7 @@
 
 import argparse
 import contextlib
+import inspect
 import json
 import math
 import sys
@@ -660,6 +661,58 @@ class ProgressCallback:
             self.wrapped.on_val_loss_report(val_info)
 
 
+def _pack_task_state(value):
+    """Split arbitrary task resume state into JSON metadata and MLX arrays."""
+    import mlx.core as mx
+    import numpy as np
+
+    arrays = {}
+
+    def pack(item):
+        if item is None or isinstance(item, (bool, int, float, str)):
+            return item
+        if isinstance(item, np.generic):
+            return item.item()
+        if isinstance(item, (mx.array, np.ndarray)):
+            key = f"a{len(arrays)}"
+            arrays[key] = item if isinstance(item, mx.array) else mx.array(item)
+            return {"__array__" if isinstance(item, mx.array) else "__ndarray__": key}
+        if isinstance(item, dict):
+            if not all(isinstance(key, str) for key in item):
+                raise TypeError("Task state dictionaries require string keys.")
+            return {"__dict__": [[key, pack(value)] for key, value in item.items()]}
+        if isinstance(item, list):
+            return {"__list__": [pack(element) for element in item]}
+        if isinstance(item, tuple):
+            return {"__tuple__": [pack(element) for element in item]}
+        raise TypeError(f"Unsupported task state value: {type(item).__name__}")
+
+    return pack(value), arrays
+
+
+def _unpack_task_state(tree, arrays):
+    import numpy as np
+
+    if isinstance(tree, dict):
+        if "__array__" in tree:
+            return arrays[tree["__array__"]]
+        if "__ndarray__" in tree:
+            return np.array(arrays[tree["__ndarray__"]])
+        if "__dict__" in tree:
+            return {
+                key: _unpack_task_state(value, arrays)
+                for key, value in tree["__dict__"]
+            }
+        if "__list__" in tree:
+            return [_unpack_task_state(value, arrays) for value in tree["__list__"]]
+        if "__tuple__" in tree:
+            return tuple(
+                _unpack_task_state(value, arrays) for value in tree["__tuple__"]
+            )
+        raise ValueError("Invalid task state metadata.")
+    return tree
+
+
 def save_trainer_state(trainer, iteration, optimizer_step):
     """Save what a later run needs to carry on exactly where this one ended."""
     import mlx.core as mx
@@ -679,6 +732,12 @@ def save_trainer_state(trainer, iteration, optimizer_step):
                 ("gradient." + key, grad)
                 for key, grad in tree_flatten(accumulation.gradients)
             )
+    if trainer.task.save_state is not None:
+        tree, state_arrays = _pack_task_state(trainer.task.save_state())
+        arrays.update(
+            {f"task_state.{key}": value for key, value in state_arrays.items()}
+        )
+        metadata["task_state"] = json.dumps(tree, separators=(",", ":"))
     path = Path(trainer.args.adapter_file).parent / STATE_FILE
     mx.save_safetensors(
         str(path),
@@ -692,8 +751,8 @@ def restore_trainer_state(trainer, path, progress=None):
     """Continue a stopped run: same optimizer, random state and data position.
 
     ``trainer.args.iters`` still counts the whole run here, so the schedule
-    was built as before; only the iterations left are trained. Batches the
-    earlier run already used are drawn and discarded to reach its position.
+    was built as before; only the iterations left are trained. Batch streams
+    that accept ``start`` seek past the earlier run's consumed batches.
     """
     import mlx.core as mx
     from mlx.utils import tree_flatten, tree_map_with_path
@@ -701,6 +760,17 @@ def restore_trainer_state(trainer, path, progress=None):
     from .trainer.common.engine import GradientAccumulation
 
     arrays, meta = mx.load(str(path), return_metadata=True)
+    if "task_state" in meta:
+        if trainer.task.load_state is None:
+            raise ValueError("The task cannot restore saved batch state.")
+        state_arrays = {
+            key.removeprefix("task_state."): value
+            for key, value in arrays.items()
+            if key.startswith("task_state.")
+        }
+        trainer.task.load_state(
+            _unpack_task_state(json.loads(meta["task_state"]), state_arrays)
+        )
     done, updates = int(meta["iteration"]), int(meta["optimizer_step"])
     total = trainer.args.iters
     if done >= total:
@@ -755,8 +825,22 @@ def restore_trainer_state(trainer, path, progress=None):
 
     optimizer.init = init_and_restore
     batches = trainer.task.batches
+    try:
+        parameters = inspect.signature(batches).parameters.values()
+        accepts_start = any(
+            parameter.name == "start" or parameter.kind is inspect.Parameter.VAR_KEYWORD
+            for parameter in parameters
+        )
+    except (TypeError, ValueError):
+        accepts_start = False
 
     def later_batches(*args, **kwargs):
+        if not kwargs.get("train"):
+            return iter(batches(*args, **kwargs))
+        if accepts_start:
+            if kwargs.get("train") and random_key is not None:
+                mx.random.state[0][:] = random_key
+            return iter(batches(*args, start=done, **kwargs))
         iterator = iter(batches(*args, **kwargs))
         if kwargs.get("train"):
             for _ in range(done):

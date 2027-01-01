@@ -122,6 +122,7 @@
     ["inkling2_loop", "inkling2", "Inkling2Processor"],
     ["mistral_large4", "mistral_large4", "Mistral3Processor"],
     ["ricursive", "ricursive", "PreTrainedTokenizerFast"],
+    ["dory2", "dory2", "PreTrainedTokenizerFast"],
     ["flint", "flint.processing_flint", "FlintProcessor"],
     ["embedding_gemma2", "embedding_gemma2.processing_embedding_gemma2", "EmbeddingGemma2Processor"],
     ["internvl_chat", "internvl_chat", "InternVLChatProcessor"],

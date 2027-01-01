@@ -1834,6 +1834,105 @@ def regression_model(case):
     return model
 
 
+@pytest.mark.parametrize("loops", [1, 2, 4])
+def test_dory2_shared_layers_have_independent_history(loops):
+    model = regression_model(model_case("dory2"))
+    model.config.n_recurrent_loops = loops
+    physical = model.language_model.model.layers
+    visits = model.layers
+    assert visits == physical[:2] + physical[2:5] * loops + physical[5:]
+    cache = model.make_cache()
+    assert len({id(entry) for entry in cache}) == len(cache) == 2 + 2 * loops
+    ids = mx.array([[1, 5, 6, 8, 4, 3]])
+    ModelChecks().prefill_parity(model, ids, {}, (1, 3))
+    model(ids, cache=cache)
+    for step in range(loops):
+        memory, attention = cache[1 + 2 * step : 3 + 2 * step]
+        assert memory[1].shape == (1, 4, 16, 32)
+        assert attention.offset == ids.shape[1]
+        if step:
+            assert not mx.allclose(memory[1], cache[1][1]).item()
+            assert not mx.allclose(attention.keys, cache[2].keys).item()
+    model.config.n_recurrent_loops = 3
+    with pytest.raises(ValueError, match="cache entries"):
+        model(ids[:, :1], cache=cache)
+    model.config.n_recurrent_loops = 0
+    with pytest.raises(ValueError, match="loop count"):
+        model.make_cache()
+
+
+def test_dory2_original_and_converted_checkpoint(tmp_path):
+    model = regression_model(model_case("dory2"))
+    parameters = dict(tree_flatten(model.parameters()))
+    source = {
+        name.removeprefix("language_model."): (
+            weight.swapaxes(1, 2) if name.endswith("conv1d.weight") else weight
+        )
+        for name, weight in parameters.items()
+    }
+    (tmp_path / "config.json").write_text(json.dumps(asdict(model.config)))
+    ids = mx.array([[1, 2, 4, 8]])
+    expected = model(ids).logits
+    for checkpoint in (source, parameters):
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), checkpoint)
+        restored = load_model(tmp_path, strict=True)
+        ModelChecks().assert_close(restored(ids).logits, expected)
+    nn.quantize(
+        model,
+        bits=4,
+        group_size=64,
+        class_predicate=lambda p, m: (
+            hasattr(m, "to_quantized") and model.quant_predicate(p, m)
+        ),
+    )
+    mixer = model.layers[0].mixer
+    assert isinstance(mixer.v_proj, nn.QuantizedLinear)
+    assert isinstance(mixer.a_proj, nn.Linear)
+    assert isinstance(model.layers[2].loop_conditioning.down_proj, nn.Linear)
+    assert isinstance(model.language_model.model.state_update.proj, nn.Linear)
+
+
+def test_dory2_three_writes_per_token():
+    """Compare the shared kernel with direct updates of a nonzero memory."""
+    model = regression_model(model_case("dory2"))
+    mixer = model.layers[0].mixer
+    cache = model.make_cache()[0]
+    x = mx.random.normal((1, 4, 64))
+    cache[1] = mx.random.normal((1, 4, 16, 32))
+    state = cache[1]
+    inputs = mx.concatenate([mixer.v_proj(x), mixer.k_proj(x), mixer.q_proj(x)], -1)
+    convolved = nn.silu(mixer.conv1d(mx.pad(inputs, [(0, 0), (3, 0), (0, 0)])))
+    v, k, q = mx.split(convolved, [192, 384], -1)
+
+    def normalize(t):
+        t = t.reshape(1, 4, -1, 2, 32)
+        return mx.repeat(
+            t * mx.rsqrt(mx.sum(t**2, -1, keepdims=True) + 1e-6), 2, axis=3
+        )
+
+    keys, values = normalize(k), v.reshape(1, 4, 3, 4, 16)
+    queries = normalize(q)[:, :, 0] / math.sqrt(32)
+    decay = mx.exp(-mx.exp(mixer.A_log) * nn.softplus(mixer.a_proj(x) + mixer.dt_bias))
+    beta = mx.sigmoid(mixer.b_proj(x)).reshape(1, 4, 3, 4)
+    rows = []
+    for token in range(4):
+        state = state * decay[:, token, :, None, None]
+        for write in range(3):
+            key = keys[:, token, write]
+            estimate = mx.sum(state * key[:, :, None, :], -1)
+            error = values[:, token, write] - estimate
+            delta = error * beta[:, token, write, :, None]
+            state = state + delta[..., None] * key[:, :, None, :]
+        rows.append(mx.sum(state * queries[:, token, :, None, :], -1))
+    gated = mx.stack(rows, axis=1).reshape(1, 4, 64) * nn.silu(mixer.z_proj(x))
+    grouped = gated.reshape(1, 4, 2, 32)
+    y = grouped * mx.rsqrt(mx.mean(grouped**2, axis=-1, keepdims=True) + mixer.eps)
+    expected = mixer.out_proj(y.flatten(2) * mixer.norm.weight)
+    actual = mixer(x, None, cache)
+    ModelChecks().assert_close(actual, expected)
+    ModelChecks().assert_close(cache[1], state)
+
+
 @pytest.mark.parametrize("skip_norm", [False, True])
 @pytest.mark.parametrize("loops,loss_weights", [(1, None), (2, None), (1, [0.2, 0.3])])
 def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights):
@@ -1893,8 +1992,9 @@ def test_nanbeige_loop_cache_and_chunked_prefill(skip_norm, loops, loss_weights)
         model(ids, cache=[KVCache()])
 
 
-def test_nanbeige_explicit_padding_mask():
-    model = regression_model(model_case("nanbeige"))
+@pytest.mark.parametrize("family", ["nanbeige", "dory2"])
+def test_looped_model_explicit_padding_mask(family):
+    model = regression_model(model_case(family))
     ids = mx.array([[0, 0, 1, 2], [3, 4, 5, 6]])
     mask = (ids != 0).astype(mx.int32)
     expected = model(ids[:1, 2:]).logits
@@ -1910,10 +2010,11 @@ def test_nanbeige_explicit_padding_mask():
 
 
 @pytest.mark.parametrize("step,bits", [(None, None), (1, None), (3, None), (3, 8)])
-def test_nanbeige_padded_generation(step, bits):
+@pytest.mark.parametrize("family", ["nanbeige", "dory2"])
+def test_looped_model_padded_generation(family, step, bits):
     from mlx_vlm.generate.ar import generate_step
 
-    model = regression_model(model_case("nanbeige"))
+    model = regression_model(model_case(family))
 
     def tokens(ids):
         return [
@@ -1934,6 +2035,26 @@ def test_nanbeige_padded_generation(step, bits):
         ]
 
     assert tokens(mx.array([[0, 0, 1, 2]])) == tokens(mx.array([[1, 2]]))
+
+
+@pytest.mark.parametrize("family", ["nanbeige", "dory2"])
+def test_looped_model_quantized_cache_ignores_padding(family):
+    from mlx_vlm.generate.common import maybe_quantize_kv_cache
+    from mlx_vlm.models.cache import QuantizedKVCache
+
+    model = regression_model(model_case(family))
+
+    def decode(pad):
+        cache = model.make_cache()
+        ids = mx.array([[pad, pad, 1]])
+        model(ids, mask=mx.array([[False, False, True]]), cache=cache)
+        maybe_quantize_kv_cache(cache, 0, 32, 8, "uniform")
+        assert any(isinstance(c, QuantizedKVCache) for c in cache)
+        return model(mx.array([[2]]), cache=cache).logits
+
+    # Decode gets no prompt mask. Changing only masked IDs must leave all
+    # scores unchanged, even if the same token would win either way.
+    assert mx.allclose(decode(0), decode(3), atol=2e-5).item()
 
 
 @pytest.mark.parametrize("limit,pad", [(8, 0), (8, 2), (4, 0)])
@@ -6915,6 +7036,89 @@ def _qwen_patch_model(
     return qwen.Model(config), vision_config
 
 
+@pytest.fixture
+def qwen35_mixed_media():
+    model, vision = _qwen_patch_model()
+    model.eval()
+    config = model.config
+    config.image_token_id = config.image_token_index = 60
+    config.video_token_id = config.video_token_index = 61
+    config.vision_start_token_id = 62
+    config.vision_end_token_id = 63
+    width = vision.in_channels * vision.temporal_patch_size * vision.patch_size**2
+    inputs = dict(
+        pixel_values=mx.random.normal((4, width)),
+        image_grid_thw=mx.array([[1, 2, 2]]),
+        pixel_values_videos=mx.random.normal((8, width)),
+        video_grid_thw=mx.array([[2, 2, 2]]),
+    )
+    # Each temporal patch group has its own vision block in the prompt.
+    image = [62, 60, 60, 60, 60, 63]
+    frame = [62, 61, 61, 61, 61, 63]
+    video = frame + [5] + frame
+    return model, inputs, image, video
+
+
+@pytest.mark.parametrize("order", ["image_first", "video_first", "separate_rows"])
+def test_qwen3_5_mixed_media_uses_each_grid_and_token(qwen35_mixed_media, order):
+    model, inputs, image, video = qwen35_mixed_media
+    if order == "separate_rows":
+        ids = mx.array([[0] * (len(video) - len(image)) + image, video])
+    else:
+        first, second = (video, image) if order == "video_first" else (image, video)
+        ids = mx.array([[1] + first + [2] + second + [3]])
+    mask = ids != 0
+    features = model.get_input_embeddings(ids, mask=mask, **inputs)
+    expected = np.array(model.language_model.model.embed_tokens(ids))
+    image_features, _ = model.vision_tower(
+        inputs["pixel_values"], inputs["image_grid_thw"]
+    )
+    video_features, _ = model.vision_tower(
+        inputs["pixel_values_videos"], inputs["video_grid_thw"]
+    )
+    tokens = np.asarray(ids)
+    expected[tokens == 60] = image_features
+    expected[tokens == 61] = video_features
+    np.testing.assert_allclose(features.inputs_embeds, expected, atol=1e-6)
+    positions, deltas = model.language_model.get_rope_index(
+        ids, inputs["image_grid_thw"], inputs["video_grid_thw"], mask
+    )
+    np.testing.assert_array_equal(features.position_ids, positions)
+    np.testing.assert_array_equal(features.rope_deltas, deltas)
+
+
+def test_qwen3_5_mixed_media_cache_keeps_only_the_image(qwen35_mixed_media):
+    from mlx_vlm.vision_cache import VisionFeatureCache
+
+    model, inputs, image, video = qwen35_mixed_media
+    ids = mx.array([video + image])
+    cache = VisionFeatureCache()
+
+    def embed(**kwargs):
+        return model.get_input_embeddings(ids, **inputs, **kwargs).inputs_embeds
+
+    first = embed(vision_cache=cache, _image_key="photo")
+    assert cache.get("photo").shape[0] == 4
+    inputs["pixel_values_videos"] = mx.zeros_like(inputs["pixel_values_videos"])
+    second = embed(vision_cache=cache, _image_key="photo")
+    np.testing.assert_allclose(second, embed(), atol=1e-6)
+    assert not mx.allclose(first, second).item()
+    np.testing.assert_allclose(
+        second, embed(cached_image_features=cache.get("photo")), atol=1e-6
+    )
+    # A caller may also supply all projected rows in prompt order.
+    combined = mx.array(np.asarray(first)[np.isin(np.asarray(ids), [60, 61])])
+    np.testing.assert_allclose(first, embed(cached_image_features=combined), atol=1e-6)
+
+
+def test_qwen3_5_mixed_media_validates_each_modality(qwen35_mixed_media):
+    model, inputs, image, video = qwen35_mixed_media
+    # The total number of placeholders still matches the number of features.
+    image[1] = 61
+    with pytest.raises(ValueError, match="features and .*tokens do not match"):
+        model.get_input_embeddings(mx.array([image + video]), **inputs)
+
+
 def test_patch_embed_is_transposed_from_ncdhw_to_ndhwc():
     """Qwen3.5 stores the Conv3d patch embed as NCDHW; MLX expects NDHWC."""
     model, vision_config = _qwen_patch_model()
@@ -9723,6 +9927,194 @@ class TestGemma4PerLayerConfig:
         assert full.v_proj.weight.shape == full.k_proj.weight.shape
         sliding = attention_cls(cfg, 0)
         assert (sliding.head_dim, sliding.n_kv_heads) == (8, 4)
+
+    @pytest.mark.parametrize("model_type", ["gemma4", "gemma4_unified"])
+    @pytest.mark.parametrize("untied_location", ["top_level", "text_config"])
+    def test_untied_lm_head_sanitize_load_and_forward(
+        self, model_type, untied_location
+    ):
+        from mlx.utils import tree_flatten
+
+        module = importlib.import_module(f"mlx_vlm.models.{model_type}")
+        fields = copy.deepcopy(model_case(model_type)["config"])
+        if untied_location == "top_level":
+            fields["tie_word_embeddings"] = False
+            fields["text_config"].pop("tie_word_embeddings", None)
+        else:
+            fields["tie_word_embeddings"] = True
+            fields["text_config"]["tie_word_embeddings"] = False
+
+        config = module.ModelConfig.from_dict(fields)
+        if isinstance(config.text_config, dict):
+            config.text_config = module.TextConfig.from_dict(config.text_config)
+        if isinstance(config.vision_config, dict):
+            config.vision_config = module.VisionConfig.from_dict(config.vision_config)
+        if isinstance(config.audio_config, dict):
+            config.audio_config = module.AudioConfig.from_dict(config.audio_config)
+
+        model = module.Model(config)
+        assert hasattr(model.language_model, "lm_head")
+        vocab_size = config.text_config.vocab_size
+        hidden_size = config.text_config.hidden_size
+        assert model.language_model.lm_head.weight.shape == (vocab_size, hidden_size)
+
+        # Conversion can sanitize a checkpoint more than once.
+        for prefix in (
+            "lm_head",
+            "model.lm_head",
+            "language_model.lm_head",
+            "model.language_model.lm_head",
+        ):
+            raw = {
+                f"{prefix}.weight": mx.ones((vocab_size, hidden_size)),
+                f"{prefix}.scales": mx.ones((vocab_size, 1)),
+                f"{prefix}.biases": mx.zeros((vocab_size, 1)),
+            }
+            sanitized = model.sanitize(raw)
+            assert set(sanitized) == {
+                f"language_model.lm_head.{name}"
+                for name in ("weight", "scales", "biases")
+            }
+            again = model.sanitize(sanitized)
+            assert set(again) == set(sanitized)
+            for key, value in sanitized.items():
+                assert mx.array_equal(again[key], value).item()
+
+        # Strict load with distinct embed_tokens and lm_head weights
+        weights = dict(tree_flatten(model.parameters()))
+        lm_head_weight = mx.zeros((vocab_size, hidden_size))
+        lm_head_weight[1] = 1.0
+        embed_weight = mx.zeros((vocab_size, hidden_size))
+        embed_weight[0] = 1.0
+        weights.pop("language_model.lm_head.weight")
+        weights["lm_head.weight"] = lm_head_weight
+        weights["language_model.model.embed_tokens.weight"] = embed_weight
+
+        sanitized_full = model.sanitize(weights)
+        model.load_weights(list(sanitized_full.items()), strict=True)
+
+        hidden = mx.ones((1, 1, hidden_size))
+        logits = model.language_model.logits_from_hidden(hidden)
+        expected = model.language_model.lm_head(hidden)
+        if model.language_model.final_logit_softcapping is not None:
+            from mlx_vlm.models.gemma4.language import logit_softcap
+
+            expected = logit_softcap(
+                model.language_model.final_logit_softcapping, expected
+            )
+        assert mx.allclose(logits, expected, atol=1e-5).item()
+        assert int(mx.argmax(logits[0, 0]).item()) == 1
+
+    @pytest.mark.parametrize("family", ["gemma4", "gemma4_unified"])
+    def test_tied_gemma4_drops_redundant_lm_head(self, family):
+        module, config = regression_config(
+            model_case(family), {"text_config": {"final_logit_softcapping": None}}
+        )
+        model = module.Model(config)
+        lm = model.language_model
+        assert not hasattr(lm, "lm_head")
+        weight = mx.ones_like(lm.model.embed_tokens.weight)
+        assert (
+            model.sanitize(
+                {
+                    "lm_head.weight": weight,
+                    "language_model.lm_head.weight": weight,
+                }
+            )
+            == {}
+        )
+        lm.model.embed_tokens.weight = weight
+        hidden = mx.ones((1, 1, config.text_config.hidden_size))
+        assert mx.array_equal(
+            lm.logits_from_hidden(hidden), lm.model.embed_tokens.as_linear(hidden)
+        ).item()
+
+
+@pytest.mark.parametrize("family", ["gemma4", "gemma4_unified"])
+@pytest.mark.parametrize(
+    "tied, bits, head_only",
+    [
+        pytest.param(True, None, False, id="tied"),
+        pytest.param(False, None, False, id="untied"),
+        pytest.param(False, 4, True, id="head-4bit"),
+        pytest.param(False, 4, False, id="convert-4bit"),
+        pytest.param(False, 8, False, id="convert-8bit"),
+    ],
+)
+def test_gemma4_output_head_checkpoint_roundtrip(
+    tmp_path, family, tied, bits, head_only
+):
+    from mlx_vlm.quant_utils import quantize_model
+    from mlx_vlm.utils import load_model, skip_multimodal_module
+
+    mx.random.seed(791)
+    overrides = {
+        "tie_word_embeddings": tied,
+        "text_config": {"tie_word_embeddings": tied, "final_logit_softcapping": None},
+        "audio_config": None,
+        "image_token_id": 60,
+    }
+    if family == "gemma4":
+        overrides["vision_config"] = dict(
+            patch_size=2, pooling_kernel_size=2, default_output_length=1
+        )
+    module, config = regression_config(model_case(family), overrides)
+    reference = module.Model(config)
+    raw_config = asdict(config)
+    head = "language_model.lm_head"
+    if head_only:
+        nn.quantize(
+            reference,
+            group_size=32,
+            bits=bits,
+            class_predicate=lambda path, _: path == head,
+        )
+        raw_config["quantization"] = {"group_size": 32, "bits": bits}
+    elif bits:
+        keep = reference.quant_predicate
+        reference, raw_config = quantize_model(
+            reference,
+            raw_config,
+            group_size=32,
+            bits=bits,
+            quant_predicate=lambda path, layer: not skip_multimodal_module(path)
+            and keep(path, layer),
+        )
+
+    weights = dict(tree_flatten(reference.parameters()))
+    if bits:
+        assert all(f"{head}.{k}" in weights for k in ("weight", "scales", "biases"))
+    if not tied and (head_only or not bits):
+        # Checkpoints can store the independent head outside language_model.
+        weights = {
+            k.removeprefix("language_model.") if k.startswith(head + ".") else k: v
+            for k, v in weights.items()
+        }
+    if family == "gemma4" and not bits:
+        weights = {
+            (
+                k
+                if k.startswith("lm_head.")
+                else "model." + k.replace("language_model.model.", "language_model.")
+            ): v
+            for k, v in weights.items()
+        }
+
+    (tmp_path / "config.json").write_text(json.dumps(raw_config))
+    mx.save_safetensors(str(tmp_path / "model.safetensors"), weights)
+    loaded = load_model(tmp_path, strict=True)
+    tokens = mx.array([[1, 5, 9]])
+    assert mx.allclose(
+        loaded(tokens).logits, reference(tokens).logits, atol=1e-5, rtol=1e-5
+    ).item()
+    if family == "gemma4":
+        tokens = mx.array([[1, config.image_token_id, 9]])
+        pixels = mx.arange(48).reshape((1, 3, 4, 4)).astype(mx.float32) / 47
+        actual = loaded(tokens, pixel_values=pixels).logits
+        expected = reference(tokens, pixel_values=pixels).logits
+        assert mx.allclose(actual, expected, atol=1e-5, rtol=1e-5).item()
+        other = loaded(tokens, pixel_values=1 - pixels).logits
+        assert not mx.allclose(actual, other, atol=1e-5, rtol=1e-5).item()
 
 
 def make_inkling2_model(family):

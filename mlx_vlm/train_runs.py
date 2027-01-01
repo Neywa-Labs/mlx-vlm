@@ -365,18 +365,29 @@ class RunManager:
         return sorted(runs, key=lambda r: r["created_at"], reverse=True)
 
     def get(self, run_id: str = "") -> dict[str, Any]:
-        """Find a run by id, id prefix or name; empty means the newest run."""
+        """Find a run by id, unique id prefix or unique name; empty means the newest run."""
         runs = self.runs()
         if not runs:
             raise LookupError("No training runs yet.")
         if run_id in ("", "latest"):
             return runs[0]
         for run in runs:
-            if run_id in (run["id"], run.get("name")):
+            if run_id == run["id"]:
                 return run
+        named = [run for run in runs if run.get("name") == run_id]
+        if len(named) == 1:
+            return named[0]
+        if len(named) > 1:
+            raise LookupError(
+                f"Multiple runs named '{run_id}'; use a run id to select one."
+            )
         matches = [r for r in runs if r["id"].startswith(run_id)]
         if len(matches) == 1:
             return matches[0]
+        if len(matches) > 1:
+            raise LookupError(
+                f"Run id prefix '{run_id}' is ambiguous; use the full run id."
+            )
         raise LookupError(f"No run '{run_id}'.")
 
     def _recent_launches(self, runs: list[dict[str, Any]]) -> dict[str, float]:

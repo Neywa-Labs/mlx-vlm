@@ -61,99 +61,71 @@ class Model(Qwen3VLModel):
         **kwargs,
     ):
         video_pixels = kwargs.get("pixel_values_videos")
-        mixed_media = pixel_values is not None and video_pixels is not None
-        if pixel_values is None:
-            pixel_values = video_pixels
-
-        image_grid_thw = kwargs.get("image_grid_thw", None)
-        video_grid_thw = kwargs.get("video_grid_thw", None)
-        mask = kwargs.get("mask", None)
-        grid_thw = image_grid_thw if image_grid_thw is not None else video_grid_thw
-
-        if pixel_values is None:
+        mask = kwargs.get("mask")
+        inputs_embeds = self.language_model.model.embed_tokens(input_ids)
+        if pixel_values is None and video_pixels is None:
             position_ids, rope_deltas = self.language_model.get_rope_index(
                 input_ids, attention_mask=mask
             )
             return InputEmbeddingsFeatures(
-                inputs_embeds=self.language_model.model.embed_tokens(input_ids),
+                inputs_embeds=inputs_embeds,
                 position_ids=position_ids,
                 rope_deltas=rope_deltas,
             )
 
+        image_grid = kwargs.get("image_grid_thw")
+        video_grid = kwargs.get("video_grid_thw")
         dtype = self.vision_tower.patch_embed.proj.weight.dtype
-        pixel_values = pixel_values.astype(dtype)
+        image_mask = input_ids == self.config.image_token_index
+        video_mask = input_ids == self.config.video_token_index
+        visual_mask = image_mask | video_mask
 
-        # Get the input embeddings from the language model
-        inputs_embeds = self.language_model.model.embed_tokens(input_ids)
-
-        vision_cache = kwargs.get("vision_cache", None)
-        cached = kwargs.get("cached_image_features", None)
-        if cached is None and vision_cache is not None:
-            cached = vision_cache.get(kwargs.get("_image_key"))
-        if cached is not None:
-            hidden_states = cached
-        else:
-            # Get the ouptut hidden states from the vision model
-            hidden_states, _ = self.vision_tower(pixel_values, grid_thw)
-            if vision_cache is not None and kwargs.get("_image_key") is not None:
-                mx.eval(hidden_states)
-                vision_cache.put(kwargs["_image_key"], hidden_states)
-
-        # In mixed prompts the two feature streams each have their own grid
-        # and token positions, including when videos precede images.
-        if mixed_media:
-            video_states, _ = self.vision_tower(
-                video_pixels.astype(dtype), video_grid_thw
-            )
-            inputs_embeds, _ = self.merge_input_ids_with_image_features(
-                video_states, inputs_embeds, input_ids, self.config.video_token_index
+        # A caller may supply all visual rows in prompt order. An image-only
+        # cache hit still needs the current video's features.
+        features = kwargs.get("cached_image_features")
+        separate_video = pixel_values is not None and video_pixels is not None
+        if separate_video and features is not None:
+            separate_video = (
+                features.size != int(visual_mask.sum()) * inputs_embeds.shape[-1]
             )
 
-        inputs_embeds, _ = self.merge_input_ids_with_image_features(
-            hidden_states,
+        cache = kwargs.get("vision_cache")
+        key = kwargs.get("_image_key")
+        if features is None and cache is not None and key is not None:
+            features = cache.get(key)
+        if features is None:
+            # Video-only callers may pass their patches via either pixel argument.
+            pixels = pixel_values if pixel_values is not None else video_pixels
+            grid = image_grid if image_grid is not None else video_grid
+            features, _ = self.vision_tower(pixels.astype(dtype), grid)
+            if cache is not None and key is not None:
+                mx.eval(features)
+                cache.put(key, features)
+
+        token_mask = image_mask if separate_video else visual_mask
+        inputs_embeds = masked_scatter(
             inputs_embeds,
-            input_ids,
-            self.config.image_token_index,
-            None if mixed_media else self.config.video_token_index,
+            mx.broadcast_to(token_mask[..., None], inputs_embeds.shape),
+            features,
         )
+        if separate_video:
+            video_features, _ = self.vision_tower(
+                video_pixels.astype(dtype), video_grid
+            )
+            inputs_embeds = masked_scatter(
+                inputs_embeds,
+                mx.broadcast_to(video_mask[..., None], inputs_embeds.shape),
+                video_features,
+            )
 
         position_ids, rope_deltas = self.language_model.get_rope_index(
-            input_ids, image_grid_thw, video_grid_thw, mask
+            input_ids, image_grid, video_grid, mask
         )
-
         return InputEmbeddingsFeatures(
             inputs_embeds=inputs_embeds,
             position_ids=position_ids,
             rope_deltas=rope_deltas,
         )
-
-    @staticmethod
-    def merge_input_ids_with_image_features(
-        image_features,
-        inputs_embeds,
-        input_ids,
-        image_token_index,
-        video_token_index=None,
-    ):
-        special_image_mask = input_ids == image_token_index
-        if video_token_index is not None:
-            special_image_mask = special_image_mask | (input_ids == video_token_index)
-        n_image_tokens = special_image_mask.sum()
-        special_image_mask = special_image_mask[..., None]
-        special_image_mask = mx.broadcast_to(special_image_mask, inputs_embeds.shape)
-
-        n_image_features = image_features.shape[0]
-        n_image_mask_elements = special_image_mask.sum()
-        if n_image_mask_elements != image_features.size:
-            raise ValueError(
-                f"Image features and image tokens do not match: tokens: {n_image_tokens}, features {n_image_features}"
-            )
-
-        inputs_embeds = masked_scatter(
-            inputs_embeds, special_image_mask, image_features
-        )
-
-        return inputs_embeds, special_image_mask
 
     def sanitize(self, weights):
         # The MTP draft shard is separate from the base model. Its presence
