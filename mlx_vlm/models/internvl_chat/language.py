@@ -11,6 +11,7 @@ from ..base import (
 )
 from ..cache import KVCache
 from ..mlp import SwiGLUMLP as MLP
+from ..rope_utils import apply_1d_rope_with_positions
 from .config import TextConfig
 
 
@@ -42,6 +43,8 @@ class Attention(nn.Module):
             self.q_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
             self.k_norm = nn.RMSNorm(head_dim, eps=args.rms_norm_eps)
 
+        self.rope_theta = args.rope_theta
+        self.rope_traditional = args.rope_traditional
         self.rotary_emb = nn.RoPE(
             head_dim,
             base=args.rope_theta,
@@ -53,6 +56,8 @@ class Attention(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[KVCache] = None,
+        position_ids: Optional[mx.array] = None,
+        rope_offset_delta: int = 0,
     ) -> mx.array:
         B, L, D = x.shape
 
@@ -72,10 +77,25 @@ class Attention(nn.Module):
             0, 2, 1, 3
         )
 
-        offset = cache.offset if cache else 0
-
-        queries = self.rotary_emb(queries, offset=offset)
-        keys = self.rotary_emb(keys, offset=offset)
+        if position_ids is not None:
+            queries = apply_1d_rope_with_positions(
+                queries,
+                position_ids,
+                dims=self.head_dim,
+                base=self.rope_theta,
+                traditional=self.rope_traditional,
+            )
+            keys = apply_1d_rope_with_positions(
+                keys,
+                position_ids,
+                dims=self.head_dim,
+                base=self.rope_theta,
+                traditional=self.rope_traditional,
+            )
+        else:
+            offset = (cache.offset if cache else 0) + rope_offset_delta
+            queries = self.rotary_emb(queries, offset=offset)
+            keys = self.rotary_emb(keys, offset=offset)
 
         if cache is not None:
             keys, values = cache.update_and_fetch(keys, values)
@@ -108,8 +128,16 @@ class Qwen2VLDecoderLayer(nn.Module):
         x: mx.array,
         mask: Optional[mx.array] = None,
         cache: Optional[KVCache] = None,
+        position_ids: Optional[mx.array] = None,
+        rope_offset_delta: int = 0,
     ) -> mx.array:
-        r = self.self_attn(self.input_layernorm(x), mask, cache)
+        r = self.self_attn(
+            self.input_layernorm(x),
+            mask,
+            cache,
+            position_ids=position_ids,
+            rope_offset_delta=rope_offset_delta,
+        )
         h = x + r
         r = self.mlp(self.post_attention_layernorm(h))
         out = h + r
@@ -135,6 +163,8 @@ class Qwen2Model(nn.Module):
         inputs_embeds: Optional[mx.array] = None,
         mask: Optional[mx.array] = None,
         cache=None,
+        position_ids: Optional[mx.array] = None,
+        rope_offset_delta: int = 0,
     ):
         if inputs_embeds is None:
             h = self.embed_tokens(inputs)
@@ -150,7 +180,13 @@ class Qwen2Model(nn.Module):
             )
 
         for layer, c in zip(self.layers, cache):
-            h = layer(h, mask, c)
+            h = layer(
+                h,
+                mask,
+                c,
+                position_ids=position_ids,
+                rope_offset_delta=rope_offset_delta,
+            )
 
         return self.norm(h)
 
@@ -161,6 +197,7 @@ class LanguageModel(nn.Module):
         self.args = args
         self.model_type = args.model_type
         self.model = Qwen2Model(args)
+        self._rope_offset_delta: int = 0
 
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
@@ -173,7 +210,40 @@ class LanguageModel(nn.Module):
         cache=None,
         **kwargs,
     ):
-        out = self.model(inputs, cache=cache, inputs_embeds=inputs_embeds)
+        cache_offset = 0
+        if cache and cache[0] is not None and hasattr(cache[0], "offset"):
+            off = cache[0].offset
+            cache_offset = int(off.item()) if isinstance(off, mx.array) else int(off)
+
+        position_ids = kwargs.get("position_ids", None)
+        rope_deltas = kwargs.get("rope_deltas", None)
+        if rope_deltas is not None:
+            self._rope_offset_delta = (
+                int(rope_deltas.reshape(-1)[0].item())
+                if isinstance(rope_deltas, mx.array)
+                else int(rope_deltas)
+            )
+        elif cache_offset == 0:
+            self._rope_offset_delta = 0
+
+        pos_chunk = None
+        if position_ids is not None:
+            seq_len = (
+                inputs_embeds.shape[1] if inputs_embeds is not None else inputs.shape[1]
+            )
+            if position_ids.shape[-1] >= cache_offset + seq_len:
+                pos_chunk = position_ids[..., cache_offset : cache_offset + seq_len]
+            elif position_ids.shape[-1] == seq_len:
+                pos_chunk = position_ids
+
+        out = self.model(
+            inputs,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            mask=mask,
+            position_ids=pos_chunk,
+            rope_offset_delta=self._rope_offset_delta,
+        )
         if self.args.tie_word_embeddings:
             out = self.model.embed_tokens.as_linear(out)
         else:

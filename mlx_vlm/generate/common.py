@@ -339,6 +339,7 @@ class GenerationResult:
     generation_tps: float = 0.0
     peak_memory: float = 0.0
     cached_tokens: int = 0
+    pruned_visual_tokens: int = 0
     finish_reason: Optional[str] = None
     diffusion_canvas_tokens: int = 0
     diffusion_denoising_steps: int = 0

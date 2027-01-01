@@ -57,6 +57,10 @@ class GenerateKwargs(TypedDict, total=False):
     enable_thinking: bool | None
     skip_special_tokens: bool
     vision_cache: Any
+    vision_keep_ratio: float | None
+    vision_prune_strategy: str | None
+    vision_prune_min_span_ratio: float | None
+    vision_prune_position_mode: str | None
     prompt_cache_state: Any
     apc_manager: Any
     apc_tenant: str | None

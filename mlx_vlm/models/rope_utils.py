@@ -55,6 +55,39 @@ def _compiled_eager_rope(x, offset, frequencies, scale, traditional):
     return _eager_rope_apply(x, cos, sin, dims, traditional)
 
 
+def apply_1d_rope_with_positions(
+    x: mx.array,
+    position_ids: mx.array,
+    dims: int,
+    base: float = 10000.0,
+    scale: float = 1.0,
+    traditional: bool = False,
+) -> mx.array:
+    """Apply 1D RoPE at explicit arbitrary (possibly gapped) integer positions.
+
+    Args:
+        x: Query or key tensor of shape ``(B, H, S, D)``.
+        position_ids: Integer positions of shape ``(B, S)`` or ``(S,)``.
+        dims: Number of rotary dimensions (typically ``head_dim``).
+        base: RoPE theta base.
+        scale: RoPE scale factor.
+        traditional: Whether to use interleaved even/odd pairs.
+    """
+    if position_ids.ndim == 1:
+        position_ids = position_ids[None, :]
+    freqs = 1.0 / (base ** (mx.arange(0, dims, 2, dtype=mx.float32) / dims))
+    angles = (position_ids.astype(mx.float32) * scale)[..., None] * freqs[
+        None, None, :
+    ]
+    if traditional:
+        angles = mx.repeat(angles, 2, axis=-1)
+    else:
+        angles = mx.concatenate([angles, angles], axis=-1)
+    cos = mx.cos(angles).astype(x.dtype)[:, None, :, :]
+    sin = mx.sin(angles).astype(x.dtype)[:, None, :, :]
+    return _eager_rope_apply(x, cos, sin, dims, traditional)
+
+
 class EagerRoPE(nn.Module):
     """RoPE with explicit FP32 frequencies and activation-dtype cos/sin."""
 
