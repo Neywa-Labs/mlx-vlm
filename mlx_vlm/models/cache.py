@@ -1832,6 +1832,13 @@ class BatchKVCache(_BaseCache):
         if self._right_padding is not None:
             self._right_padding = self._right_padding[batch_indices]
 
+        if self.left_padding.size == 0:
+            self.keys = None
+            self.values = None
+            self._right_padding = None
+            self._idx = 0
+            return
+
         # Shift left to reduce padding
         min_left_pad = min(self.left_padding.min().item(), self._idx)
         if min_left_pad > 0:
@@ -2741,6 +2748,13 @@ class BatchQuantizedKVCache(_BaseCache):
         self.left_padding = self.left_padding[batch_indices]
         if self._right_padding is not None:
             self._right_padding = self._right_padding[batch_indices]
+
+        if self.left_padding.size == 0:
+            self.keys = None
+            self.values = None
+            self._right_padding = None
+            self._idx = 0
+            return
 
         min_lp = min(self.left_padding.min().item(), self._idx)
         if min_lp > 0:

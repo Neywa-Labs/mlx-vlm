@@ -5576,3 +5576,92 @@ def test_qwen4_transformers_chunked_prefill_and_decode(qwen4_reference_checkpoin
         )
         reference_ids = torch.cat([reference_ids, next_id], dim=1)
         mlx_logits = model.language_model(mx.array(next_id.numpy()), cache=cache).logits
+
+
+def test_batch_kv_cache_empty_filter_and_extend():
+    empty_idx = mx.array([], dtype=mx.int32)
+
+    # BatchKVCache
+    cache = BatchKVCache([1, 0])
+    cache.offset = mx.array([3, 4], dtype=mx.int32)
+    cache._idx = 4
+    cache.keys = mx.ones((2, 2, 4, 8), dtype=mx.float32)
+    cache.values = mx.ones((2, 2, 4, 8), dtype=mx.float32)
+    cache.filter(empty_idx)
+    assert cache.offset.shape == (0,)
+    assert cache.left_padding.shape == (0,)
+    assert cache.keys is None and cache.values is None and cache._idx == 0
+
+    other = BatchKVCache([0])
+    other.offset = mx.array([2], dtype=mx.int32)
+    other._idx = 2
+    other.keys = mx.ones((1, 2, 2, 8), dtype=mx.float32)
+    other.values = mx.ones((1, 2, 2, 8), dtype=mx.float32)
+    cache.extend(other)
+    assert cache.offset.tolist() == [2]
+    assert cache.keys.shape == (1, 2, 2, 8)
+
+    # BatchQuantizedKVCache
+    qcache = BatchQuantizedKVCache([0, 1])
+    qcache.offset = mx.array([2, 3], dtype=mx.int32)
+    qcache._idx = 3
+    qcache.keys = (
+        mx.ones((2, 2, 3, 2), dtype=mx.uint32),
+        mx.ones((2, 2, 3, 1), dtype=mx.float32),
+        mx.zeros((2, 2, 3, 1), dtype=mx.float32),
+    )
+    qcache.values = (
+        mx.ones((2, 2, 3, 2), dtype=mx.uint32),
+        mx.ones((2, 2, 3, 1), dtype=mx.float32),
+        mx.zeros((2, 2, 3, 1), dtype=mx.float32),
+    )
+    qcache.filter(empty_idx)
+    assert qcache.offset.shape == (0,)
+    assert qcache.left_padding.shape == (0,)
+    assert qcache.keys is None and qcache.values is None and qcache._idx == 0
+
+    qother = BatchQuantizedKVCache([0])
+    qother.offset = mx.array([2], dtype=mx.int32)
+    qother._idx = 2
+    qother.keys = (
+        mx.ones((1, 2, 2, 2), dtype=mx.uint32),
+        mx.ones((1, 2, 2, 1), dtype=mx.float32),
+        mx.zeros((1, 2, 2, 1), dtype=mx.float32),
+    )
+    qother.values = (
+        mx.ones((1, 2, 2, 2), dtype=mx.uint32),
+        mx.ones((1, 2, 2, 1), dtype=mx.float32),
+        mx.zeros((1, 2, 2, 1), dtype=mx.float32),
+    )
+    qcache.extend(qother)
+    assert qcache.offset.tolist() == [2]
+    assert qcache.keys[0].shape == (1, 2, 2, 2)
+
+    # BatchTurboQuantKVCache
+    tcache = BatchTurboQuantKVCache([0, 1], bits=4)
+    tcache.offset = mx.array([2, 3], dtype=mx.int32)
+    tcache._idx = 2
+    tcache.update_and_fetch(
+        mx.ones((2, 2, 2, 16), dtype=mx.float32),
+        mx.ones((2, 2, 2, 16), dtype=mx.float32),
+    )
+    tcache.filter(empty_idx)
+    assert tcache.offset.shape == (0,)
+    assert tcache.left_padding.shape == (0,)
+    assert tcache.keys is None and tcache.values is None and tcache._idx == 0
+
+    tother = BatchTurboQuantKVCache([0], bits=4)
+    tother.offset = mx.array([2], dtype=mx.int32)
+    tother._idx = 2
+    tother.update_and_fetch(
+        mx.ones((1, 2, 2, 16), dtype=mx.float32),
+        mx.ones((1, 2, 2, 16), dtype=mx.float32),
+    )
+    tcache.extend(tother)
+    assert tcache.offset.tolist() == [4]
+    assert tcache._idx == 4
+
+    # CacheList.filter
+    cache_list = CacheList(cache, qcache, tcache)
+    cache_list.filter(empty_idx)
+    assert all(c.offset.shape == (0,) for c in cache_list.caches)

@@ -6845,6 +6845,13 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
         self.offset = self.offset[batch_indices]
         self.left_padding = self.left_padding[batch_indices]
 
+        if self.left_padding.size == 0:
+            self.keys = None
+            self.values = None
+            self._idx = 0
+            self._refresh_fused_attention_eligibility()
+            return
+
         min_lp = min(self.left_padding.min().item(), self._idx)
         if min_lp > 0:
             if self.keys is not None:
